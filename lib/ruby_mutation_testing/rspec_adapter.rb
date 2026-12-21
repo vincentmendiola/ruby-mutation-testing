@@ -34,7 +34,7 @@ module RubyMutationTesting
 
     def run(files, tests, bail, locations)
       reporter = RSpec.configuration.reporter.extend(SuiteFailure)
-      reporter.register_listener(self, :example_started, :example_finished)
+      reporter.register_listener(self, :start, :example_started, :example_finished)
       unless locations.empty?
         RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
       end
@@ -70,7 +70,12 @@ module RubyMutationTesting
           .gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
     end
 
-    def example_started(*) = @runner.capture_startup
+    def start(notification) = @runner.progress(notification.count)
+
+    def example_started(notification)
+      @runner.capture_startup
+      @runner.progress { "rspec:#{notification.example.id.delete_prefix("./")}" }
+    end
 
     def example_finished(notification)
       example = notification.example

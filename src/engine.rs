@@ -62,8 +62,7 @@ async fn narrow(
     worker: &mut Worker,
     o: &Options,
     request: &mut Value,
-    limit: u64,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, &'static str)> {
     let mut locations = BTreeSet::new();
     let mut files = BTreeSet::new();
     let mut discover = false;
@@ -71,20 +70,31 @@ async fn narrow(
     for site in project.sites.iter().filter(|s| s.pending()) {
         // An array entry hit in a group hook can be credited to the preceding
         // example. Measure counterless switches before filtering out any tests.
-        if site.edit.static_site
-            || ignored_fallback(o, coverage, site)
-            || coverage.counterless(&site.path, site.line, site.end_line)
-        {
-            return Ok(project.tests.clone());
+        let reason = if site.edit.static_site {
+            Some("original full suite (static mutation)")
+        } else if ignored_fallback(o, coverage, site) {
+            Some("original full suite (ignored coverage fallback)")
+        } else if coverage.counterless(&site.path, site.line, site.end_line) {
+            Some("original full suite (counterless expression)")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Ok((project.tests.clone(), reason));
         }
         for key in keys(coverage, site)? {
+            let reason = match key.as_str() {
+                "<static>" => "original full suite (static coverage)",
+                "*" => "original full suite (unscoped coverage)",
+                _ => "original full suite (unresolved coverage location)",
+            };
             let Some((file, line)) = key.rsplit_once(':') else {
-                return Ok(project.tests.clone());
+                return Ok((project.tests.clone(), reason));
             };
             if line.parse::<usize>().is_err()
                 || (o.runner.as_deref() != Some("rspec") && !known.contains(file))
             {
-                return Ok(project.tests.clone());
+                return Ok((project.tests.clone(), reason));
             }
             discover |= !known.contains(file);
             files.insert(file.to_owned());
@@ -92,18 +102,23 @@ async fn narrow(
         }
     }
     if files.is_empty() {
-        return Ok(project.tests.clone());
+        return Ok((
+            project.tests.clone(),
+            "original full suite (no coverage locations)",
+        ));
     }
     let locations: Vec<_> = locations.into_iter().collect();
     if !discover {
         request["locations"] = json!(locations);
-        return Ok(files.into_iter().collect());
+        return Ok((files.into_iter().collect(), "original (imported locations)"));
     }
 
     // Shared definitions can belong to several rerun files. Let RSpec enumerate
     // every instance, then require those exact IDs in the real baseline.
     let discovery = json!({"files":project.tests,"dry_run":true,"bail":false});
-    if let Ok(response) = worker.run(discovery, None, limit).await
+    if let Ok(response) = worker
+        .baseline("discovery (shared examples)", discovery, None, None)
+        .await
         && let Ok(examples) = original(response)
         && let Ok(ids) = coverage.matching(&locations, &examples)
         && ids.iter().all(|id| {
@@ -113,8 +128,12 @@ async fn narrow(
         })
     {
         request["tests"] = json!(ids);
+        return Ok((project.tests.clone(), "original (discovered examples)"));
     }
-    Ok(project.tests.clone())
+    Ok((
+        project.tests.clone(),
+        "original full suite (shared example discovery unresolved)",
+    ))
 }
 
 fn original(response: Response) -> Result<Vec<Test>> {
@@ -186,15 +205,14 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let workspace = Workspace::new(o, &project.files)?;
     let mut worker = Worker::new(o, &workspace.root, 0)?;
     let checks = prepare(o, &mut worker).await?;
-    let limit = o.baseline_timeout.saturating_mul(1000);
     // Both probes still measure startup and branches. Only a local baseline
     // needs to collect the per-test map used for selection.
     let track_tests = imported.is_none();
     let mut request = json!({"bail":false, "track_tests":track_tests});
-    let mut files = if let Some(c) = &imported {
-        narrow(project, c, &mut worker, o, &mut request, limit).await?
+    let (mut files, phase) = if let Some(c) = &imported {
+        narrow(project, c, &mut worker, o, &mut request).await?
     } else {
-        project.tests.clone()
+        (project.tests.clone(), "original full suite")
     };
     let narrowed = request.get("tests").is_some() || request.get("locations").is_some();
     request["files"] = json!(files);
@@ -203,7 +221,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let start = Instant::now();
     let mut tests = original(
         worker
-            .run(request.clone(), capture.then_some(dir.path()), limit)
+            .baseline(phase, request.clone(), capture.then_some(dir.path()), None)
             .await?,
     )?;
     let mut timeout_ms = o
@@ -359,7 +377,14 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         switched.insert(path, code);
     }
     if !markers.is_empty() {
-        let mut response = worker.run(request, Some(branch_dir.path()), limit).await?;
+        let mut response = worker
+            .baseline(
+                "instrumented",
+                request,
+                Some(branch_dir.path()),
+                Some(tests.len()),
+            )
+            .await?;
         let probes = std::mem::take(&mut response.probes);
         let probe = original(response).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
@@ -457,8 +482,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         files = project.tests.clone();
         let start = Instant::now();
         tests = original(
-            full.run(json!({"files":files,"bail":false}), None, limit)
-                .await?,
+            full.baseline(
+                "original full suite rerun (startup mutation)",
+                json!({"files":files,"bail":false}),
+                None,
+                None,
+            )
+            .await?,
         )?;
         timeout_ms = timeout_ms.max(
             o.timeout_ms

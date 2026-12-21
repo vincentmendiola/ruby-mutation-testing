@@ -766,6 +766,24 @@ end
     let root = dir.path();
     init_project(root)?;
     write_rspec_coverage(root)?;
+    let progress = run(
+        root,
+        &[
+            "run",
+            "--dry-run-only",
+            "--mutate",
+            "lib/age.rb:4",
+            "--exclude",
+            "MethodBody,ArrayDeclaration",
+            "--coverage-file",
+            "coverage/coverage.json",
+        ],
+    )?;
+    let log = String::from_utf8(progress.stderr)?;
+    assert!(
+        log.contains("original full suite (counterless expression)"),
+        "{log}"
+    );
     let cases = mutants(
         root,
         &[
@@ -2057,6 +2075,27 @@ end
         "contexts":["spec/support/shared.rb:3"]
     });
     fs::write(root.join("coverage.json"), coverage.to_string())?;
+    let progress = run(
+        root,
+        &[
+            "run",
+            "--dry-run-only",
+            "--mutate",
+            "lib/age.rb:2",
+            "--coverage-file",
+            "coverage.json",
+        ],
+    )?;
+    let log = String::from_utf8(progress.stderr)?;
+    assert!(
+        log.contains("baseline discovery")
+            && log.contains("baseline original (discovered examples)")
+            && log.lines().any(
+                |line| line.contains("baseline instrumented files=3 started")
+                    && line.contains("selected=2")
+            ),
+        "{log}"
+    );
     let results = mutants(
         root,
         &[
@@ -2243,5 +2282,55 @@ end
         edit["killedBy"],
         serde_json::json!(["rspec:spec/b_spec.rb[1:1]"])
     );
+    Ok(())
+}
+
+#[test]
+fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
+    for (file, suite, expected) in [
+        (
+            "spec/age_spec.rb",
+            "RSpec.describe 'secret' do\n it('first') {}\n it('secret') { puts 'private'; sleep 30 }\nend",
+            "selected=2 completed=1 last=rspec:spec/age_spec.rb[1:2]",
+        ),
+        (
+            "test/age_test.rb",
+            "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
+            "completed=0 last=minitest:test/age_test.rb:3",
+        ),
+    ] {
+        let dir = project(CODE, file, suite)?;
+        let output = cli(dir.path())?
+            .args([
+                "run",
+                "--shard",
+                "1/1",
+                "--baseline-timeout",
+                "2",
+                "--reporters",
+                if file.starts_with("spec") {
+                    "json"
+                } else {
+                    "progress,json"
+                },
+            ])
+            .args(if file.starts_with("spec") {
+                &["--log-level", "trace"][..]
+            } else {
+                &[]
+            })
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("shard 1/1 baseline original full suite files=1 timed out elapsed=")
+                && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("secret") && !stderr.contains("private"),
+            "{stderr}"
+        );
+    }
     Ok(())
 }

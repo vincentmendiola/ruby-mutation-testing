@@ -5,6 +5,9 @@ require "yaml"
 
 jobs = YAML.load_file(".github/workflows/publish.yml").fetch("jobs")
 abort unless jobs.fetch("benchmark").fetch("if") == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+abort if jobs.fetch("benchmark").key?("needs")
+abort unless jobs.fetch("package").fetch("if").include?("github.event_name == 'workflow_dispatch'")
+abort unless jobs.fetch("test").fetch("steps").any? { it["run"] == "sh script/ci.sh test" }
 publish = jobs.fetch("publish")
 abort if publish.fetch("needs").include?("benchmark")
 steps = publish.fetch("steps")

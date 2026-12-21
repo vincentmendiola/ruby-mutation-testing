@@ -198,6 +198,7 @@ results = {}
 end
 # Distinguish a measured regression from setup errors and invalid workloads in CI.
 if results.values.any? { it[:median] >= 120 }
-  warn "Median reached or exceeded two minutes"
-  exit 42
+  medians = results.map { |name, result| "#{name} #{result.fetch(:median)}s" }.join(", ")
+  File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |file| file.puts "regression=#{medians}" } if ENV["GITHUB_OUTPUT"]
+  abort "Median reached or exceeded two minutes (#{medians})"
 end

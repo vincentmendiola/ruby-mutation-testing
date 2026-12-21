@@ -110,13 +110,13 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
-The workflow builds and installs each native gem, exercises both frameworks, validates reports and tests the gem against its own Ruby code on each PR. It runs strict RuboCop, rustfmt and Clippy.
+PRs run Rust and Ruby tests on Linux and Apple Silicon, plus strict RuboCop, rustfmt and Clippy. Linux reuses the test executable to mutation-test the project’s Ruby code. CI caches Cargo dependencies and installed gems.
 
 Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If either runner’s median reaches 120 seconds, CI opens a [benchmark issue](https://github.com/yknx4/ruby-mutation-testing/labels/benchmark) or adds the measurements to the open one. Close the issue after verifying the fix. Open issues labeled `benchmark` block RubyGems publication. Tags and release dispatches skip the benchmark.
 
 For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
 
-Pushing a tag only stages artifacts. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow verifies all five gems before requesting credentials.
+Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
 
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 

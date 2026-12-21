@@ -294,6 +294,24 @@ pub fn merge(o: &Options) -> Result<bool> {
         digest(selection)? == meta.selection,
         "Incomplete or inconsistent mutation selection"
     );
+    for file in merged["files"]
+        .as_object_mut()
+        .context("Missing files")?
+        .values_mut()
+    {
+        let mutants = file["mutants"].as_array_mut().context("Missing mutants")?;
+        for mutant in mutants.iter() {
+            for key in ["coveredBy", "killedBy"] {
+                if let Some(ids) = mutant.get(key) {
+                    for id in ids.as_array().context("Invalid test references")? {
+                        let id = id.as_str().context("Invalid test ID")?;
+                        ensure!(tests.contains_key(id), "Unknown test {id} in {key}");
+                    }
+                }
+            }
+        }
+        mutants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    }
     for (path, test) in tests.into_values() {
         let file = &mut merged["testFiles"][path];
         if file.is_null() {
@@ -303,16 +321,6 @@ pub fn merge(o: &Options) -> Result<bool> {
             .as_array_mut()
             .context("Missing tests")?
             .push(test);
-    }
-    for file in merged["files"]
-        .as_object_mut()
-        .context("Missing files")?
-        .values_mut()
-    {
-        file["mutants"]
-            .as_array_mut()
-            .context("Missing mutants")?
-            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     }
     report::finish(o, &merged)
 }

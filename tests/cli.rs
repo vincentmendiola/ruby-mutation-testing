@@ -214,7 +214,7 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
             &[
                 "run",
                 "--ids-file",
-                "ids",
+                root.join("ids").to_str().unwrap(),
                 "--output",
                 name,
                 "--coverage-file",
@@ -295,6 +295,16 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
     }
     assert!(merge("0")?.status.success());
     let mut shard: Value = serde_json::from_slice(&fs::read(root.join(one))?)?;
+    for key in ["coveredBy", "killedBy"] {
+        let mut invalid = shard.clone();
+        invalid["files"][SOURCE]["mutants"][0][key] = serde_json::json!(["missing"]);
+        fs::write(root.join(one), invalid.to_string())?;
+        rejects(
+            root,
+            &["merge", one, rest],
+            &format!("Unknown test missing in {key}"),
+        )?;
+    }
     shard["partial"] = true.into();
     fs::write(root.join(one), shard.to_string())?;
     assert_eq!(merge("0")?.status.code(), Some(2));

@@ -130,11 +130,27 @@ pub(crate) fn project_inputs(
         .event_dir
         .clone()
         .unwrap_or_else(|| o.output.join("events"));
+    let ids_file = if sidecar.is_none()
+        && let Some(ids) = &o.ids_file
+    {
+        let root = std::env::current_dir()?;
+        // Resolve checkout aliases without excluding a symlink's target from the fingerprint.
+        let name = ids.file_name().context("Invalid ID list path")?;
+        let mut parent = root.join(ids);
+        parent.pop();
+        parent
+            .canonicalize()?
+            .strip_prefix(root)
+            .ok()
+            .map(|dir| dir.join(name))
+    } else {
+        None
+    };
     for file in &p.files {
         let path = Path::new(file);
         if path == o.incremental_file
             || Some(path) == sidecar
-            || (sidecar.is_none() && o.ids_file.as_deref() == Some(path))
+            || ids_file.as_deref() == Some(path)
             || path == o.output.join("project.json")
             || path == json
             || path == html

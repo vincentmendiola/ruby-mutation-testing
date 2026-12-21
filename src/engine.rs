@@ -385,6 +385,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 Some(tests.len()),
             )
             .await?;
+        ensure!(!response.timeout, "Instrumented baseline timed out");
         let probes = std::mem::take(&mut response.probes);
         let probe = original(response).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {

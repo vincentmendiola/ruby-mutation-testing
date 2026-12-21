@@ -400,6 +400,11 @@ impl Worker {
                 Ok(Err(error)) => {
                     self.stop();
                     if attempt < self.options.retries {
+                        if let Some(path) = request["progress"].as_str()
+                            && Path::new(path).try_exists()?
+                        {
+                            fs::remove_file(path)?;
+                        }
                         self.log("runner failed, retrying in a fresh process")?;
                         continue;
                     }

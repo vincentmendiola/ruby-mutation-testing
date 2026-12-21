@@ -1,0 +1,84 @@
+# frozen_string_literal: true
+
+require "tmpdir"
+require "fileutils"
+require "json"
+
+gemfile = File.realpath(Dir["pkg/*.gem"].fetch(0))
+Dir.mktmpdir("rmt-consumer") do |dir|
+  Dir.mkdir(File.join(dir, "project"))
+  Dir.chdir(File.join(dir, "project")) do
+    ENV["GEM_PATH"] = Gem.path.join(File::PATH_SEPARATOR)
+    ENV["GEM_HOME"] = File.join(dir, ".gems")
+    ENV["PATH"] = "#{Gem.bindir}:#{ENV.fetch("PATH")}"
+    FileUtils.mkdir_p(%w[vendor/cache test spec lib])
+    FileUtils.cp(gemfile, "vendor/cache")
+    File.write("Gemfile", <<~GEMFILE)
+      source "https://rubygems.org"
+      gem "ruby-mutation-testing"
+      gem "rake"
+      gem "minitest"
+      gem "rspec-core"
+      gem "rspec-expectations"
+      gem "railties", "~> 8.1.0"
+    GEMFILE
+    File.write("Rakefile", 'require "ruby_mutation_testing/tasks"')
+    File.write("lib/subject.rb", <<~CODE)
+      class Price
+        def self.double(value)
+          value * 2
+        end
+      end
+    CODE
+    File.write("test/test_subject.rb", <<~CODE)
+      require "minitest/autorun"
+      require_relative "../lib/subject"
+      class PriceTest < Minitest::Test
+        def test_double
+          assert_equal 10, Price.double(5)
+        end
+      end
+    CODE
+    File.write("spec/subject_spec.rb", <<~CODE)
+      require_relative "../lib/subject"
+      RSpec.describe Price do
+        it("doubles") { expect(Price.double(5)).to eq(10) }
+      end
+    CODE
+
+    system("bundle", "install", "--local", "--no-cache", exception: true)
+    system("bundle", "exec", "ruby-mutation-testing", "--version", exception: true)
+    system("bundle", "exec", "ruby", "-rruby_mutation_testing", "-e",
+           'exit RubyMutationTesting.run("--version")', exception: true)
+    system("bundle", "exec", "rake", "mutation:run[--help]", exception: true)
+
+    [false, true].each do |rails|
+      if rails
+        Dir.mkdir("config")
+        File.write("config/environment.rb", <<~CODE)
+          require "rails"
+          require "action_controller/railtie"
+          require "action_view/railtie"
+          class Store < Rails::Application
+            config.eager_load = false
+            config.root = Dir.pwd
+          end
+          Store.initialize!
+        CODE
+        %w[test/test_subject.rb spec/subject_spec.rb].each do |path|
+          source = File.read(path).sub("Price.double(5)", 'ActionView::Base.with_empty_template_cache.empty.render(inline: "<%= Price.double(5) %>").to_i')
+          File.write(path, %(require_relative "../config/environment"\n) + source)
+        end
+      end
+      { "minitest" => "test/test_subject.rb", "rspec" => "spec/subject_spec.rb" }.each do |runner, test|
+        report = "reports/mutation/mutation.json"
+        FileUtils.rm_f(report)
+        system("bundle", "exec", "ruby-mutation-testing", "run", "--runner", runner,
+               "--coverage", "off", "--static", "ignore", "--mutate", "lib/subject.rb",
+               "--tests", test, "--reporters", "json", exception: true)
+        mutants = JSON.parse(File.read(report)).fetch("files").fetch("lib/subject.rb").fetch("mutants")
+        abort "Expected a kill" unless mutants.any? { |m| m.fetch("status") == "Killed" }
+      end
+    end
+  end
+end

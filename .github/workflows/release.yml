@@ -1,0 +1,76 @@
+name: Test and package
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Leave blank to stage only. To publish, select a release tag and type its full name.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, image: 'ruby:4.0-bookworm', platform: x86_64-linux-gnu }
+          - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-bookworm', platform: aarch64-linux-gnu }
+          - { runner: ubuntu-24.04, image: 'ruby:4.0-alpine3.23', platform: x86_64-linux-musl }
+          - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-alpine3.23', platform: aarch64-linux-musl }
+          - { runner: macos-15, platform: arm64-darwin }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        if: runner.os == 'macOS'
+        with:
+          ruby-version: '4.0'
+      - if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD:/app" -w /app ${{ matrix.image }} sh script/ci.sh ${{ matrix.platform }}
+      - if: runner.os == 'macOS'
+        run: sh script/ci.sh ${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg/
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'yknx4/ruby-mutation-testing' && startsWith(github.ref, 'refs/tags/v') && inputs.publish == github.ref_name
+    environment: rubygems.org
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: gem-*
+          merge-multiple: true
+      - name: Verify all five packages before pushing any
+        run: |
+          sha256sum --check *.gem.sha256
+          test "$(ls *.gem | wc -l)" -eq 5
+          for platform in {x86_64,aarch64}-linux-{gnu,musl} arm64-darwin; do
+            test -f "ruby-mutation-testing-${GITHUB_REF_NAME#v}-$platform.gem"
+          done
+      - uses: rubygems/configure-rubygems-credentials@44354d1a44d128dcb972f40e303d154df1d01577
+        with:
+          owner: ${{ vars.RUBYGEMS_OWNER }}
+      - run: |
+          for package in *.gem; do
+            gem push "$package"
+          done

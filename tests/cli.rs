@@ -277,6 +277,56 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
 }
 
 #[test]
+fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
+    // Only MethodBody mutates here. Returning nil still passes the negative case.
+    let dir = project(
+        "def adult?(enabled, age)\n  enabled\nend\n",
+        "test/age_test.rb",
+        &MINI.replace("assert adult?(true", "refute adult?(false"),
+    )?;
+    let root = dir.path();
+    for (shard, output) in [("1/2", "one"), ("2/2", "two")] {
+        run(
+            root,
+            &[
+                "run",
+                "--coverage",
+                "off",
+                "--shard",
+                shard,
+                "--threshold",
+                "100",
+                "--output",
+                output,
+            ],
+        )?;
+    }
+    let one = "one/mutation.json";
+    let two = "two/mutation.json";
+    let merge = ["merge", one, two, "--reporters", "clear-text"];
+    let output = run(root, &merge)?;
+    assert!(String::from_utf8(output.stdout)?.contains("Mutation score 0.00% · 1 mutants"));
+    let mut a: Value = serde_json::from_slice(&fs::read(root.join(one))?)?;
+    let mut b: Value = serde_json::from_slice(&fs::read(root.join(two))?)?;
+    let (empty, full) = if a["files"][SOURCE]["mutants"]
+        .as_array()
+        .is_some_and(|m| !m.is_empty())
+    {
+        (two, one)
+    } else {
+        (one, two)
+    };
+    rejects(root, &["merge", full], "")?;
+    rejects(root, &["merge", full, empty, empty], "")?;
+
+    // All IDs are still present exactly once, but assigned to the wrong shard.
+    std::mem::swap(&mut a["files"], &mut b["files"]);
+    fs::write(root.join(one), a.to_string())?;
+    fs::write(root.join(two), b.to_string())?;
+    rejects(root, &merge, "")
+}
+
+#[test]
 fn static_policy_and_invalid_input_are_explicit() -> Result<()> {
     let dir = project(
         "ADULT = true\n",

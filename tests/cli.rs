@@ -316,6 +316,7 @@ fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
         &MINI.replace("assert adult?(true", "refute adult?(false"),
     )?;
     let root = dir.path();
+    std::os::unix::fs::symlink(SOURCE, root.join("fixture_link"))?;
     for (shard, output) in [("1/2", "reports/one"), ("2/2", "reports/two")] {
         run(
             root,
@@ -354,7 +355,10 @@ fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
     std::mem::swap(&mut a["files"], &mut b["files"]);
     fs::write(root.join(one), a.to_string())?;
     fs::write(root.join(two), b.to_string())?;
-    rejects(root, &merge, "")
+    rejects(root, &merge, "")?;
+    let outside = tempfile::NamedTempFile::new()?;
+    std::os::unix::fs::symlink(outside.path(), root.join("external_link"))?;
+    rejects(root, &["run", "--shard", "1/2"], "File escapes project")
 }
 
 #[test]

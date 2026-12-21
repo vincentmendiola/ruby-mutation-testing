@@ -4,7 +4,7 @@
 use crate::{
     options::Options,
     project::{Project, Site},
-    workspace::save,
+    workspace::{project_file, save},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -135,8 +135,15 @@ pub(crate) fn project_inputs(
         {
             continue;
         }
-        ensure!(!path.is_symlink(), "cannot fingerprint symlink {file}");
-        let data = fs::read(path).with_context(|| format!("fingerprinting {file}"))?;
+        let target;
+        let input = if path.is_symlink() {
+            ensure!(sidecar.is_none(), "cannot fingerprint symlink {file}");
+            target = project_file(&std::env::current_dir()?.canonicalize()?, file)?;
+            target.as_path()
+        } else {
+            path
+        };
+        let data = fs::read(input).with_context(|| format!("fingerprinting {file}"))?;
         // Only reuse shifted offsets for a leading blank-line change.
         // More general movement can alter binding, magic comments or __LINE__.
         let mut offset = 0;

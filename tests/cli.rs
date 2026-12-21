@@ -395,6 +395,53 @@ fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
 }
 
 #[test]
+fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let root = dir.path();
+    fs::write(root.join(".rspec"), "--require spec_helper\n")?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    let args = ["run", "--runner-log", path.to_str().unwrap()];
+    rejects(
+        root,
+        &["run", "--runner-log", "local.log"],
+        "outside the project",
+    )?;
+    for (failure, options) in [
+        ("raise ArgumentError, 'missing setup'", &["run"][..]),
+        (
+            "RSpec.configure { |c| c.before(:suite) { raise ArgumentError, 'missing setup' } }",
+            &args[..],
+        ),
+    ] {
+        fs::write(
+            root.join("spec/spec_helper.rb"),
+            format!("puts 'private stdout'\nwarn 'private stderr'\n{failure}\n"),
+        )?;
+        let output = cli(root)?.args(options).output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(2)
+                && stderr.contains("ArgumentError: missing setup")
+                && stderr.contains("spec/spec_helper.rb:3")
+                && !stderr.contains("private "),
+            "{stderr}"
+        );
+    }
+    let log = fs::read_to_string(&path)?;
+    assert!(log.contains("private stdout") && log.contains("private stderr"));
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    rejects(root, &args, "Cannot create private runner log")?;
+    fs::write(root.join("spec/spec_helper.rb"), "puts 'private output'")?;
+    let success_log = logs.path().join("success.log");
+    mutants(root, &["--runner-log", success_log.to_str().unwrap()])?;
+    assert!(fs::read_to_string(success_log)?.contains("private output"));
+    assert!(!fs::read_to_string(root.join(REPORT))?.contains("private output"));
+    Ok(())
+}
+
+#[test]
 fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
     let dir = project(CODE, "test/age_test.rb", MINI)?;
     let check = "echo existing; if grep -q 'age > 18' lib/age.rb; then echo new; fi; exit 1";

@@ -3,18 +3,40 @@
 module RubyMutationTesting
   # Uses scoped example IDs for execution and definition locations for coverage.
   class RSpecAdapter
+    # RSpec's public :message event mixes arbitrary user messages with formatted
+    # failures (including source). Capture only the exception before formatting.
+    module SuiteFailure
+      attr_reader :suite_failure
+
+      def notify_non_example_exception(exception, *)
+        @suite_failure ||= exception
+        super
+      end
+    end
+
     def initialize(runner)
       @runner = runner
     end
 
     def run(files, tests, bail, locations)
-      RSpec.configuration.reporter.register_listener(self, :example_started, :example_finished)
+      reporter = RSpec.configuration.reporter.extend(SuiteFailure)
+      reporter.register_listener(self, :example_started, :example_finished)
       unless locations.empty?
         RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
       end
       paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
       code = RSpec::Core::Runner.run([bail ? "--fail-fast" : "--no-fail-fast", *paths])
+      raise_suite_failure(reporter.suite_failure)
       raise "RSpec failed outside an example" if RSpec.world.non_example_failure || (code != 0 && !@runner.failed?)
+    end
+
+    def raise_suite_failure(error)
+      return unless error
+
+      root = "#{Dir.pwd}/"
+      frame = error.backtrace_locations&.find { |location| location.absolute_path&.start_with?(root) }
+      site = "#{frame.absolute_path.delete_prefix(root)}:#{frame.lineno}" if frame
+      raise RuntimeError, "RSpec failed outside an example: #{error.class}: #{error.message}", [site].compact
     end
 
     def example_started(*) = @runner.capture_startup

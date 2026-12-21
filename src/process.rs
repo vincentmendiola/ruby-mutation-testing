@@ -198,6 +198,9 @@ impl Worker {
         } else {
             self.command("ruby")
         };
+        if let Some(log) = &self.options.runner_output {
+            cmd.stdout(log.try_clone()?).stderr(log.try_clone()?);
+        }
         cmd.args(&self.options.ruby_arg)
             .arg(lib_dir().join("runner.rb"))
             .arg(path);

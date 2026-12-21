@@ -124,6 +124,25 @@ async fn execute() -> Result<bool> {
         println!("{result}");
         return Ok(true);
     }
+    if let Some(path) = &o.runner_log {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::path::absolute(path)?;
+        let dir = path
+            .parent()
+            .context("Missing runner log directory")?
+            .canonicalize()?;
+        ensure!(
+            !dir.starts_with(fs::canonicalize(".")?),
+            "--runner-log must be outside the project"
+        );
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(path.file_name().context("Missing runner log filename")?))
+            .context("Cannot create private runner log")?;
+        o.runner_output = Some(file.into());
+    }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result=engine::run(o,project)=>result,

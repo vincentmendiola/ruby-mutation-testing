@@ -31,13 +31,24 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
             keys.extend(contexts);
         }
     }
+    if any {
+        return Ok(keys.into_iter().collect());
+    }
     ensure!(
-        any,
+        site.path.ends_with(".rb") && c.counterless(&site.path, site.line, site.end_line),
         "No executable coverage for {}:{} (check SimpleCov filters or explicitly use --coverage off)",
         site.path,
         site.line
     );
-    Ok(keys.into_iter().collect())
+    // An enclosing hit selects candidates, not a verdict. Leave these sites
+    // pending for the disabled-switch baseline, even when the entry has no hits.
+    if let Some(line) = site.edit.array_entry
+        && let Some(contexts) = c.candidates(&site.path, line)?
+        && !contexts.is_empty()
+    {
+        return Ok(contexts);
+    }
+    Ok(vec!["*".into()])
 }
 
 async fn narrow(
@@ -195,6 +206,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     };
 
     let mut uncertain = BTreeSet::new();
+    let mut needs_probe = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for site in project.sites.iter_mut().filter(|s| s.pending()) {
         let mut ids = None;
@@ -202,6 +214,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             && !site.edit.static_site
         {
             let contexts = keys(c, site)?;
+            if c.counterless(&site.path, site.line, site.end_line) {
+                needs_probe.insert(site.index);
+            }
             if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
                 uncertain.insert(site.index);
             }
@@ -302,6 +317,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             );
             // A ternary condition is an expression-level probe. Prefer its
             // boot evidence to declaration hits elsewhere on the same line.
+            if hits.is_some() {
+                needs_probe.remove(&i);
+            }
             if boot.entered(&site.path, line, col) {
                 uncertain.insert(i);
             } else if hits.is_some() {
@@ -315,6 +333,14 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 site.record["coveredBy"] = json!([]);
             }
         }
+    }
+    if let Some(&i) = needs_probe.first() {
+        let site = &project.sites[i];
+        bail!(
+            "Cannot verify expression coverage for {}:{} without a branch probe. Use a temporary copy and check instrumentation, or explicitly choose --coverage off.",
+            site.path,
+            site.line
+        );
     }
     for index in uncertain {
         let site = &mut project.sites[index];

@@ -133,6 +133,187 @@ fn both_runners_distinguish_kills_survivors_and_short_circuits() -> Result<()> {
 }
 
 #[test]
+fn counterless_array_elements_use_the_expression_in_local_and_imported_coverage() -> Result<()> {
+    let dir = project(
+        "def prices(value)\n  [\n    value + 1,\n    value + 2,\n  ]\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("computes prices") { expect(prices(3)).to eq([4, 5]) }
+  it("is unrelated") { expect(2 + 2).to eq(4) }
+end
+"#,
+    )?;
+    // The bundle exclusion is relative to the app, even in a monorepo.
+    let root = &dir.path().join("books");
+    fs::create_dir(root)?;
+    for path in ["lib", "spec"] {
+        fs::rename(dir.path().join(path), root.join(path))?;
+    }
+    for args in [
+        &["init", "-q", ".."][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "test: define a multiline array",
+        ],
+    ] {
+        ensure!(command(root, "git")?.args(args).status()?.success());
+    }
+    let result = command(root, "ruby")?.args([
+        "-Ilib", "-rrspec/core", "-rsimplecov", "-e",
+        "SimpleCov.start { track_tests; formats :json; merging false }; exit RSpec::Core::Runner.run(['spec/price_spec.rb'])"
+    ]).output()?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let file = "coverage/coverage.json";
+    let mut data: Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
+    let args = ["--mutate", "lib/age.rb:4:10-4:10", "--static", "ignore"];
+    let import = ["--coverage-file", file];
+    let gems = root.join("vendor/bundle/ruby/4.0.0/gems/example/lib");
+    fs::create_dir_all(&gems)?;
+    fs::write(gems.join("example.rb"), "# installed dependency")?;
+    for extra in [&[][..], &import[..]] {
+        let cases = mutants(root, &[&args[..], extra].concat())?;
+        let edit = cases
+            .iter()
+            .find(|m| m["replacement"] == "-")
+            .context("missing addition")?;
+        assert_eq!(edit["status"], "Killed", "{edit}");
+        assert_eq!(
+            edit["coveredBy"],
+            serde_json::json!(["rspec:spec/price_spec.rb[1:1]"])
+        );
+    }
+    let verify = [&["run", "--dry-run-only"][..], &args, &import].concat();
+    fs::write(root.join("lib/untracked.rb"), "# application code")?;
+    rejects(root, &verify, "lib/untracked.rb")?;
+    fs::remove_file(root.join("lib/untracked.rb"))?;
+
+    // No usable enclosing counter must widen selection, never borrow a nearby test.
+    let mut wide = data.clone();
+    wide["coverage"][SOURCE]["lines"][2] = Value::Null;
+    wide["coverage"][SOURCE]["contexts"] = serde_json::json!({});
+    fs::write(root.join(file), wide.to_string())?;
+    // A synthetic report with no counters for the entire body cannot probe
+    // the multiline array replacement itself. Select the arithmetic site.
+    let cases = mutants(
+        root,
+        &[
+            &args[..],
+            &import,
+            &["--exclude", "MethodBody,ArrayDeclaration"],
+        ]
+        .concat(),
+    )?;
+    assert!(
+        cases
+            .iter()
+            .any(|m| m["replacement"] == "-" && m["status"] == "Killed")
+    );
+
+    for count in [serde_json::json!(0), serde_json::json!("ignored")] {
+        data["coverage"][SOURCE]["lines"][3] = count.clone();
+        fs::write(root.join(file), data.to_string())?;
+        if count == 0 {
+            let cases = mutants(root, &[&args[..], &import].concat())?;
+            assert!(
+                cases
+                    .iter()
+                    .any(|m| m["replacement"] == "-" && m["status"] == "NoCoverage")
+            );
+        } else {
+            rejects(
+                root,
+                &[&["run"][..], &args, &import].concat(),
+                "No executable coverage",
+            )?;
+        }
+    }
+    data["coverage"]["elsewhere.rb"] = data["coverage"]
+        .as_object_mut()
+        .unwrap()
+        .remove(SOURCE)
+        .unwrap();
+    fs::write(root.join(file), data.to_string())?;
+    rejects(
+        root,
+        &[&["run"][..], &args, &import].concat(),
+        "No executable coverage",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn counterless_array_elements_still_require_branch_hits() -> Result<()> {
+    let dir = project(
+        "def prices(value)\n  [\n    value + 1,\n    value + 2,\n  ]\nend\n",
+        "test/age_test.rb",
+        &MINI.replace(
+            "assert adult?(true, 18)",
+            "assert_raises(NoMethodError) { prices(nil) }",
+        ),
+    )?;
+    let cases = mutants(
+        dir.path(),
+        &["--mutate", "lib/age.rb:4:10-4:10", "--static", "ignore"],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("missing addition")?;
+    assert_eq!(edit["status"], "NoCoverage", "{edit}");
+    assert_eq!(edit["coveredBy"], serde_json::json!([]));
+    assert!(
+        edit["statusReason"]
+            .as_str()
+            .unwrap()
+            .contains("expression")
+    );
+    rejects(
+        dir.path(),
+        &["run", "--mutate", "lib/age.rb:4:10-4:10", "--in-place"],
+        "Cannot verify expression coverage",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn counterless_nested_array_does_not_use_a_deferred_lambda_as_its_entry() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  Array([\n    -> { 2 },\n    v + 2,\n  ])\nend\n",
+        "spec/age_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("calls the lambda") { expect(prices(1).first.call).to eq(2) }
+  it("checks the price") { expect(prices(1).last).to eq(3) }
+end
+"#,
+    )?;
+    let cases = mutants(
+        dir.path(),
+        &["--mutate", "lib/age.rb:4:6-4:6", "--static", "ignore"],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("missing addition")?;
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/age_spec.rb[1:2]"])
+    );
+    Ok(())
+}
+
+#[test]
 fn static_policy_and_invalid_input_are_explicit() -> Result<()> {
     let dir = project(
         "ADULT = true\n",

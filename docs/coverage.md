@@ -2,7 +2,7 @@
 
 Start SimpleCov 1.3.2 in the normal CI job before loading application code. With RSpec, load RSpec Core first so SimpleCov can install its example hook. Configure the existing SimpleCov block with `track_tests` and `formats :json` (or `formats :html, :json`). Include `cover_views` for Rails templates. Use separate processes for parallel tests. Threaded suites share counters and cannot attribute hits to individual tests.
 
-Pass the [public JSON report](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Formatters.md#json-schema-for-coveragejson) with `--coverage-file coverage/coverage.json`. Use a clean checkout of the exact tested commit, including the synthetic merge if CI used one. The command checks the report's Git commit against HEAD. A report alone cannot establish whether a single test job ran every intended test or had uncommitted changes. Publish artifacts only from successful jobs on clean checkouts.
+Pass the [public JSON report](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Formatters.md#json-schema-for-coveragejson) with `--coverage-file coverage/coverage.json`. Use a clean checkout of the exact tested commit, including the synthetic merge if CI used one. The command checks the report's Git commit against HEAD. A report alone cannot establish whether a single test job ran every intended test or had uncommitted changes. Publish artifacts only from successful jobs on clean checkouts. Untracked gems under the app’s `vendor/bundle/` are excluded from the import check. Tracked edits anywhere and untracked application code still invalidate the report.
 
 ## Parallel CI
 
@@ -27,7 +27,9 @@ Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists 
 
 ## Selection semantics
 
-The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.
+The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. MRI can execute a multiline array element without assigning it a line counter. For an explicit `null` in a Ruby report, the runner can use the entry call of a standalone array to select candidate tests. Otherwise it includes the full selection. A branch probe must confirm whether the expression ran. If instrumentation is unavailable (including `--in-place`), the run stops. Missing files and explicitly ignored lines still fail when no executable data covers the mutation. A measured zero remains uncovered.
+
+Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.
 
 ## Linux preload workers
 

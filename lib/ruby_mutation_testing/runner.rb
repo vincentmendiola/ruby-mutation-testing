@@ -59,6 +59,8 @@ module RubyMutationTesting
 
   # The Rust supervisor starts this process as a Linux child subreaper.
   module Preloader
+    class UnsafeThreads < RuntimeError; end
+
     private
 
     def preload
@@ -73,22 +75,42 @@ module RubyMutationTesting
 
       File.write("#{@output}.ready", "")
       $stdin.each_line { |line| run_child(JSON.parse(line)) }
+    rescue UnsafeThreads => e
+      write(error: e.message)
+      exit 1
     end
 
     # Active Record marks its reaper inside the new thread. Allow it to
     # initialize before rejecting the worker, without relaxing the check.
     def wait_for_safe_threads
       10.times do
-        return if fork_safe?
+        return if unsafe_threads.empty?
 
         sleep 0.01
       end
-      raise "Unsafe preload: background threads present" unless fork_safe?
+      threads = unsafe_threads
+      return if threads.empty?
+
+      message = "Unsafe preload: background threads present"
+      message += " (#{threads.first(8).map { thread_label(it) }.join(", ")})" if @request&.fetch("verbose", false)
+      raise UnsafeThreads, message
+    end
+
+    def thread_label(thread)
+      label = thread.name || thread_source(thread)
+      return "unnamed" unless label&.ascii_only? && label.match?(/\A[\w .:-]+\z/)
+
+      label[0, 64]
+    end
+
+    def thread_source(thread)
+      path = thread.backtrace_locations&.rfind { it.path&.end_with?(".rb") }&.path
+      File.basename(path) if path
     end
 
     # Rails discards pools after fork and marks its own reaper safe.
-    def fork_safe?
-      Thread.list.all? do |thread|
+    def unsafe_threads
+      Thread.list.reject do |thread|
         thread == Thread.current || (thread.name == "AR Pool Reaper" && thread.thread_variable_get(:fork_safe))
       end
     end

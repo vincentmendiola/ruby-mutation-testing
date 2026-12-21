@@ -568,3 +568,37 @@ fn both_runners_match_fresh_verdicts_after_incremental_edits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn verbose_counts_mutations_by_execution_mode() -> Result<()> {
+    let dir = project(
+        "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",
+        "test/age_test.rb",
+        MINI,
+    )?;
+    for mode in ["off", "auto"] {
+        let output = run(
+            dir.path(),
+            &[
+                "run",
+                "--verbose",
+                "--preload",
+                mode,
+                "--reporters",
+                "json",
+                "--mutate",
+                "lib/age.rb:3",
+                "--exclude",
+                "MethodBody,ConditionalExpression",
+            ],
+        )?;
+        let expected = if cfg!(target_os = "linux") && mode == "auto" {
+            "Mutations executed: 2 preloaded, 0 fresh"
+        } else {
+            "Mutations executed: 0 preloaded, 2 fresh"
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    Ok(())
+}

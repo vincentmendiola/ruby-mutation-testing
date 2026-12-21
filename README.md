@@ -75,6 +75,8 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
 | Check code | `--build-command` prepares the copy. Repeat `--checker` with project commands. Exit 0 is clean, 1 emits stable line diagnostics, other failures abort. New diagnostics become CompileError. |
 | Extend | [Ruby plugins](docs/plugins.md) support ignore, checker, runner and reporter hooks. |
 
+Use `--verbose` to see up to eight blocking thread names or Ruby source basenames for unnamed threads. The execution summary counts each mutation once by its final attempt, including fresh retries. Baseline runs, cached results and mutations rejected before the runner starts are excluded.
+
 The Linux fast path verifies disabled switches in the original suite before activating one in each fork. Static edits, unsupported expressions, macOS and unsafe preload conditions use fresh processes. Use `--max-worker-reuse` to recycle the preloader. The baseline uses worker 0. Each mutation worker has its own `RMT_WORKER`. With a database configuration the default is serial. To enable parallel databases, provision disposable test databases and set a URL such as `RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'`. Isolate queues, caches and other external resources in the test setup too.
 
 Prefer the default temporary copy. An explicit `--in-place` run uses one worker and journals source before each edit. After a hard crash run `ruby-mutation-testing recover` from the same project. Concurrent edits stop automatic recovery. Compare the original stored in `.ruby-mutation-recovery.json` with the live file before resolving such a conflict.

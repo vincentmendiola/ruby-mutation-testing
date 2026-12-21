@@ -1438,3 +1438,46 @@ end
     );
     Ok(())
 }
+
+#[test]
+fn ignored_coverage_rechecks_survivors_when_rspec_attributes_setup_to_the_previous_file()
+-> Result<()> {
+    let dir = project(
+        "def age(value)\n  # simplecov:disable\n  value + 1\n  # simplecov:enable\nend\ndef other = 2\n",
+        "spec/a_spec.rb",
+        "require 'age'\nRSpec.describe('other') { it('passes') { expect(other).to eq(2) } }",
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/b_spec.rb"),
+        r#"require "age"
+RSpec.describe "age" do
+  before(:context) { @age = age(3) }
+  it("computes age") { expect(@age).to eq(4) }
+end
+"#,
+    )?;
+    let cases = mutants(
+        root,
+        &[
+            "--mutate",
+            "lib/age.rb:3",
+            "--exclude",
+            "MethodBody",
+            "--static",
+            "run",
+            "--ignored-coverage",
+            "fallback",
+        ],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("missing addition")?;
+    assert_eq!(edit["status"], "Killed", "{edit}");
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/b_spec.rb[1:1]"])
+    );
+    Ok(())
+}

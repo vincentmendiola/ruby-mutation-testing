@@ -15,7 +15,7 @@ use ruby_mutation_testing::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
     sync::Arc,
     time::Instant,
@@ -150,6 +150,7 @@ struct Baseline {
     timeout_ms: u64,
     switched: HashMap<String, String>,
     switch_ids: HashSet<usize>,
+    fallbacks: HashSet<usize>,
 }
 
 fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
@@ -211,7 +212,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         imported
     };
 
-    let mut fallbacks = 0;
+    let mut fallbacks = HashSet::new();
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
@@ -228,11 +229,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 uncertain.insert(site.index);
             }
             if ignored_fallback(o, c, site) {
-                fallbacks += 1;
-                ids = file_tests
-                    .entry(site.path.clone())
-                    .or_insert_with(|| c.covering_files(&site.path, &tests, &project.tests))
-                    .clone();
+                fallbacks.insert(site.index);
+                if !o.no_bail {
+                    ids = file_tests
+                        .entry(site.path.clone())
+                        .or_insert_with(|| c.covering_files(&site.path, &tests, &project.tests))
+                        .clone();
+                }
             } else {
                 let contexts = keys(c, site)?;
                 if contexts.iter().any(|s| s == "<static>") {
@@ -268,10 +271,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 .push(site.index);
         }
     }
-    if fallbacks > 0 {
+    if !fallbacks.is_empty() {
         o.log(
             Level::Info,
-            &format!("Ignored coverage fallback used for {fallbacks} mutation sites"),
+            &format!(
+                "Ignored coverage fallback used for {} mutation sites",
+                fallbacks.len()
+            ),
         )?;
     }
     let mut switched = HashMap::new();
@@ -401,6 +407,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         timeout_ms,
         switched,
         switch_ids,
+        fallbacks,
     })
 }
 
@@ -502,14 +509,16 @@ async fn execute(
     let mut uses = 0;
     let mut installed = HashMap::new();
     let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
-    for mut site in jobs {
+    let mut jobs = VecDeque::from(jobs);
+    while let Some(mut site) = jobs.pop_front() {
         let tests = if site.edit.static_site {
             &all_tests
         } else {
             site.record.get("coveredBy").unwrap_or(&all_tests)
         };
         let req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
-        if !preload_failed && eligible(&site) {
+        let can_preload = !preload_failed && eligible(&site);
+        if can_preload {
             if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {
                 worker.stop();
                 if installed.is_empty() {
@@ -535,27 +544,38 @@ async fn execute(
                     Err(e) => return Err(e),
                 }
             }
-            if loaded {
-                let r = worker.run(req.clone(), None, base.timeout_ms).await?;
-                if r.timeout || r.error.is_some() {
-                    loaded = false;
-                    worker.stop();
-                }
-                classify(&mut site, r);
-                uses += 1;
-                tx.send(site).await?;
-                continue;
-            }
         } else if o.preload == Preload::Required && !site.edit.static_site {
             bail!("No safe preload for {}:{}", site.path, site.line)
         }
-        worker.stop();
-        loaded = false;
-        for (path, original) in installed.drain() {
-            ws.restore(path, &original)?
+        // SimpleCov can attribute before(:context) to the preceding spec. A
+        // candidate kill is conclusive, but a survivor needs the full suite.
+        let confirm = base.fallbacks.contains(&site.index)
+            && tests
+                .as_array()
+                .is_some_and(|ids| ids.len() < base.tests.len());
+        if can_preload && loaded {
+            let r = worker.run(req, None, base.timeout_ms).await?;
+            if r.timeout || r.error.is_some() {
+                loaded = false;
+                worker.stop();
+            }
+            classify(&mut site, r);
+            uses += 1;
+        } else {
+            worker.stop();
+            loaded = false;
+            for (path, original) in installed.drain() {
+                ws.restore(path, &original)?
+            }
+            fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
         }
-        fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
-        tx.send(site).await?;
+        if confirm && site.record["status"] == "Survived" {
+            site.status("Pending", "");
+            site.record.as_object_mut().unwrap().remove("coveredBy");
+            jobs.push_front(site);
+        } else {
+            tx.send(site).await?;
+        }
     }
     Ok((worker.preloaded, worker.fresh))
 }

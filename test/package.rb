@@ -56,6 +56,35 @@ def run_standalone
   File.rename("Gemfile.saved", "Gemfile")
 end
 
+def run_vendored
+  File.write("Gemfile", <<~GEMFILE)
+    source "https://rubygems.org"
+    gem "ruby-mutation-testing"
+    gem "minitest"
+  GEMFILE
+  %w[minitest drb prism simplecov].each do |name|
+    FileUtils.cp(Gem::Specification.find_by_name(name).cache_file, "vendor/cache")
+  end
+  FileUtils.rm_f("config/environment.rb")
+  File.write("test/test_subject.rb", <<~CODE)
+    require "minitest/autorun"
+    require_relative "../lib/subject"
+    class VendorTest < Minitest::Test
+      def test_double
+        assert_equal ENV.fetch("EXPECTED_PATH"), Bundler.bundle_path.dirname.dirname.to_s
+        assert_equal 10, Price.double(5)
+      end
+    end
+  CODE
+  ENV["EXPECTED_PATH"] = File.join(File.realpath("."), "vendor/bundle")
+  ENV["BUNDLE_APP_CONFIG"] = ".bundle"
+  system("bundle", "config", "set", "--local", "path", "vendor/bundle", exception: true)
+  system("bundle", "install", "--local", exception: true)
+  system(File.join(ENV.fetch("GEM_HOME"), "bin", "ruby-mutation-testing"), "run", "--runner", "minitest",
+         "--mutate", "lib/subject.rb", "--tests", "test/test_subject.rb",
+         "--static", "ignore", "--reporters", "json", exception: true,)
+end
+
 schema = if ENV["RMT_REPORT_SCHEMA"]
            File.read(ENV.fetch("RMT_REPORT_SCHEMA"))
          else
@@ -109,5 +138,6 @@ Dir.mktmpdir("rmt-consumer") do |dir|
         abort "Expected a kill" unless mutants.any? { |m| m.fetch("status") == "Killed" }
       end
     end
+    run_vendored
   end
 end

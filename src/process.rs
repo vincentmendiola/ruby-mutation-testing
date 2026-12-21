@@ -75,13 +75,32 @@ pub struct Worker {
     root: PathBuf,
     worker: usize,
     scratch: TempDir,
+    bundle_path: Option<PathBuf>,
     parent: Option<Group>,
     seq: u64,
 }
 
 impl Worker {
     pub fn new(o: &Options, root: &Path, worker: usize) -> Result<Self> {
+        // Bundler resolves local settings against its Gemfile. Read them before
+        // switching to a workspace that deliberately omits .bundle and installed gems.
+        let bundle_path = if root.join("Gemfile").is_file() && !o.in_place {
+            let result = std::process::Command::new("ruby")
+                .args(["-rbundler", "-e", "path = Bundler.settings.path; print File.expand_path(path.base_path, Bundler.root) unless path.use_system_gems?"])
+                .env_remove("STRYKER_DASHBOARD_API_KEY")
+                .output().context("Resolving project bundle path")?;
+            ensure!(
+                result.status.success(),
+                "Failed to resolve project bundle path: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let path = PathBuf::from(String::from_utf8(result.stdout)?);
+            path.is_absolute().then_some(path)
+        } else {
+            None
+        };
         Ok(Self {
+            bundle_path,
             options: o.clone(),
             root: root.canonicalize()?,
             worker,
@@ -116,6 +135,9 @@ impl Worker {
             .env_remove("STRYKER_DASHBOARD_API_KEY");
         if self.root.join("Gemfile").exists() {
             cmd.env("BUNDLE_GEMFILE", self.root.join("Gemfile"));
+            if let Some(path) = &self.bundle_path {
+                cmd.env("BUNDLE_PATH", path);
+            }
         }
         if let Some(url) = &self.options.database_url {
             cmd.env(

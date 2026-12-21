@@ -110,7 +110,9 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
-The workflow builds and installs each native gem, exercises both frameworks, validates reports, tests the gem against its own Ruby code and times the [Rails PR workload](script/benchmark.rb). It runs strict RuboCop, rustfmt and Clippy.
+The workflow builds and installs each native gem, exercises both frameworks, validates reports and tests the gem against its own Ruby code on each PR. It runs strict RuboCop, rustfmt and Clippy.
+
+Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If either runner’s median reaches 120 seconds, CI opens a [benchmark issue](https://github.com/yknx4/ruby-mutation-testing/labels/benchmark) or adds the measurements to the open one. Close the issue after verifying the fix. Open issues labeled `benchmark` block RubyGems publication. Tags and release dispatches skip the benchmark.
 
 For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
 

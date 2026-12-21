@@ -238,6 +238,15 @@ impl Coverage {
         Ok(())
     }
 
+    /// Only an explicit null is a missing MRI counter. Missing data and
+    /// SimpleCov's "ignored" marker must still fail coverage validation.
+    pub fn counterless(&self, path: &str, start: usize, end: usize) -> bool {
+        self.coverage
+            .get(path)
+            .and_then(|f| f.lines.get(start.saturating_sub(1)..end))
+            .is_some_and(|lines| !lines.is_empty() && lines.iter().all(serde_json::Value::is_null))
+    }
+
     pub fn candidates(&self, path: &str, line: usize) -> Result<Option<Vec<String>>> {
         let bit = line
             .checked_sub(1)

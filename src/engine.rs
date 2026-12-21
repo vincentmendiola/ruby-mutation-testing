@@ -31,13 +31,24 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
             keys.extend(contexts);
         }
     }
+    if any {
+        return Ok(keys.into_iter().collect());
+    }
     ensure!(
-        any,
+        site.path.ends_with(".rb") && c.counterless(&site.path, site.line, site.end_line),
         "No executable coverage for {}:{} (check SimpleCov filters or explicitly use --coverage off)",
         site.path,
         site.line
     );
-    Ok(keys.into_iter().collect())
+    // An enclosing hit selects candidates, not a verdict. Leave these sites
+    // pending for the disabled-switch baseline, even when the entry has no hits.
+    if let Some(line) = site.edit.array_entry
+        && let Some(contexts) = c.candidates(&site.path, line)?
+        && !contexts.is_empty()
+    {
+        return Ok(contexts);
+    }
+    Ok(vec!["*".into()])
 }
 
 fn narrow(project: &Project, coverage: &Coverage) -> Result<(Vec<String>, Vec<String>)> {

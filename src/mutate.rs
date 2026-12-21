@@ -21,6 +21,8 @@ pub struct Mutation {
     pub operator: String,
     pub ignored: Option<String>,
     pub static_site: bool,
+    #[serde(skip)]
+    pub array_entry: Option<usize>,
 }
 
 // (compiled start, template start, length), in bytes
@@ -302,6 +304,27 @@ impl Catalog<'_, '_> {
             .parents
             .iter()
             .any(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
+        // MRI can give only the first array element a line counter. Evaluation
+        // of a later element requires entering the first, but a deferred block
+        // can run in a different test from the one that built the array.
+        let array_entry = self
+            .parents
+            .iter()
+            .rev()
+            .take_while(|n| {
+                !matches!(
+                    n,
+                    Node::StatementsNode { .. }
+                        | Node::BlockNode { .. }
+                        | Node::LambdaNode { .. }
+                        | Node::DefNode { .. }
+                )
+            })
+            .find_map(|n| n.as_array_node())
+            .and_then(|a| a.elements().iter().next())
+            .map(|first| first.location())
+            .filter(|loc| loc.start_line() == loc.end_line())
+            .map(|loc| loc.start_line() as usize);
         self.edits.push(Mutation {
             start,
             end,
@@ -309,6 +332,7 @@ impl Catalog<'_, '_> {
             operator: operator.into(),
             ignored: None,
             static_site,
+            array_entry,
         });
     }
 }

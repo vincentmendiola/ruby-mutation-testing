@@ -50,6 +50,8 @@ def check_grants(owner, connection)
     "GRANT CREATE ON SCHEMA public TO reader" => "REVOKE CREATE ON SCHEMA public FROM reader",
     "CREATE SCHEMA owned AUTHORIZATION reader" => "DROP SCHEMA owned",
     "GRANT EXECUTE ON FUNCTION elevated() TO reader" => "REVOKE EXECUTE ON FUNCTION elevated() FROM reader",
+    "GRANT UPDATE ON LARGE OBJECT 42 TO reader" => "REVOKE UPDATE ON LARGE OBJECT 42 FROM reader",
+    "GRANT UPDATE ON LARGE OBJECT 42 TO PUBLIC" => "REVOKE UPDATE ON LARGE OBJECT 42 FROM PUBLIC",
     "GRANT owner TO reader" => "REVOKE owner FROM reader",
     "ALTER ROLE reader RESET default_transaction_read_only" => "ALTER ROLE reader SET default_transaction_read_only=on",
   }.each do |grant, revoke|
@@ -69,6 +71,7 @@ with_cluster do |owner|
     REVOKE CREATE ON SCHEMA public FROM PUBLIC;
     CREATE TABLE items (id integer);
     CREATE SEQUENCE serials;
+    SELECT lo_create(42);
     CREATE FUNCTION elevated() RETURNS int LANGUAGE SQL SECURITY DEFINER AS 'SELECT 1';
     REVOKE EXECUTE ON FUNCTION elevated() FROM PUBLIC;
     INSERT INTO items VALUES (7);

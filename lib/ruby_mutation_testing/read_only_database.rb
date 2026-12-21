@@ -38,6 +38,11 @@ module RubyMutationTesting
                         THEN pg_catalog.has_table_privilege(oid, 'MAINTAIN') ELSE false END
               ELSE false END
           )
+          AND pg_catalog.current_setting('lo_compat_privileges') = 'off'
+          AND NOT EXISTS (
+            SELECT FROM pg_catalog.pg_largeobject_metadata lo, pg_catalog.aclexplode(lo.lomacl) acl
+            WHERE acl.grantee IN (0, r.oid) AND acl.privilege_type = 'UPDATE'
+          )
           AND NOT EXISTS (
             SELECT FROM pg_catalog.pg_proc WHERE prosecdef AND pg_catalog.has_function_privilege(oid, 'EXECUTE')
           )

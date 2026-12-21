@@ -29,7 +29,13 @@ The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2
 
 Ruby also uses `NumericLiteral`, `Range`, `SymbolLiteral`, `MethodBody`, `DefaultArgument`, `KeywordDefault`, `ControlFlow`, `Delegation`, `Rescue`, `Ensure` and `NilGuard`. Exact duplicate edits appear once. A Rails-specific edit takes priority over an identical generic edit.
 
-Regex mutations inspect source tokens. Character classes, escapes and options in complex or interpolated expressions can have different runtime meanings. Dynamic pattern values are not evaluated during discovery. Check the resulting mutation with the target Ruby.
+### Regex scope
+
+[StrykerJS selects level 1](https://github.com/stryker-mutator/stryker-js/blob/v10.2.0/packages/instrumenter/src/mutators/regex-mutator.ts) from [Weapon RegeX 2.0](https://github.com/stryker-mutator/weapon-regex/blob/v2.0.0/README.md#supported-mutators). Ruby covers the seven families in that level through source tokens. It removes beginning and end anchors, negates bracket classes, predefined classes and Unicode properties, removes whole quantifiers including lazy or possessive suffixes, and reverses positive and negative lookahead and lookbehind.
+
+Additional mutations change repetition counts and selected Ruby flags. For example, the runner removes `m` when it sees an unescaped wildcard outside a class. It skips comments in extended mode, escaped punctuation, named backreference payloads and Unicode code point escapes. It avoids deleting an exact single repetition such as `{1}`.
+
+Discovery does not evaluate dynamic patterns. For constructors it requires one literal argument whose source bytes match the Ruby string value. For interpolated patterns it inspects static fragments, skipping class-bearing patterns and flag edits. It conservatively skips inline comments, conditional groups, control escapes and parts requiring extended-mode scope tracking. This token pass cannot prove semantic equivalence or model every Onigmo option. The `regex_tokens_do_not_mutate_escape_payloads_or_suffixes` and `regex_mutations_change_real_ruby_matches` tests check spans and actual Ruby matching outcomes.
 
 ## Rails
 

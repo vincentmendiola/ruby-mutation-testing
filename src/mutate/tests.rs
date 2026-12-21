@@ -402,3 +402,95 @@ fn expression_context_and_constructor_rules() {
             .any(|m| m.operator == "ConditionalExpression" && m.replacement == "true")
     );
 }
+
+#[test]
+fn regex_tokens_do_not_mutate_escape_payloads_or_suffixes() -> Result<()> {
+    for source in [
+        r"/\u{61}\x41\\d\?\*\+\^\$/",
+        r"/\./m",
+        r"/\ /x",
+        r"/(?# ?*+^$)abc/",
+        r"/(?<name>a)\k<name>/",
+        r#"Regexp.new("\\d")"#, // Ruby string unescaping changes byte positions.
+        r"Regexp.new('abc+', Regexp::EXTENDED)",
+    ] {
+        let edits = generate("pattern.rb", source, false)?;
+        assert!(
+            !edits.iter().any(|m| m.operator == "Regex"),
+            "{source}: {edits:?}"
+        );
+    }
+    for (source, expected) in [
+        (r"/\d/ixm", vec![("d", "D")]),
+        (r"/[[:alpha:]*+?$]/", vec![("[", "[^")]),
+        (r"/[^a-z]/", vec![("[^", "[")]),
+        (r"/\p{Lu}\P{Nd}/", vec![("p", "P"), ("P", "p")]),
+        (
+            r"/a??b+?c*?d++e*+f?+/",
+            vec![
+                ("??", ""),
+                ("+?", ""),
+                ("*?", ""),
+                ("++", ""),
+                ("*+", ""),
+                ("?+", ""),
+            ],
+        ),
+        (r"/a{1}/", vec![("1", "0")]),
+        (r"/a{2,4}?/", vec![("{2,4}?", ""), ("2", "1")]),
+        (r"/a{,4}/", vec![("{,4}", "")]),
+        (
+            r"/(?<=a)b(?=c)(?!d)(?<!x)/",
+            vec![("=", "!"), ("=", "!"), ("!", "="), ("!", "=")],
+        ),
+        (r"/é .b/imx", vec![("i", ""), ("m", ""), ("x", "")]),
+        ("/a # $^?+*\nb/x", vec![]),
+    ] {
+        let edits = generate("pattern.rb", source, false)?;
+        let actual = edits
+            .iter()
+            .filter(|m| m.operator == "Regex")
+            .map(|m| (&source[m.start..m.end], m.replacement.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn regex_mutations_change_real_ruby_matches() -> Result<()> {
+    let mut script = String::new();
+    for (source, old, new, value) in [
+        (r"/\p{Lu}/", "p", "P", "A"),
+        (r"/[\d]/", "d", "D", "3"),
+        (r"/[^abc]/", "[^", "[", "a"),
+        (r"/a(?=b)/", "=", "!", "ab"),
+        (r"/(?<!x)a/", "!", "=", "xa"),
+        (r"/a{2,4}?/", "{2,4}?", "", "a"),
+        (r"/^a++b/", "++", "", "aab"),
+        (r"/a.b/m", "m", "", "a\\nb"),
+        (r"/abc/i", "i", "", "ABC"),
+        (r"/a b/x", "x", "", "ab"),
+        (r"Regexp.new('\d+')", "d", "D", "4"),
+    ] {
+        let edits = generate("pattern.rb", source, false)?;
+        let edit = edits
+            .iter()
+            .find(|m| {
+                m.operator == "Regex" && &source[m.start..m.end] == old && m.replacement == new
+            })
+            .unwrap();
+        let mut changed = source.to_owned();
+        changed.replace_range(edit.start..edit.end, new);
+        script.push_str(&format!(
+            "raise if {source}.match?(\"{value}\") == {changed}.match?(\"{value}\")\n"
+        ));
+    }
+    let out = Command::new("ruby").args(["-e", &script]).output()?;
+    assert!(
+        out.status.success(),
+        "{}\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}

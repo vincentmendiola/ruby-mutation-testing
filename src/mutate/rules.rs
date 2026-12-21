@@ -100,8 +100,14 @@ impl Catalog<'_, '_> {
                             "StringLiteral",
                         )
                     }
-                } else if matches!(parent, Some(InterpolatedRegularExpressionNode { .. })) {
-                    self.regex(s.content_loc());
+                } else if let Some(rx) =
+                    parent.and_then(|n| n.as_interpolated_regular_expression_node())
+                {
+                    let part = s.content_loc();
+                    // Do not interpret a fragment split inside a class or escape.
+                    if !text(&rx.location()).contains('[') && !text(&part).ends_with('\\') {
+                        self.regex(part, rx.is_extended(), None);
+                    }
                 }
             }
             InterpolatedStringNode { .. } => {
@@ -121,14 +127,8 @@ impl Catalog<'_, '_> {
             }
             RegularExpressionNode { .. } => {
                 let rx = n.as_regular_expression_node().unwrap();
-                self.regex(rx.content_loc());
-                self.flags(rx.closing_loc());
+                self.regex(rx.content_loc(), rx.is_extended(), Some(rx.closing_loc()));
             }
-            InterpolatedRegularExpressionNode { .. } => self.flags(
-                n.as_interpolated_regular_expression_node()
-                    .unwrap()
-                    .closing_loc(),
-            ),
             RangeNode { .. } => {
                 let range = n.as_range_node().unwrap();
                 if range.right().is_some() {
@@ -365,8 +365,11 @@ impl Catalog<'_, '_> {
                 .arguments()
                 .and_then(|args| args.arguments().iter().next())
                 .and_then(|a| a.as_string_node())
+            && arg.content_loc().as_slice() == arg.unescaped()
+            && c.arguments()
+                .is_some_and(|args| args.arguments().len() == 1)
         {
-            self.regex(arg.content_loc());
+            self.regex(arg.content_loc(), false, None);
         }
         let new = match name {
             "all?" => "any?",
@@ -430,79 +433,140 @@ impl Catalog<'_, '_> {
         }
     }
 
-    fn regex(&mut self, loc: Location) {
-        let mut chars = text(&loc).char_indices();
-        let mut in_class = false;
-        while let Some((i, ch)) = chars.next() {
-            let start = loc.start() as usize + i;
-            if ch == '\\' {
-                if let Some((_, escaped)) = chars.next() {
-                    match escaped {
-                        'w' | 'W' | 's' | 'S' | 'd' | 'D' => self.replace(
-                            start + 1,
-                            start + 2,
-                            &if escaped.is_uppercase() {
-                                escaped.to_lowercase().to_string()
-                            } else {
-                                escaped.to_uppercase().to_string()
-                            },
-                            "Regex",
-                        ),
-                        'A' | 'z' | 'Z' | 'b' | 'B' if !in_class => {
-                            self.replace(start, start + 2, "", "Regex")
-                        }
-                        _ => {}
-                    }
-                }
-            } else if ch == '[' && !in_class {
-                in_class = true;
-                if chars.as_str().starts_with('^') {
-                    self.replace(start, start + 2, "[", "Regex")
-                } else {
-                    self.replace(start, start + 1, "[^", "Regex")
-                }
-            } else if ch == ']' {
-                in_class = false
-            } else if !in_class {
-                match ch {
-                    '{' => {
-                        if let Some((bounds, _)) = chars.as_str().split_once('}') {
-                            let (min, max) = bounds.split_once(',').unwrap_or((bounds, ""));
-                            if !min.is_empty()
-                                && min.bytes().all(|b| b.is_ascii_digit())
-                                && max.bytes().all(|b| b.is_ascii_digit())
-                                && let Ok(value) = min.parse::<u32>()
-                            {
-                                let replacement = if value > 0 {
-                                    value - 1
-                                } else if max == "0" {
-                                    continue;
-                                } else {
-                                    1
-                                };
-                                self.replace(
-                                    start + 1,
-                                    start + 1 + min.len(),
-                                    &replacement.to_string(),
-                                    "Regex",
-                                )
+    fn regex(&mut self, loc: Location, extended: bool, closing: Option<Location>) {
+        // Match multi-byte escapes and group headers before punctuation.
+        // Token scanning cannot resolve arbitrary dynamic patterns. A full
+        // Onigmo syntax tree would be needed for scoped options and references.
+        static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"\\(?:[pPuox]\{[^}]*\}|[kg]<[^>]*>|[kg]'[^']*'|(?s:.))",
+                r"|\(\?(?:[=!]|<[=!]|<[A-Za-z_]\w*>|'[A-Za-z_]\w*'|[imx-]*[:)]|>|~)",
+                r"|\[:\^?[[:alpha:]]+:\]",
+                r"|\{(?:[0-9]+(?:,[0-9]*)?|,[0-9]+)\}\??",
+                r"|[+*?][+?]?|(?s:.)",
+            ))
+            .unwrap()
+        });
+        let pattern = text(&loc);
+        if pattern.contains("(?#")
+            || pattern.contains("(?(")
+            || pattern.contains(r"\c")
+            || pattern.contains(r"\C-")
+            || pattern.contains(r"\M-")
+        {
+            return;
+        }
+        let mut case = false;
+        let mut wildcard = false;
+        let mut spaces = false;
+        let mut depth = 0usize;
+        let mut skip = 0;
+        for m in TOKENS.find_iter(pattern) {
+            if m.start() < skip {
+                continue;
+            }
+            let token = m.as_str();
+            let following = &pattern[m.end()..];
+            let start = loc.start() as usize + m.start();
+            let end = start + token.len();
+            if token.chars().count() == 1 {
+                let ch = token.chars().next().unwrap();
+                case |= ch.is_alphabetic();
+                wildcard |= depth == 0 && ch == '.';
+                spaces |= depth == 0 && ch.is_whitespace();
+            }
+            match token {
+                "[" => {
+                    if depth == 0 {
+                        if let Some(after) = following.strip_prefix('^') {
+                            if !after.starts_with('^') {
+                                self.replace(start, start + 2, "[", "Regex")
                             }
+                        } else {
+                            self.replace(start, end, "[^", "Regex")
                         }
                     }
-                    '^' | '$' => self.replace(start, start + 1, "", "Regex"),
-                    '+' => self.replace(start, start + 1, "*", "Regex"),
-                    '*' => self.replace(start, start + 1, "+", "Regex"),
-                    '?' if !text(&loc)[..i].ends_with(['(', '+', '*', '?']) => {
-                        self.replace(start, start + 1, "", "Regex")
-                    }
-                    _ => {}
+                    depth += 1;
                 }
+                "]" => depth = depth.saturating_sub(1),
+                r"\w" | r"\W" | r"\d" | r"\D" | r"\s" | r"\S" | r"\h" | r"\H" => {
+                    let value = &token[1..];
+                    let flipped = if value.as_bytes()[0].is_ascii_lowercase() {
+                        value.to_ascii_uppercase()
+                    } else {
+                        value.to_ascii_lowercase()
+                    };
+                    self.replace(start + 1, end, &flipped, "Regex");
+                }
+                _ if token.starts_with(r"\p{") || token.starts_with(r"\P{") => {
+                    self.replace(
+                        start + 1,
+                        start + 2,
+                        if token.as_bytes()[1] == b'p' {
+                            "P"
+                        } else {
+                            "p"
+                        },
+                        "Regex",
+                    );
+                }
+                _ if depth > 0 => {}
+                "#" if extended => {
+                    skip = following.find('\n').map_or(pattern.len(), |n| m.end() + n)
+                }
+                "^" | "$" | r"\A" | r"\z" | r"\Z" | r"\b" | r"\B" => {
+                    self.replace(start, end, "", "Regex")
+                }
+                "(?=" | "(?<=" => self.replace(end - 1, end, "!", "Regex"),
+                "(?!" | "(?<!" => self.replace(end - 1, end, "=", "Regex"),
+                _ if token.starts_with("(?") && token.contains('x') => return,
+                _ if token.starts_with(['+', '*', '?', '{']) => {
+                    // Lazy/possessive suffixes belong to the quantifier. Removing
+                    // just one character can accidentally create a new one.
+                    if m.start() == 0 || pattern[..m.start()].ends_with(['(', '|']) {
+                        continue;
+                    }
+                    if !matches!(token.trim_end_matches('?'), "{1}" | "{1,1}") {
+                        self.replace(start, end, "", "Regex")
+                    }
+                    if let Some(bounds) = token
+                        .trim_end_matches('?')
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                    {
+                        let (min, max) = bounds.split_once(',').unwrap_or((bounds, ""));
+                        if let Ok(value) = min.parse::<u32>() {
+                            let replacement = if value > 0 {
+                                value - 1
+                            } else if max == "0" {
+                                continue;
+                            } else {
+                                1
+                            };
+                            self.replace(
+                                start + 1,
+                                start + 1 + min.len(),
+                                &replacement.to_string(),
+                                "Regex",
+                            );
+                        }
+                    } else if token == "+" || token == "*" {
+                        self.replace(start, end, if token == "+" { "*" } else { "+" }, "Regex")
+                    }
+                }
+                _ => {}
             }
         }
-    }
-    fn flags(&mut self, loc: Location) {
-        for (i, c) in text(&loc).char_indices().skip(1) {
-            if matches!(c, 'i' | 'm' | 'x') {
+        let Some(loc) = closing else { return };
+        let flags = text(&loc);
+        for (i, c) in flags.char_indices().skip(1) {
+            let relevant = match c {
+                'i' => case,
+                'm' => wildcard,
+                'x' => spaces && !pattern.contains('#'),
+                _ => false,
+            };
+            if relevant && flags.matches(c).count() == 1 {
                 let start = loc.start() as usize + i;
                 self.replace(start, start + 1, "", "Regex")
             }

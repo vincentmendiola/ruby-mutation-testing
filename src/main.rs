@@ -66,7 +66,25 @@ fn root() -> Result<()> {
 // Resolve aliases while the new file is still empty, so even previously
 // dangling report symlinks and case-insensitive names resolve correctly.
 fn conflicts_with_output(o: &Options, log: &Path) -> bool {
-    let same = |path: &Path| path.canonicalize().is_ok_and(|p| p == log);
+    // Writers create missing directories. Only a missing suffix of ordinary
+    // names is safe to ignore: '..' or a dangling link could redirect it.
+    let conflicts = |path: &Path, events: bool| {
+        for part in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match part.canonicalize() {
+                Ok(dest) => return dest == log || events && part == path && log.starts_with(dest),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && part.file_name().is_some()
+                        && !part.is_symlink() =>
+                {
+                    continue;
+                }
+                Err(_) => return true,
+            }
+        }
+        false
+    };
+    let same = |path: &Path| conflicts(path, false);
     let report = |file: &Option<std::path::PathBuf>, default: &str| {
         same(file.as_deref().unwrap_or(&o.output.join(default)))
     };
@@ -74,11 +92,10 @@ fn conflicts_with_output(o: &Options, log: &Path) -> bool {
         || o.reporter("json") && report(&o.json_file, "mutation.json")
         || o.reporter("html") && report(&o.html_file, "mutation.html")
         || o.reporter("event-recorder")
-            && o.event_dir
-                .as_ref()
-                .unwrap_or(&o.output.join("events"))
-                .canonicalize()
-                .is_ok_and(|dir| log.starts_with(dir))
+            && conflicts(
+                o.event_dir.as_ref().unwrap_or(&o.output.join("events")),
+                true,
+            )
         || o.incremental
             && (same(&o.incremental_file)
                 || same(&o.incremental_file.with_added_extension("journal"))

@@ -447,18 +447,17 @@ fn runner_log_rejects_aliased_outputs() -> Result<()> {
     let path = logs.path().join("runner.log");
     let alias = dir.path().join("alias");
     symlink(logs.path(), &alias)?;
-    for option in [
-        "--json-file",
-        "--html-file",
-        "--log-file",
-        "--event-dir",
-        "--incremental-file",
+    for (option, destination) in [
+        ("--json-file", "alias/runner.log"),
+        ("--html-file", "alias/runner.log"),
+        ("--log-file", "alias/runner.log"),
+        ("--event-dir", "alias"),
+        ("--incremental-file", "alias/runner.log"),
+        ("--json-file", "alias/new/../runner.log"),
+        ("--event-dir", "alias/new/.."),
+        ("--output", "alias/runner.log"),
+        ("--html-file", "alias/runner.log/sub/report.html"),
     ] {
-        let destination = if option == "--event-dir" {
-            "alias"
-        } else {
-            "alias/runner.log"
-        };
         rejects(
             dir.path(),
             &[

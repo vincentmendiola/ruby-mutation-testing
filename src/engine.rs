@@ -226,7 +226,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if let Some(c) = &coverage
             && !site.edit.static_site
         {
-            if c.counterless(&site.path, site.line, site.end_line) {
+            let counterless = c.counterless(&site.path, site.line, site.end_line);
+            if counterless {
                 needs_probe.insert(site.index);
             }
             if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
@@ -246,7 +247,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     // A method definition and its body can occupy one line. A
                     // load-time line hit alone cannot tell which expression ran.
                     uncertain.insert(site.index);
-                } else {
+                } else if !counterless {
                     let mut matched = c.matching(&contexts, &tests)?;
                     matched.sort();
                     ids = Some(matched);
@@ -307,7 +308,23 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
-        workspace.edit(&path, source, &code)?;
+        // Count only switches with no line counter, and only in the disabled
+        // baseline. Keep the actual preloader source free of tracing calls.
+        let disabled = if per_test && placed.iter().any(|id| needs_probe.contains(id)) {
+            request["track_probes"] = json!(true);
+            pattern.replace_all(&code, |m: &regex::Captures| {
+                if let Ok(id) = m[1].parse::<usize>()
+                    && needs_probe.contains(&id)
+                {
+                    format!("::RubyMutationTesting.record_probe({id}); {}", &m[0])
+                } else {
+                    m[0].to_owned()
+                }
+            })
+        } else {
+            std::borrow::Cow::Borrowed(code.as_str())
+        };
+        workspace.edit(&path, source, &disabled)?;
         // Latest Prism can accept syntax an older target Ruby rejects.
         let escaped = path.replace('\'', "'\\''");
         if !worker.shell(&format!("ruby -c './{escaped}'")).await? {
@@ -315,7 +332,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             continue;
         }
         switch_ids.extend(placed);
-        for (n, line) in code.lines().enumerate() {
+        for (n, line) in disabled.lines().enumerate() {
             for m in pattern.captures_iter(line) {
                 markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
             }
@@ -324,16 +341,18 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     }
     if !markers.is_empty() {
         let branch_dir = tempfile::tempdir()?;
-        let probe = original(worker.run(request, Some(branch_dir.path()), limit).await?)
-            .context("Disabled mutation switches changed behavior")?;
+        let mut response = worker.run(request, Some(branch_dir.path()), limit).await?;
+        let probes = std::mem::take(&mut response.probes);
+        let probe = original(response).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
             suite
                 .iter()
                 .map(|t| (t.id.clone(), t.status.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
+        let observed = outcomes(&probe);
         ensure!(
-            outcomes(&tests) == outcomes(&probe),
+            outcomes(&tests) == observed,
             "Instrumented baseline ran different tests"
         );
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
@@ -347,11 +366,20 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 site.path,
                 site.line
             );
-            // A ternary condition is an expression-level probe. Prefer its
-            // boot evidence to declaration hits elsewhere on the same line.
-            if hits.is_some() {
-                needs_probe.remove(&i);
+            if let Some(total) = hits {
+                let counterless = needs_probe.remove(&i);
+                // Do not narrow on partial evidence from suite hooks or other threads.
+                if counterless
+                    && per_test
+                    && total > 0
+                    && let Some(counts) = probes.get(&i)
+                    && counts.keys().all(|id| observed.contains_key(id))
+                    && counts.values().sum::<u64>() == total
+                {
+                    site.record["coveredBy"] = json!(counts.keys().collect::<Vec<_>>());
+                }
             }
+            // Prefer expression-level boot evidence to declaration hits on the same line.
             if boot.entered(&site.path, line, col) {
                 uncertain.insert(i);
             } else if hits.is_some() {
@@ -385,13 +413,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             switch_ids.remove(&index);
         }
     }
-    // Boot-time values and unprobed expressions may affect tests outside
+    // Boot-time values and unattributed hits may affect tests outside
     // the imported selection. Verify the full suite on the original sources.
     if narrowed
         && project
             .sites
             .iter()
-            .any(|s| s.pending() && (s.edit.static_site || needs_probe.contains(&s.index)))
+            .any(|s| s.pending() && (s.edit.static_site || s.record.get("coveredBy").is_none()))
     {
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;

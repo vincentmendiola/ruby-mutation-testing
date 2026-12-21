@@ -636,9 +636,10 @@ fn counterless_hash_preserves_child_process_kills_with_or_without_parent_hits() 
         "Process.wait2(fork { exit! receipt(3)[:total] == 5 }).last.success?",
         "system(RbConfig.ruby, '-Ilib', '-rage', '-e', 'exit receipt(3)[:total] == 5')",
     ] {
-        for parent in [
-            "expect(receipt(3)[:subtotal]).to eq(3)",
-            "expect(true).to be(true)",
+        for (parent, coverage) in [
+            ("expect(receipt(3)[:subtotal]).to eq(3)", "per-test"),
+            ("expect(true).to be(true)", "per-test"),
+            ("expect(true).to be(true)", "all"),
         ] {
             let dir = project(
                 RECEIPT,
@@ -652,7 +653,16 @@ end
 "#
                 ),
             )?;
-            let cases = mutants(dir.path(), &["--mutate", "lib/age.rb:4", "--no-bail"])?;
+            let cases = mutants(
+                dir.path(),
+                &[
+                    "--mutate",
+                    "lib/age.rb:4",
+                    "--no-bail",
+                    "--coverage",
+                    coverage,
+                ],
+            )?;
             let edit = cases
                 .iter()
                 .find(|m| m["mutatorName"] == "ArithmeticOperator")

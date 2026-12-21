@@ -324,8 +324,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         };
         // Count only switches with no line counter, and only in the disabled
         // baseline. Keep the actual preloader source free of tracing calls.
-        let disabled = if per_test && placed.iter().any(|id| needs_probe.contains(id)) {
-            request["track_probes"] = json!(true);
+        let disabled = if placed.iter().any(|id| needs_probe.contains(id)) {
+            request["track_probes"] = json!(per_test);
             pattern.replace_all(&code, |m: &regex::Captures| {
                 if let Ok(id) = m[1].parse::<usize>()
                     && needs_probe.contains(&id)

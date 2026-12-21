@@ -1,0 +1,58 @@
+# Mutation catalog
+
+Run `ruby-mutation-testing discover` to inspect each edit's original path, operator ID, location, replacement and status. Use `--exclude EqualityOperator,RailsWhere` to disable operators by ID. For a local exception, use `# RMT disable next-line EqualityOperator: equivalent for this domain` above the expression. A region starts with `# RMT disable all` and ends with `# RMT restore all`. The parser recognizes Ruby comments, including the `Stryker` prefix.
+
+## Mapping from StrykerJS 10.2.0
+
+The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2.0/packages/instrumenter/src/mutators/mutate.ts) has 18 entries. The [Ruby rules](../src/mutate/rules.rs) follow the operator families below. They adapt language semantics and do not reproduce every JavaScript replacement.
+
+| Operator ID | Ruby edits |
+| --- | --- |
+| ArithmeticOperator | Swap addition/subtraction and multiplication/division. Change remainder and exponentiation to multiplication. |
+| ArrayDeclaration | Empty populated arrays or populate empty arrays. Cover `Array(x)` and `Array.new`. |
+| ArrowFunction | Replace the lambda body with `nil` while retaining its parameters. |
+| AssignmentOperator | Change compound arithmetic, bitwise, shift and short-circuit writes without duplicating receiver evaluation. |
+| BitwiseOperator | Swap bitwise AND/OR and left/right shifts. Change XOR to AND. Ruby has no unsigned right shift operator. |
+| BlockStatement | Replace an ordinary block body with `nil`. |
+| BooleanLiteral | Flip true and false. |
+| CallExpression | Replace calls with `nil` or remove a non-final statement. Exclude implicit module loading calls. |
+| ConditionalExpression | Force condition outcomes, remove case branches, prevent loop entry and neutralize comparison operands in logical expressions. |
+| EqualityOperator | Change comparison boundaries and direction, equality and match operators. Ruby case equality changes to ordinary equality. |
+| LogicalOperator | Swap `&&` / `||` and `and` / `or`. Ruby has no JavaScript nullish coalescing operator. |
+| MethodExpression | Swap collection predicates, filters, first/last, min/max, case and string boundaries. Remove sorting, slicing and other transformations. JavaScript date setters have no general Ruby equivalent. |
+| ObjectLiteral | Clear or populate explicit hashes, without rewriting keyword argument syntax. |
+| OptionalChaining | Replace Ruby safe navigation with ordinary dispatch. |
+| Regex | Change anchors, character classes, escape classes, quantifiers and flags in regex literals. Also inspect literal patterns in `Regexp.new` and `Regexp.compile`. |
+| StringLiteral | Clear strings, interpolation and heredocs or populate empty quoted strings. Skip dependency paths and ordinary string hash keys. |
+| UnaryOperator | Swap signs and remove negation or bitwise complement. |
+| UpdateOperator | Swap `+= 1` and `-= 1`. Ruby has no postfix increment or decrement. |
+
+Ruby also uses `NumericLiteral`, `Range`, `SymbolLiteral`, `MethodBody`, `DefaultArgument`, `KeywordDefault`, `ControlFlow`, `Delegation`, `Rescue`, `Ensure` and `NilGuard`. Exact duplicate edits appear once. A Rails-specific edit takes priority over an identical generic edit.
+
+Regex mutations inspect source tokens. Character classes, escapes and options in complex or interpolated expressions can have different runtime meanings. Dynamic pattern values are not evaluated during discovery. Check the resulting mutation with the target Ruby.
+
+## Rails
+
+Rails mode turns on automatically when the project contains `config/application.rb` or `config/environment.rb`. Use `--rails` for other layouts. [Rails rules](../src/mutate/rails.rs) use lexical evidence such as direct framework base classes, conventional application bases, local inheritance, Active Model validation includes, concerns under Rails concern paths and known receiver chains. They skip recognized local overrides. They cannot resolve arbitrary cross-file aliases, dynamically generated methods or runtime dispatch. Check the discovered edits when project APIs reuse Rails names.
+
+Each entry below is an exact exclusion ID.
+
+| Area | Rules |
+| --- | --- |
+| Query predicates and ordering | RailsWhere, RailsWhereNot, RailsOrder, RailsReorder, RailsOrderDirection, RailsJoins, RailsLeftJoins |
+| Query reductions | RailsRemoveLimit, RailsRemoveOffset, RailsRemoveDistinct, RailsRemoveLock, RailsRemoveIncludes, RailsRemoveGroup, RailsRemoveHaving |
+| Finders and persistence | RailsFind, RailsFindBy, RailsFindByBang, RailsCreate, RailsCreateBang, RailsSave, RailsSaveBang, RailsUpdate, RailsUpdateBang, RailsDestroy, RailsTransaction |
+| Model declarations | RailsScope, RailsDefaultScope, RailsEnum, RailsHasMany, RailsHasOne, RailsBelongsTo, RailsAssociationOptional, RailsDependent |
+| Validation and lifecycle | RailsValidate, RailsValidates, RailsValidationOption, RailsCallback, RailsCondition |
+| Controller filters | RailsBeforeAction, RailsAfterAction, RailsAroundAction, RailsSkipBeforeAction, RailsFilterActions |
+| Requests and responses | RailsParameterRequired, RailsPermittedParameters, RailsRedirect, RailsHeadStatus, RailsResponseStatus |
+| Routes and Active Support | RailsGet, RailsPost, RailsConstraints, RailsRouteConstraints, RailsBlank, RailsPresent, RailsAgo, RailsFromNow |
+| Jobs and delivery | RailsQueueAs, RailsPerformNow, RailsPerformLater, RailsDiscard, RailsRetry, RailsRetryAttempts, RailsRetryWait, RailsMail, RailsDeliverNow, RailsDeliverLater |
+
+Use isolated test databases, queues and mail delivery adapters. Mutating a transaction, a job schedule or a delivery call can change side effects.
+
+## ERB and verification
+
+The [Action View adapter](../src/mutate/erb.rb) compiles a whole ERB template. Only spans copied from an individual Ruby tag can be edited. This allows control flow to cross tags without altering markup, generated buffer operations or escaped delimiters. The adapter checks byte equality against the template, including multibyte text. Unresolved compiler fragments fail discovery.
+
+Run `cargo test --lib mutate` for the [catalog checks](../src/mutate/tests.rs). They exercise exact spans, changed syntax, Rails and unrelated receivers, directives, template mapping, activation and same-line short circuits. The operator table describes implemented behavior. Individual rules still need application-specific review for dynamically dispatched code.

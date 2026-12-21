@@ -176,6 +176,16 @@ fn text<'a>(loc: &Location<'a>) -> &'a str {
     std::str::from_utf8(loc.as_slice()).expect("Prism offset inside UTF-8 source")
 }
 
+fn dependency(node: &ruby_prism::CallNode) -> bool {
+    node.receiver().is_none()
+        && node.message_loc().is_some_and(|m| {
+            matches!(
+                text(&m),
+                "require" | "require_relative" | "load" | "autoload"
+            )
+        })
+}
+
 struct Catalog<'a, 'pr> {
     code: &'a str,
     path: &'a str,
@@ -186,6 +196,13 @@ struct Catalog<'a, 'pr> {
 }
 
 impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        // Module paths are dependency declarations, not string data.
+        if dependency(node) {
+            return;
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
     // Prism dispatches typed children directly, bypassing branch-enter hooks.
     fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
         if let Some(body) = node.statements() {

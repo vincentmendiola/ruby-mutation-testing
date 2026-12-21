@@ -88,7 +88,11 @@ fn no_keyword_hash_or_comment_edits() {
 #[test]
 fn selective_directives() {
     let src = "# Stryker disable next-line EqualityOperator: equivalent\na == b\nx == y\n# RMT disable all\ntrue\n# RMT restore all\nfalse";
-    let edits = generate("x.rb", src, false).unwrap();
+    let edits = generate("x.rb", src, false)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.operator != "ConditionalExpression")
+        .collect::<Vec<_>>();
     assert_eq!(
         edits
             .iter()
@@ -344,4 +348,57 @@ fn partial_switches_preserve_short_circuit_evidence() -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
+}
+
+#[test]
+fn expression_context_and_constructor_rules() {
+    for (src, id, old, new) in [
+        ("-price", "UnaryOperator", "-", "+"),
+        ("+price", "UnaryOperator", "+", "-"),
+        ("-42", "UnaryOperator", "-", "+"),
+        ("a < b", "ConditionalExpression", "a < b", "false"),
+        ("x && a == b", "ConditionalExpression", "a == b", "true"),
+        ("x || a == b", "ConditionalExpression", "a == b", "false"),
+        ("until ok; run; end", "ConditionalExpression", "ok", "true"),
+        (
+            "for n in items; puts n; end",
+            "ConditionalExpression",
+            "items",
+            "[]",
+        ),
+        (
+            "case x; when 1; yes; end",
+            "ConditionalExpression",
+            "yes",
+            "nil",
+        ),
+        (
+            "case x; in Integer if check; ok; end",
+            "ConditionalExpression",
+            "check",
+            "false",
+        ),
+        ("value rescue 0", "Rescue", "value rescue 0", "value"),
+        ("Array.new(3)", "ArrayDeclaration", "Array.new(3)", "[]"),
+        ("Array(source)", "ArrayDeclaration", "Array(source)", "[]"),
+        ("Regexp.new('a{2,5}')", "Regex", "2", "1"),
+        ("Regexp.compile('^abc')", "Regex", "^", ""),
+    ] {
+        assert_edit(src, "app.rb", id, old, new)
+    }
+    for src in [
+        "require_relative 'app'",
+        "load 'app'",
+        "require 'foo'",
+        "autoload :A, 'a'",
+    ] {
+        assert!(generate("app.rb", src, false).unwrap().is_empty(), "{src}")
+    }
+    let src = "while a < b; step; end";
+    assert!(
+        !generate("app.rb", src, false)
+            .unwrap()
+            .iter()
+            .any(|m| m.operator == "ConditionalExpression" && m.replacement == "true")
+    );
 }

@@ -30,11 +30,25 @@ impl Catalog<'_, '_> {
         match n {
             TrueNode { .. } => self.edit(loc, "false", "BooleanLiteral"),
             FalseNode { .. } => self.edit(loc, "true", "BooleanLiteral"),
-            IntegerNode { .. } | FloatNode { .. } => self.edit(
-                n.location(),
-                if text(&loc) == "0" { "1" } else { "0" },
-                "NumericLiteral",
-            ),
+            IntegerNode { .. } | FloatNode { .. } => {
+                if let Some(sign) = text(&loc)
+                    .as_bytes()
+                    .first()
+                    .filter(|c| matches!(c, b'+' | b'-'))
+                {
+                    self.replace(
+                        loc.start() as usize,
+                        loc.start() as usize + 1,
+                        if *sign == b'-' { "+" } else { "-" },
+                        "UnaryOperator",
+                    )
+                }
+                self.edit(
+                    n.location(),
+                    if text(&loc) == "0" { "1" } else { "0" },
+                    "NumericLiteral",
+                )
+            }
             ArrayNode { .. } => {
                 let a = n.as_array_node().unwrap();
                 if a.opening_loc().is_some() {
@@ -64,6 +78,12 @@ impl Catalog<'_, '_> {
                 self.edit(loc, ":__rmt_mutated__", "SymbolLiteral")
             }
             StringNode { .. } => {
+                if parent.is_some_and(|p| {
+                    p.as_assoc_node()
+                        .is_some_and(|pair| pair.key().location().start() == loc.start())
+                }) {
+                    return;
+                }
                 let s = n.as_string_node().unwrap();
                 if let Some(open) = s.opening_loc() {
                     let content = s.content_loc();
@@ -120,6 +140,7 @@ impl Catalog<'_, '_> {
                 }
             }
             AndNode { .. } | OrNode { .. } => {
+                self.boolean_result(n);
                 let op = if let Some(a) = n.as_and_node() {
                     a.operator_loc()
                 } else {
@@ -131,8 +152,36 @@ impl Catalog<'_, '_> {
             }
             IfNode { .. } => self.condition(n.as_if_node().unwrap().predicate()),
             UnlessNode { .. } => self.condition(n.as_unless_node().unwrap().predicate()),
-            WhileNode { .. } => self.condition(n.as_while_node().unwrap().predicate()),
-            UntilNode { .. } => self.condition(n.as_until_node().unwrap().predicate()),
+            WhileNode { .. } => self.edit(
+                n.as_while_node().unwrap().predicate().location(),
+                "false",
+                "ConditionalExpression",
+            ),
+            UntilNode { .. } => self.edit(
+                n.as_until_node().unwrap().predicate().location(),
+                "true",
+                "ConditionalExpression",
+            ),
+            ForNode { .. } => self.edit(
+                n.as_for_node().unwrap().collection().location(),
+                "[]",
+                "ConditionalExpression",
+            ),
+            WhenNode { .. } => {
+                if let Some(body) = n.as_when_node().unwrap().statements() {
+                    self.edit(body.location(), "nil", "ConditionalExpression")
+                }
+            }
+            InNode { .. } => {
+                if let Some(body) = n.as_in_node().unwrap().statements() {
+                    self.edit(body.location(), "nil", "ConditionalExpression")
+                }
+            }
+            RescueModifierNode { .. } => self.edit(
+                loc,
+                text(&n.as_rescue_modifier_node().unwrap().expression().location()),
+                "Rescue",
+            ),
             CallNode { .. } => self.call(n.as_call_node().unwrap()),
             OptionalParameterNode { .. } => self.edit(
                 n.as_optional_parameter_node().unwrap().value().location(),
@@ -160,6 +209,19 @@ impl Catalog<'_, '_> {
                 self.edit(loc, "nil", "ControlFlow")
             }
             _ => self.assignment(n),
+        }
+    }
+    fn boolean_result(&mut self, n: &Node) {
+        // For a nested boolean operand keep only the value that lets the
+        // other operand decide the outcome. Never force a loop to continue.
+        let values: &[&str] = match self.parents.last() {
+            Some(Node::AndNode { .. }) => &["true"],
+            Some(Node::OrNode { .. }) => &["false"],
+            Some(Node::WhileNode { .. } | Node::UntilNode { .. }) => &[],
+            _ => &["true", "false"],
+        };
+        for value in values {
+            self.edit(n.location(), value, "ConditionalExpression")
         }
     }
     fn condition(&mut self, p: Node) {
@@ -225,6 +287,9 @@ impl Catalog<'_, '_> {
     fn call(&mut self, c: CallNode) {
         let Some(msg) = c.message_loc() else { return };
         let name = text(&msg);
+        if dependency(&c) {
+            return;
+        }
         if self.rails {
             self.rails_call(&c, name)
         }
@@ -238,7 +303,15 @@ impl Catalog<'_, '_> {
         }
         if c.receiver().is_some() && c.call_operator_loc().is_none() {
             if c.arguments().is_none() && matches!(name, "!" | "not" | "~" | "+" | "-") {
-                self.edit(msg, "", "UnaryOperator");
+                self.edit(
+                    msg,
+                    match name {
+                        "+" => "-",
+                        "-" => "+",
+                        _ => "",
+                    },
+                    "UnaryOperator",
+                );
                 return;
             }
             let alternatives: &[&str] = match name {
@@ -253,6 +326,9 @@ impl Catalog<'_, '_> {
                 "!~" => &["=~"],
                 _ => &[],
             };
+            if !alternatives.is_empty() {
+                self.boolean_result(&c.as_node())
+            }
             for new in alternatives {
                 self.edit(c.message_loc().unwrap(), new, "EqualityOperator")
             }
@@ -269,6 +345,28 @@ impl Catalog<'_, '_> {
                 );
             }
             return;
+        }
+        let receiver_name = c
+            .receiver()
+            .map(|r| text(&r.location()).trim_start_matches("::"));
+        if (name == "Array" && receiver_name.is_none())
+            || (name == "new" && receiver_name == Some("Array"))
+        {
+            let replacement = if c.arguments().is_some() {
+                "[]"
+            } else {
+                "[nil]"
+            };
+            self.edit(c.location(), replacement, "ArrayDeclaration");
+        }
+        if matches!(name, "new" | "compile")
+            && receiver_name == Some("Regexp")
+            && let Some(arg) = c
+                .arguments()
+                .and_then(|args| args.arguments().iter().next())
+                .and_then(|a| a.as_string_node())
+        {
+            self.regex(arg.content_loc());
         }
         let new = match name {
             "all?" => "any?",
@@ -367,6 +465,30 @@ impl Catalog<'_, '_> {
                 in_class = false
             } else if !in_class {
                 match ch {
+                    '{' => {
+                        if let Some((bounds, _)) = chars.as_str().split_once('}') {
+                            let (min, max) = bounds.split_once(',').unwrap_or((bounds, ""));
+                            if !min.is_empty()
+                                && min.bytes().all(|b| b.is_ascii_digit())
+                                && max.bytes().all(|b| b.is_ascii_digit())
+                                && let Ok(value) = min.parse::<u32>()
+                            {
+                                let replacement = if value > 0 {
+                                    value - 1
+                                } else if max == "0" {
+                                    continue;
+                                } else {
+                                    1
+                                };
+                                self.replace(
+                                    start + 1,
+                                    start + 1 + min.len(),
+                                    &replacement.to_string(),
+                                    "Regex",
+                                )
+                            }
+                        }
+                    }
                     '^' | '$' => self.replace(start, start + 1, "", "Regex"),
                     '+' => self.replace(start, start + 1, "*", "Regex"),
                     '*' => self.replace(start, start + 1, "+", "Regex"),

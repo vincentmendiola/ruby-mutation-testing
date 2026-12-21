@@ -7,19 +7,38 @@ module RubyMutationTesting
   class BranchFormatter
     def format(result)
       files = {}
-      root = "#{SimpleCov.root}/"
-      result.original_result.each do |path, counts|
-        next unless path.start_with?(root)
-
-        branches = counts[:branches] || counts["branches"]
-        next unless branches
-
-        files[path.delete_prefix(root)] = branches.filter_map do |key, arms|
-          type, _, line, column = SimpleCov::SourceFile::RubyDataParser.call(key)
-          { line:, column:, hits: arms.values.sum } if type == :if
-        end
-      end
+      project_files(result.original_result) { |path, counts| files[path] = conditions(counts) }
       File.write(File.join(SimpleCov.coverage_path, "branches.json"), JSON.generate(files))
+    end
+
+    # Peek at SimpleCov's live counters without stopping or clearing them.
+    def startup
+      lines = {}
+      branches = {}
+      project_files(Coverage.peek_result) do |path, counts|
+        hits = counts.fetch(:lines).each_index.select { |i| counts[:lines][i].to_i.positive? }
+        lines[path] = hits.map(&:succ) unless hits.empty?
+        entered = conditions(counts).select { it[:hits].positive? }
+        branches[path] = entered unless entered.empty?
+      end
+      File.write(File.join(SimpleCov.coverage_path, "startup.json"), JSON.generate(lines:, branches:))
+    end
+
+    private
+
+    def project_files(data)
+      root = "#{SimpleCov.root}/"
+      data.each do |path, counts|
+        yield path.delete_prefix(root), counts if path.start_with?(root)
+      end
+    end
+
+    def conditions(counts)
+      branches = counts[:branches] || counts["branches"] || {}
+      branches.filter_map do |key, arms|
+        type, _, line, column = SimpleCov::SourceFile::RubyDataParser.call(key)
+        { line:, column:, hits: arms.values.sum } if type == :if
+      end
     end
   end
 
@@ -167,6 +186,13 @@ module RubyMutationTesting
         RSpecAdapter.new(self).run(files, tests, @request["bail"], locations)
         finish
       end
+    end
+
+    def capture_startup
+      return if @captured_startup || !@request["coverage_dir"]
+
+      BranchFormatter.new.startup
+      @captured_startup = true
     end
 
     def record(source, seconds, **test)

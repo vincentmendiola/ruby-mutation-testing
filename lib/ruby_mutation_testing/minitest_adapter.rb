@@ -38,6 +38,8 @@ module RubyMutationTesting
       end)
     end
 
+    def prerecord(*) = @runner.capture_startup
+
     def record(result)
       status = if result.skipped?
                  "skipped"

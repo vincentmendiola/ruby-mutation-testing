@@ -32,3 +32,7 @@ The runner includes all tests sharing a definition location. A positive line cou
 ## Linux preload workers
 
 The CLI starts each preloader in a private process group as a Linux child subreaper. It needs access to its own `/proc/self/task/<pid>/children`. Applications with pre-existing child processes or unexpected background threads use fresh processes in automatic mode. After each job, the worker terminates and waits for any descendants left behind before accepting the next mutation. The supervisor kills the entire worker process group on timeout or cancellation. Keep spawned processes in the worker group so cancellation reaches them.
+
+## Boot-time coverage
+
+Immediately before the first Minitest test or RSpec example, the runner snapshots SimpleCov's active counters without resetting them. The local `startup.json` records positive line numbers and entered branches by source path. This lets the engine distinguish a method called during boot and again by tests from one called only by tests. Imported CI reports still need a local baseline because the public per-test maps alone cannot distinguish those cases.

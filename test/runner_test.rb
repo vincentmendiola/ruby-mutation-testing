@@ -29,8 +29,18 @@ def verify_coverage(coverage, location)
   raise report.inspect unless report.fetch("contexts").include?(location)
   raise report.inspect unless report.dig("coverage", "lib/age.rb", "contexts")&.any?
 
+  verify_startup(coverage)
+end
+
+def verify_startup(coverage)
+  startup = JSON.parse(File.read(File.join(coverage, "startup.json")))
+  raise startup.inspect unless startup.dig("lines", "lib/age.rb").include?(4)
+
+  marker = { "line" => 4, "column" => 33, "hits" => 1 }
+  raise startup.inspect unless startup.dig("branches", "lib/age.rb").include?(marker)
+
   branches = JSON.parse(File.read(File.join(coverage, "branches.json"))).fetch("lib/age.rb")
-  raise branches.inspect unless branches.include?({ "line" => 4, "column" => 33, "hits" => 2 })
+  raise branches.inspect unless branches.include?(marker.merge("hits" => 3))
 end
 
 def verify_preload(dir, invoke, output, ids)
@@ -59,6 +69,7 @@ cases.each do |framework, (file, source)|
         $visited = true
         ENV["RMT_ACTIVE"] != "bad" && (if self; nil; else; nil; end; age >= 18)
       end
+      adult?(18) unless ENV.key?("RMT_ACTIVE")
     CODE
     output = File.join(dir, "result.json")
     coverage = File.join(dir, "coverage")

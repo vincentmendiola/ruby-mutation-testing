@@ -6,8 +6,11 @@ module RubyMutationTesting
       @runner = runner
     end
 
-    def run(files, tests, bail)
+    def run(files, tests, bail, locations)
       RSpec.configuration.reporter.register_listener(self, :example_finished)
+      unless locations.empty?
+        RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
+      end
       paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
       code = RSpec::Core::Runner.run([bail ? "--fail-fast" : "--no-fail-fast", *paths])
       raise "RSpec failed outside an example" if RSpec.world.non_example_failure || (code != 0 && !@runner.failed?)

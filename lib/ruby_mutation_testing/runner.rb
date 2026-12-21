@@ -67,13 +67,14 @@ module RubyMutationTesting
       files = @request.fetch("files")
       raise "No test files" if files.empty?
       tests = @request.fetch("tests", [])
+      locations = tests.empty? ? @request.fetch("locations", []).to_set : Set.new
       case @request["runner"]
       when "minitest"
         require_relative "minitest_adapter"
-        MinitestAdapter.new(self).run(files, tests, @request["bail"])
+        MinitestAdapter.new(self).run(files, tests, @request["bail"], locations)
       when "rspec"
         require_relative "rspec_adapter"
-        RSpecAdapter.new(self).run(files, tests, @request["bail"])
+        RSpecAdapter.new(self).run(files, tests, @request["bail"], locations)
         finish
       end
     end

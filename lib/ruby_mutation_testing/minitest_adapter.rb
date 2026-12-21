@@ -7,7 +7,7 @@ module RubyMutationTesting
       @runner = runner
     end
 
-    def run(files, tests, bail)
+    def run(files, tests, bail, locations)
       @bail = bail
       runner = @runner
       # Minitest runs after the test helper's at_exit hooks. Normalize only
@@ -27,6 +27,16 @@ module RubyMutationTesting
       files.each { |file| require File.expand_path(file) }
       reporter = self
       names = tests.map { |id| id.delete_prefix("minitest:") }
+      unless locations.empty?
+        root = Dir.pwd + "/"
+        Minitest::Runnable.runnables.each do |klass|
+          klass.public_instance_methods.grep(/\Atest_/).each do |name|
+            file, line = klass.instance_method(name).source_location
+            names << "#{klass}##{name}" if file && locations.include?("#{file.delete_prefix(root)}:#{line}")
+          end
+        end
+        raise "No Minitest tests match the selected locations" if names.empty?
+      end
       Minitest.singleton_class.prepend(Module.new do
         define_method(:run_all_suites) do |composite, options|
           composite << reporter

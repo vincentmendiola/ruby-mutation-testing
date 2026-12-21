@@ -46,6 +46,7 @@ cases.each do |framework, (file, source)|
       next if opts[:preload] && status.success?
       raise log unless File.file?(output)
       result = JSON.parse(File.read(output))
+      warn result["error"] if result["error"] && opts[:locations]
       raise [result, log].inspect unless status.success? == !result.key?("error")
       result
     end
@@ -60,6 +61,9 @@ cases.each do |framework, (file, source)|
     branches = JSON.parse(File.read(File.join(coverage, "branches.json"))).fetch("lib/age.rb")
     raise branches.inspect unless branches.include?({ "line" => 4, "column" => 33, "hits" => 2 })
 
+    location = "#{file}:#{baseline.find { it["status"] == "passed" }["line"]}"
+    located = invoke.call(locations: [location]).fetch("tests")
+    raise located.inspect unless located.map { it["id"] }.sort == ids.sort
     selected = invoke.call(tests: ids.take(1), active: "bad", bail: true).fetch("tests")
     raise selected.inspect unless selected.one? && selected.first.values_at("id", "status") == [ids.first, "failed"]
     missing = invoke.call(tests: [ids.first.sub(/18|21|1:\d/, "999")])

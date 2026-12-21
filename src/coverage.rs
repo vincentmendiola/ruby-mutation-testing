@@ -174,7 +174,7 @@ impl Coverage {
                     "Gemfile*",
                     "config/",
                     // Match discovery's installed bundle exclusion only for untracked files.
-                    ":(top,exclude)vendor/bundle/",
+                    ":(exclude)vendor/bundle/",
                 ])
                 .output()?;
             for changes in [tracked, added] {

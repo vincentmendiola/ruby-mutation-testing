@@ -144,9 +144,14 @@ RSpec.describe "prices" do
 end
 "#,
     )?;
-    let root = dir.path();
+    // The bundle exclusion is relative to the app, even in a monorepo.
+    let root = &dir.path().join("books");
+    fs::create_dir(root)?;
+    for path in ["lib", "spec"] {
+        fs::rename(dir.path().join(path), root.join(path))?;
+    }
     for args in [
-        &["init", "-q"][..],
+        &["init", "-q", ".."][..],
         &["add", "."],
         &[
             "-c",

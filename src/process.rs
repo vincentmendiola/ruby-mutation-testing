@@ -335,7 +335,9 @@ impl Worker {
             r"\A(?:rspec:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb\[[0-9:]+\]|minitest:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb:[0-9]+)\z",
         )?;
         let show = |status: &str, total: Option<usize>| {
-            let snapshot = fs::read_to_string(&path).unwrap_or_default();
+            // A shorter pwrite can leave a partial UTF-8 character after the newline.
+            let bytes = fs::read(&path).unwrap_or_default();
+            let snapshot = String::from_utf8_lossy(&bytes);
             let mut fields = snapshot.lines().next().unwrap_or_default().split(' ');
             let completed = total.or_else(|| fields.next()?.parse().ok()).unwrap_or(0);
             let selected = total.or_else(|| fields.next()?.parse().ok()).or(initial);

@@ -1442,8 +1442,8 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
     for (file, suite, expected) in [
         (
             "spec/age_spec.rb",
-            "RSpec.describe 'secret' do\n it('first') {}\n it('secret') { puts 'private'; sleep 30 }\nend",
-            "selected=2 completed=1 last=rspec:spec/age_spec.rb[1:2]",
+            "RSpec.describe 'secret' do\n it('secret') { puts 'private'; sleep 30 }\nend",
+            "selected=2 completed=1 last=rspec:spec/age_spec.rb[1:1]",
         ),
         (
             "test/age_test.rb",
@@ -1452,6 +1452,16 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
         ),
     ] {
         let dir = project(CODE, file, suite)?;
+        let files = if file.starts_with("spec") {
+            // The shorter second snapshot splits the first filename's UTF-8 character.
+            fs::write(
+                dir.path().join("spec/aaaaaaaaaaaaaaaaé_spec.rb"),
+                "RSpec.describe 'first' do\n it('first') {}\nend",
+            )?;
+            2
+        } else {
+            1
+        };
         let output = cli(dir.path())?
             .args([
                 "run",
@@ -1475,8 +1485,9 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
         let stderr = String::from_utf8(output.stderr)?;
         assert_eq!(output.status.code(), Some(2), "{stderr}");
         assert!(
-            stderr.contains("shard 1/1 baseline original full suite files=1 timed out elapsed=")
-                && stderr.contains(expected),
+            stderr.contains(&format!(
+                "shard 1/1 baseline original full suite files={files} timed out elapsed="
+            )) && stderr.contains(expected),
             "{stderr}"
         );
         assert!(

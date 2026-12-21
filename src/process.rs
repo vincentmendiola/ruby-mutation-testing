@@ -78,6 +78,8 @@ pub struct Worker {
     bundle_path: Option<PathBuf>,
     parent: Option<Group>,
     seq: u64,
+    pub preloaded: usize,
+    pub fresh: usize,
 }
 
 impl Worker {
@@ -107,6 +109,8 @@ impl Worker {
             scratch: tempfile::tempdir()?,
             parent: None,
             seq: 0,
+            preloaded: 0,
+            fresh: 0,
         })
     }
 
@@ -228,6 +232,7 @@ impl Worker {
 
     pub async fn preload(&mut self, mut request: Value) -> Result<()> {
         self.stop();
+        request["verbose"] = json!(self.options.verbose);
         let output = self.prepare(&mut request, None, true)?;
         let mut parent = self.spawn(&request)?;
         let ready = output.with_extension("json.ready");
@@ -302,33 +307,41 @@ impl Worker {
         }
         for attempt in 0..=self.options.retries {
             let output = self.prepare(&mut request, coverage, false)?;
-            match timeout(
+            let preloaded = self.parent.is_some();
+            let response = match timeout(
                 Duration::from_millis(timeout_ms),
                 self.execute(&request, &output),
             )
             .await
             {
-                Ok(Ok(response)) => return Ok(response),
+                Ok(Ok(response)) => response,
                 Err(_) => {
                     self.stop();
                     self.log("runner timed out")?;
-                    return Ok(Response {
+                    Response {
                         timeout: true,
                         ..Response::default()
-                    });
+                    }
                 }
                 Ok(Err(error)) => {
                     self.stop();
-                    if attempt == self.options.retries {
-                        self.log("runner failed, retries exhausted")?;
-                        return Ok(Response {
-                            error: Some(format!("{error:#}")),
-                            ..Response::default()
-                        });
+                    if attempt < self.options.retries {
+                        self.log("runner failed, retrying in a fresh process")?;
+                        continue;
                     }
-                    self.log("runner failed, retrying in a fresh process")?;
+                    self.log("runner failed, retries exhausted")?;
+                    Response {
+                        error: Some(format!("{error:#}")),
+                        ..Response::default()
+                    }
                 }
+            };
+            if preloaded {
+                self.preloaded += 1;
+            } else {
+                self.fresh += 1;
             }
+            return Ok(response);
         }
         unreachable!()
     }
@@ -437,6 +450,7 @@ mod tests {
             .await?;
         assert!(response.error.is_none(), "{response:?}");
         assert_eq!(response.tests[0].status, "failed");
+        assert_eq!((worker.preloaded, worker.fresh), (0, 1));
         assert_eq!(fs::read_to_string(dir.path().join("runs"))?, "2");
         Ok(())
     }

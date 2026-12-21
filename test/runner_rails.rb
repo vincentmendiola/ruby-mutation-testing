@@ -103,10 +103,30 @@ def check_thread_guard
     worker.send(:wait_for_safe_threads)
     abort "Unexpected thread accepted"
   rescue RuntimeError => e
-    raise unless e.message.include?("background threads present")
+    raise unless e.message == "Unsafe preload: background threads present"
   end
+
+  check_verbose_threads(worker, thread)
 ensure
   thread&.kill&.join
+end
+
+def check_verbose_threads(worker, thread)
+  worker.instance_variable_set(:@request, { "verbose" => true })
+  unnamed = Thread.new { sleep }
+  Thread.pass until unnamed.stop?
+  thread.thread_variable_set(:private_data, "secret")
+  begin
+    worker.send(:wait_for_safe_threads)
+    abort "Unexpected thread accepted"
+  rescue RuntimeError => e
+    raise unless e.message.include?("application worker") && e.message.include?("runner_rails.rb")
+    raise if e.message.include?("/") || e.message.include?("secret")
+  ensure
+    unnamed.kill.join
+  end
+  thread.name = "/private/secret"
+  raise unless worker.send(:thread_label, thread) == "unnamed"
 end
 
 check_thread_guard

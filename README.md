@@ -76,6 +76,8 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
 | Check code | `--build-command` prepares the copy. Repeat `--checker` with project commands. Exit 0 is clean, 1 emits stable line diagnostics, other failures abort. New diagnostics become CompileError. |
 | Extend | [Ruby plugins](docs/plugins.md) support ignore, checker, runner and reporter hooks. |
 
+Use `--verbose` to see up to eight blocking thread names or Ruby source basenames for unnamed threads. The execution summary counts each mutation once by its final attempt, including fresh retries. Baseline runs, cached results and mutations rejected before the runner starts are excluded.
+
 The Linux fast path verifies disabled switches in the original suite before activating one in each fork. Static edits, unsupported expressions, macOS and unsafe preload conditions use fresh processes. Use `--max-worker-reuse` to recycle the preloader. The baseline uses worker 0. Each mutation worker has its own `RMT_WORKER`. With a database configuration the default is serial. To enable parallel databases, provision disposable test databases and set a URL such as `RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'`. Isolate queues, caches and other external resources in the test setup too.
 
 For Rails apps with multiple databases, set a template for each `test` configuration in `database.yml`, including replicas. Use `RMT_DATABASE_URL` for `primary` and uppercase the other configuration names. Use lowercase names starting with a letter and containing only letters, digits and underscores. Names equal to `rmt` or starting with `rmt_` are reserved. For example, with `connects_to database: { writing: :catalog, reading: :catalog_replica }`, set

@@ -222,10 +222,9 @@ impl Options {
             || Path::new("config/environment.rb").exists();
         o.database_url = std::env::var("RMT_DATABASE_URL").ok();
         if let Some(db) = &o.database_url {
-            ensure!(
-                db.contains("{worker}") && db.contains("test"),
-                "RMT_DATABASE_URL must name a test database containing {{worker}}"
-            )
+            validate_database(db, true)?;
+        } else if let Some(db) = std::env::var_os("DATABASE_URL") {
+            validate_database(db.to_str().context("DATABASE_URL must be UTF-8")?, false)?;
         }
         ensure!(
             o.low >= 0.
@@ -289,8 +288,7 @@ impl Options {
         ensure!((1..=1024).contains(&count), "invalid worker count");
         Ok(
             if self.in_place
-                || self.rails
-                    && self.database_url.is_none()
+                || self.database_url.is_none()
                     && (Path::new("config/database.yml").exists()
                         || std::env::var_os("DATABASE_URL").is_some())
             {
@@ -303,4 +301,71 @@ impl Options {
     pub fn reporter(&self, name: &str) -> bool {
         self.reporters.iter().any(|s| s == name)
     }
+}
+
+// Query options and credentials cannot establish database isolation.
+fn validate_database(url: &str, workers: bool) -> Result<()> {
+    let (scheme, address) = url
+        .split_once("://")
+        .context("Expected a test database URL")?;
+    ensure!(
+        matches!(
+            scheme,
+            "postgres" | "postgresql" | "mysql" | "mysql2" | "trilogy" | "sqlite3"
+        ),
+        "Unsupported database scheme"
+    );
+    let (address, query) = address.split_once('?').unwrap_or((address, ""));
+    let (_, path) = address
+        .split_once('/')
+        .context("Missing test database name")?;
+    let name = if scheme == "sqlite3" {
+        path.rsplit('/').next().unwrap_or_default()
+    } else {
+        path
+    };
+    let resolved = name.replace("{worker}", "1");
+    let test_name = regex::Regex::new(r"(^|[_.-])test([_.-]|[0-9]|$)")?;
+    ensure!(
+        test_name.is_match(&resolved)
+            && resolved.len() <= 63
+            && resolved
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && query.split('&').all(|pair| matches!(
+                pair.split('=').next(),
+                Some(
+                    "" | "pool"
+                        | "timeout"
+                        | "encoding"
+                        | "sslmode"
+                        | "connect_timeout"
+                        | "application_name"
+                )
+            )),
+        "DATABASE_URL must select a named test database without database overrides"
+    );
+    if workers {
+        ensure!(
+            name.contains("{worker}")
+                && url.matches("{worker}").count() == 1
+                && resolved.len() <= 60,
+            "RMT_DATABASE_URL must include {{worker}} in the test database name"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn database_name_must_establish_isolation() {
+    for url in [
+        "postgresql://test@localhost/shared?application_name=worker{worker}",
+        "postgresql://host/test?application_name={worker}",
+        "mysql2://host/contest{worker}",
+        "postgresql://host/test_{worker}?dbname=shared",
+    ] {
+        assert!(validate_database(url, true).is_err());
+    }
+    assert!(validate_database("postgresql://host/production", false).is_err());
+    assert!(validate_database("postgresql://host/shop_test_{worker}?pool=5", true).is_ok());
+    assert!(validate_database("sqlite3:///tmp/shop_test.sqlite3", false).is_ok());
 }

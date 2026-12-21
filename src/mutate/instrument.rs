@@ -1,0 +1,152 @@
+use super::*;
+use std::{collections::BTreeMap, fmt::Write};
+
+/// Each alternative receives a verbatim copy of just its enclosing expression.
+/// Only the fallback branch contains nested switches, so nested edits cannot
+/// duplicate one another exponentially.
+pub fn instrument(source: &str, mutations: &[(usize, &Mutation)]) -> Option<String> {
+    let parsed = ruby_prism::parse(source.as_bytes());
+    if parsed.is_failure() {
+        return None;
+    }
+    let mut sites = Sites::default();
+    for &(id, m) in mutations {
+        if m.static_site || m.start >= m.end || source.get(m.start..m.end).is_none() {
+            return None;
+        }
+        sites.pending.entry(m.start).or_default().push((id, m));
+    }
+    sites.visit(&parsed.node());
+    sites
+        .groups
+        .sort_by_key(|&(a, b, _)| (a, std::cmp::Reverse(b)));
+    if !sites.pending.is_empty() {
+        return None;
+    }
+    let mut output = String::new();
+    let mut cursor = 0;
+    let mut closing = Vec::new();
+    for (start, end, items) in sites.groups {
+        while let Some(&finish) = closing.last() {
+            if finish > start {
+                if finish < end {
+                    return None;
+                }
+                break;
+            }
+            output.push_str(&source[cursor..finish]);
+            output.push_str("))");
+            cursor = finish;
+            closing.pop();
+        }
+        output.push_str(&source[cursor..start]);
+        cursor = start;
+        for (id, m) in items {
+            let left = &source[start..m.start];
+            let right = &source[m.end..end];
+            write!(
+                output,
+                "(::ENV['RMT_ACTIVE'] == '{id}' ? ({left}{}{right}) : (",
+                m.replacement
+            )
+            .ok()?;
+            closing.push(end);
+        }
+    }
+    while let Some(end) = closing.pop() {
+        output.push_str(&source[cursor..end]);
+        output.push_str("))");
+        cursor = end;
+    }
+    output.push_str(&source[cursor..]);
+    let valid = ruby_prism::parse(output.as_bytes()).is_success();
+    valid.then_some(output)
+}
+
+type Alternatives<'a> = Vec<(usize, &'a Mutation)>;
+#[derive(Default)]
+struct Sites<'a> {
+    pending: BTreeMap<usize, Alternatives<'a>>,
+    groups: Vec<(usize, usize, Alternatives<'a>)>,
+    stack: Vec<NodeRange>,
+}
+type NodeRange = Option<(usize, usize)>;
+
+impl<'pr> Visit<'pr> for Sites<'_> {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        use Node::*;
+        let loc = node.location();
+        let eligible = matches!(
+            node,
+            CallNode { .. }
+                | AndNode { .. }
+                | OrNode { .. }
+                | IntegerNode { .. }
+                | FloatNode { .. }
+                | TrueNode { .. }
+                | FalseNode { .. }
+                | NilNode { .. }
+                | LocalVariableReadNode { .. }
+                | InstanceVariableReadNode { .. }
+                | StringNode { .. }
+                | ArrayNode { .. }
+                | HashNode { .. }
+                | SymbolNode { .. }
+                | RangeNode { .. }
+                | RegularExpressionNode { .. }
+                | InterpolatedStringNode { .. }
+                | InterpolatedRegularExpressionNode { .. }
+                | IfNode { .. }
+                | UnlessNode { .. }
+                | LocalVariableOperatorWriteNode { .. }
+                | InstanceVariableOperatorWriteNode { .. }
+                | CallOperatorWriteNode { .. }
+                | IndexOperatorWriteNode { .. }
+                | LocalVariableAndWriteNode { .. }
+                | LocalVariableOrWriteNode { .. }
+                | YieldNode { .. }
+                | SuperNode { .. }
+                | ForwardingSuperNode { .. }
+                | ReturnNode { .. }
+                | NextNode { .. }
+                | BreakNode { .. }
+        ) && !text(&loc).contains('\n')
+            && !text(&loc).starts_with("<<")
+            && node
+                .as_string_node()
+                .is_none_or(|s| s.opening_loc().is_some())
+            && node
+                .as_symbol_node()
+                .is_none_or(|s| s.opening_loc().is_some());
+        self.stack
+            .push(eligible.then_some((loc.start() as usize, loc.end() as usize)));
+    }
+    fn visit_branch_node_leave(&mut self) {
+        let Some((start, end)) = self.stack.pop().unwrap() else {
+            return;
+        };
+        let mut edits = vec![];
+        let positions: Vec<_> = self.pending.range(start..end).map(|(&i, _)| i).collect();
+        for i in positions {
+            let items = self.pending.get_mut(&i).unwrap();
+            items.retain(|&(id, m)| {
+                if m.end <= end {
+                    edits.push((id, m));
+                    false
+                } else {
+                    true
+                }
+            });
+            if items.is_empty() {
+                self.pending.remove(&i);
+            }
+        }
+        if !edits.is_empty() {
+            self.groups.push((start, end, edits));
+        }
+    }
+    fn visit_leaf_node_enter(&mut self, n: Node<'pr>) {
+        self.visit_branch_node_enter(n);
+        self.visit_branch_node_leave()
+    }
+}

@@ -1,0 +1,254 @@
+use super::*;
+
+fn assert_edit(src: &str, path: &str, id: &str, original: &str, expected: &str) {
+    let edits = generate(path, src, true).unwrap();
+    let m = edits
+        .iter()
+        .find(|m| m.operator == id && &src[m.start..m.end] == original && m.replacement == expected)
+        .unwrap_or_else(|| panic!("missing {id} {original} -> {expected} in {src}: {edits:?}"));
+    let mut changed = src.to_string();
+    changed.replace_range(m.start..m.end, &m.replacement);
+    assert!(
+        ruby_prism::parse(changed.as_bytes()).is_success(),
+        "{changed}"
+    );
+}
+
+#[test]
+fn exact_spans_and_grammar() {
+    for (src, id, before, after) in [
+        ("def adult?(age) = age >= 18", "EqualityOperator", ">=", ">"),
+        ("ö = a + b", "ArithmeticOperator", "+", "-"),
+        ("flags << 3", "BitwiseOperator", "<<", ">>"),
+        ("x += 1", "UpdateOperator", "+=", "-="),
+        ("o[i()] *= 7", "AssignmentOperator", "*=", "/="),
+        ("@x ||= y", "AssignmentOperator", "||=", "&&="),
+        ("a && b", "LogicalOperator", "&&", "||"),
+        ("if a; b; end", "ConditionalExpression", "a", "false"),
+        ("x unless ready?", "ConditionalExpression", "ready?", "true"),
+        ("x ? y : z", "ConditionalExpression", "x", "true"),
+        ("while x; y; end", "ConditionalExpression", "x", "false"),
+        ("(1..4)", "Range", "..", "..."),
+        ("!foo", "UnaryOperator", "!", ""),
+        ("['hi']", "ArrayDeclaration", "['hi']", "[]"),
+        ("f({a: 1})", "ObjectLiteral", "{a: 1}", "{}"),
+        ("false", "BooleanLiteral", "false", "true"),
+        ("'hello'", "StringLiteral", "'hello'", "\"\""),
+        (
+            "x = \"hi #{who}\"",
+            "StringLiteral",
+            "\"hi #{who}\"",
+            "\"\"",
+        ),
+        ("s = <<~TXT\nhi\nTXT\n", "StringLiteral", "hi\n", ""),
+        (":hello", "SymbolLiteral", ":hello", ":__rmt_mutated__"),
+        ("->(x) { x + 1 }", "ArrowFunction", "x + 1", "nil"),
+        ("xs.map { |x| x + 1 }", "BlockStatement", "x + 1", "nil"),
+        ("def f(x=1,y: 2); x; end", "DefaultArgument", "1", "nil"),
+        ("def f(x=1,y: 2); x; end", "KeywordDefault", "2", "nil"),
+        ("def f; return x; end", "MethodBody", "return x", "nil"),
+        ("def f; yield; x; end", "Delegation", "yield", "nil"),
+        ("def f; return x; y; end", "ControlFlow", "return x", "nil"),
+        (
+            "begin; foo; rescue; bar; ensure; baz; end",
+            "Rescue",
+            "bar",
+            "raise",
+        ),
+        (
+            "begin; foo; rescue; bar; ensure; baz; end",
+            "Ensure",
+            "baz",
+            "nil",
+        ),
+        ("xs.all?(&:odd?)", "MethodExpression", "all?", "any?"),
+        ("x = foo()", "CallExpression", "foo()", "nil"),
+        ("x&.value", "OptionalChaining", "&.", "."),
+        ("x.nil?", "NilGuard", "x.nil?", "!(x.nil?)"),
+        (r"/\A[a-z]+\d?$/i", "Regex", "[", "[^"),
+        (r"/\A[a-z]+\d?$/i", "Regex", "d", "D"),
+        (r"/\A[a-z]+\d?$/i", "Regex", "i", ""),
+        (r"/#{prefix}\d+/", "Regex", "+", "*"),
+    ] {
+        assert_edit(src, "file.rb", id, before, after)
+    }
+}
+
+#[test]
+fn no_keyword_hash_or_comment_edits() {
+    let src = "f(key: 'a >= b') # 1 == 2";
+    let edits = generate("x.rb", src, false).unwrap();
+    assert!(edits.iter().all(|m| !matches!(
+        m.operator.as_str(),
+        "ObjectLiteral" | "EqualityOperator" | "SymbolLiteral"
+    )));
+    assert!(generate("x.rb", "def incomplete(", false).is_err());
+}
+
+#[test]
+fn selective_directives() {
+    let src = "# Stryker disable next-line EqualityOperator: equivalent\na == b\nx == y\n# RMT disable all\ntrue\n# RMT restore all\nfalse";
+    let edits = generate("x.rb", src, false).unwrap();
+    assert_eq!(
+        edits
+            .iter()
+            .map(|m| m.ignored.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("equivalent"),
+            None,
+            Some("disabled by directive"),
+            None
+        ]
+    );
+}
+
+#[test]
+fn rails_dsl_needs_evidence() {
+    let cases = [
+        (
+            "ApplicationRecord",
+            "validates :age, presence: true",
+            "RailsValidates",
+            "validates :age, presence: true",
+            "nil",
+        ),
+        (
+            "ApplicationRecord",
+            "belongs_to :owner, optional: true",
+            "RailsAssociationOptional",
+            "true",
+            "false",
+        ),
+        (
+            "ActiveRecord::Base",
+            "where(active: true)",
+            "RailsWhere",
+            "where",
+            "where.not",
+        ),
+        (
+            "ActiveRecord::Base",
+            "where.not(active: true)",
+            "RailsWhereNot",
+            ".not",
+            "",
+        ),
+        (
+            "ApplicationRecord",
+            "order(age: :asc)",
+            "RailsOrderDirection",
+            ":asc",
+            ":desc",
+        ),
+        (
+            "ApplicationController",
+            "before_action :authenticate",
+            "RailsBeforeAction",
+            "before_action",
+            "after_action",
+        ),
+        (
+            "ApplicationController",
+            "params.require(:user)",
+            "RailsParameterRequired",
+            "require",
+            "fetch",
+        ),
+        (
+            "ApplicationController",
+            "render status: :ok",
+            "RailsResponseStatus",
+            ":ok",
+            ":internal_server_error",
+        ),
+        (
+            "ApplicationJob",
+            "retry_on StandardError",
+            "RailsRetry",
+            "retry_on StandardError",
+            "nil",
+        ),
+        (
+            "ApplicationMailer",
+            "mail(to: user).deliver_later",
+            "RailsDeliverLater",
+            "deliver_later",
+            "deliver_now",
+        ),
+    ];
+    for (base, body, id, before, after) in cases {
+        let src = format!("class X < {base}\n{body}\nend");
+        assert_edit(&src, "app/x.rb", id, before, after);
+        for (source, enabled) in [(&src, false), (&src.replace(base, "Other"), true)] {
+            assert!(
+                generate("app/x.rb", source, enabled)
+                    .unwrap()
+                    .iter()
+                    .all(|m| !m.operator.starts_with("Rails"))
+            );
+        }
+    }
+    assert_edit(
+        "Rails.application.routes.draw do\n get 'x'\nend",
+        "config/routes.rb",
+        "RailsGet",
+        "get",
+        "post",
+    );
+    let unrelated = "class A < ApplicationRecord; def self.where(x); x; end; where(a: 1); repo.where(a: 2); end";
+    assert!(
+        generate("app/x.rb", unrelated, true)
+            .unwrap()
+            .iter()
+            .all(|m| m.operator != "RailsWhere")
+    );
+}
+
+#[test]
+fn activation_matches_isolated_mutants() {
+    let src = "def check(x) = x >= 18 && x < 21";
+    let edits = generate("a.rb", src, false).unwrap();
+    let instrumented = instrument(src, &edits.iter().enumerate().collect::<Vec<_>>()).unwrap();
+    assert_eq!(
+        instrumented.matches("::ENV['RMT_ACTIVE']").count(),
+        edits.len()
+    );
+    let mut script = format!("{instrumented}\noriginal = method(:check)\n");
+    for (i, edit) in edits.iter().enumerate() {
+        let mut changed = src.to_owned();
+        changed.replace_range(edit.start..edit.end, &edit.replacement);
+        script.push_str(&format!("{changed}\nENV['RMT_ACTIVE']='{i}'\n[0,17,18,20,21,22].each {{ |x| raise '{i}' unless original.call(x) == check(x) }}\n"));
+    }
+    script
+        .push_str("ENV.delete('RMT_ACTIVE'); raise unless original.call(18) && !original.call(21)");
+    let out = Command::new("ruby").args(["-e", &script]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn erb_compiler_maps_only_original_tags() {
+    let src =
+        "é >= <%# ignored >= %><%%= x >= y %><% if age >= 18 %><%= x >= 2 %><%= x >= 2 %><% end %>";
+    let edits = generate("views/_age.html.erb", src, true).unwrap();
+    let starts: Vec<_> = edits
+        .iter()
+        .filter(|m| m.operator == "EqualityOperator" && m.replacement == ">")
+        .map(|m| m.start)
+        .collect();
+    assert_eq!(
+        starts,
+        src.match_indices(">=")
+            .skip(3)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    );
+    let mut changed = src.to_string();
+    changed.replace_range(starts[1]..starts[1] + 2, ">");
+    validate_erb(&changed).unwrap();
+    assert!(validate_erb("<% if x %>").is_err());
+}

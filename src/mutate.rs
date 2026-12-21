@@ -1,0 +1,238 @@
+//! Prism spans use byte offsets. Only edit original Ruby, never generated ERB glue.
+use anyhow::{Context, Result, ensure};
+use ruby_prism::{Location, Node, Options, Version, Visit};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    io::Write,
+    process::{Command, Stdio},
+};
+
+mod instrument;
+mod rails;
+mod rules;
+pub use instrument::instrument;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mutation {
+    pub start: usize,
+    pub end: usize,
+    pub replacement: String,
+    pub operator: String,
+    pub ignored: Option<String>,
+    pub static_site: bool,
+}
+
+// (compiled start, template start, length), in bytes
+type Region = (usize, usize, usize);
+
+fn compile_erb(source: &str) -> Result<(String, Vec<Region>)> {
+    let mut ruby = Command::new("ruby")
+        .args(["-e", include_str!("mutate/erb.rb")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting Action View ERB compiler")?;
+    let sent = ruby.stdin.take().unwrap().write_all(source.as_bytes());
+    let out = ruby.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "Action View ERB compilation failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    sent?;
+    let (compiled, regions): (String, Vec<Region>) = serde_json::from_slice(&out.stdout)?;
+    for &(a, b, n) in &regions {
+        ensure!(
+            source.get(b..b + n).is_some() && compiled.get(a..a + n) == source.get(b..b + n),
+            "unresolved ERB mapping at byte {b}"
+        );
+    }
+    Ok((compiled, regions))
+}
+
+pub fn validate_erb(source: &str) -> Result<()> {
+    compile_erb(source).map(|_| ())
+}
+
+pub fn generate(path: &str, source: &str, rails: bool) -> Result<Vec<Mutation>> {
+    generate_with_options(path, source, rails, Version::CRuby4_0)
+}
+
+pub fn generate_with_options(
+    path: &str,
+    source: &str,
+    rails: bool,
+    version: Version,
+) -> Result<Vec<Mutation>> {
+    let erb = path.ends_with(".erb");
+    let compiled = erb
+        .then(|| compile_erb(source))
+        .transpose()
+        .with_context(|| path.to_owned())?;
+    let code = compiled.as_ref().map_or(source, |c| c.0.as_str());
+    let opts = Options::default()
+        .version(version)
+        .partial_script(erb)
+        .build();
+    let result = ruby_prism::parse_with_options(code.as_bytes(), &opts);
+    if let Some(err) = result.errors().next() {
+        anyhow::bail!(
+            "{path}:{}: {}",
+            err.location().start_line(),
+            String::from_utf8_lossy(err.message())
+        );
+    }
+    let mut catalog = Catalog {
+        code,
+        path,
+        rails,
+        parents: vec![],
+        edits: vec![],
+    };
+    catalog.visit(&result.node());
+    let mut edits = catalog.edits;
+    if let Some((_, regions)) = &compiled {
+        edits.retain_mut(|m| {
+            let i = regions.partition_point(|&(start, _, _)| start <= m.start);
+            let Some(&(a, b, n)) = regions[..i].last() else {
+                return false;
+            };
+            if m.end > a + n {
+                return false;
+            }
+            m.start = b + (m.start - a);
+            m.end = b + (m.end - a);
+            m.static_site = false;
+            true
+        });
+    }
+    edits.sort_by_key(|m| (m.start, m.end));
+    let mut seen = HashSet::new();
+    edits.retain(|m| seen.insert((m.start, m.end, m.replacement.clone())));
+    for comment in result.comments() {
+        let loc = comment.location();
+        let Some(rest) = text(&loc).strip_prefix('#').map(str::trim_start) else {
+            continue;
+        };
+        let Some(rest) = rest
+            .strip_prefix("Stryker ")
+            .or_else(|| rest.strip_prefix("RMT "))
+        else {
+            continue;
+        };
+        let (spec, reason) = rest
+            .split_once(':')
+            .unwrap_or((rest, "disabled by directive"));
+        let Some((action, spec)) = spec.split_once(' ') else {
+            continue;
+        };
+        if !matches!(action, "disable" | "restore" | "enable") {
+            continue;
+        }
+        let (next, names) = spec
+            .strip_prefix("next-line ")
+            .map_or((false, spec), |s| (true, s));
+        let offset = loc.start() as usize;
+        let offset = if let Some((_, regions)) = &compiled {
+            let Some(&(a, b, _)) = regions
+                .iter()
+                .find(|&&(a, _, n)| offset >= a && offset < a + n)
+            else {
+                continue;
+            };
+            b + (offset - a)
+        } else {
+            offset
+        };
+        let Some(line) = source[offset..].find('\n').map(|i| offset + i + 1) else {
+            continue;
+        };
+        let end = if next {
+            source[line..].find('\n').map_or(source.len(), |n| line + n)
+        } else {
+            source.len()
+        };
+        for m in edits
+            .iter_mut()
+            .filter(|m| m.start >= line && m.start < end)
+        {
+            if names
+                .split(',')
+                .any(|name| matches!(name.trim(), "all" | "*") || name.trim() == m.operator)
+            {
+                m.ignored = (action == "disable").then(|| reason.trim().to_string());
+            }
+        }
+    }
+    Ok(edits)
+}
+
+fn text<'a>(loc: &Location<'a>) -> &'a str {
+    std::str::from_utf8(loc.as_slice()).expect("Prism offset inside UTF-8 source")
+}
+
+struct Catalog<'a, 'pr> {
+    code: &'a str,
+    path: &'a str,
+    rails: bool,
+    parents: Vec<Node<'pr>>,
+    edits: Vec<Mutation>,
+}
+
+impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
+    // Prism dispatches typed children directly, bypassing branch-enter hooks.
+    fn visit_rescue_node(&mut self, node: &ruby_prism::RescueNode<'pr>) {
+        if let Some(body) = node.statements() {
+            self.edit(body.location(), "raise", "Rescue");
+        }
+        ruby_prism::visit_rescue_node(self, node);
+    }
+    fn visit_ensure_node(&mut self, node: &ruby_prism::EnsureNode<'pr>) {
+        if let Some(body) = node.statements() {
+            self.edit(body.location(), "nil", "Ensure");
+        }
+        ruby_prism::visit_ensure_node(self, node);
+    }
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        self.rules(&node);
+        self.parents.push(node);
+    }
+    fn visit_branch_node_leave(&mut self) {
+        self.parents.pop();
+    }
+    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+        self.rules(&node);
+    }
+}
+
+impl Catalog<'_, '_> {
+    fn edit(&mut self, loc: Location, replacement: &str, operator: &str) {
+        self.replace(
+            loc.start() as usize,
+            loc.end() as usize,
+            replacement,
+            operator,
+        );
+    }
+    fn replace(&mut self, start: usize, end: usize, replacement: &str, operator: &str) {
+        if start >= end || self.code.get(start..end).is_none_or(|s| s == replacement) {
+            return;
+        }
+        let static_site = !self
+            .parents
+            .iter()
+            .any(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
+        self.edits.push(Mutation {
+            start,
+            end,
+            replacement: replacement.into(),
+            operator: operator.into(),
+            ignored: None,
+            static_site,
+        });
+    }
+}
+#[cfg(test)]
+mod tests;

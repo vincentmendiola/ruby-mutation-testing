@@ -1,0 +1,278 @@
+# frozen_string_literal: true
+
+require "json"
+
+module RubyMutationTesting
+  # SimpleCov JSON omits the byte columns needed to distinguish inline branches.
+  class BranchFormatter
+    def format(result)
+      files = {}
+      project_files(result.original_result) { |path, counts| files[path] = conditions(counts) }
+      File.write(File.join(SimpleCov.coverage_path, "branches.json"), JSON.generate(files))
+    end
+
+    # Peek at SimpleCov's live counters without stopping or clearing them.
+    def startup
+      lines = {}
+      branches = {}
+      project_files(Coverage.peek_result) do |path, counts|
+        hits = counts.fetch(:lines).each_index.select { |i| counts[:lines][i].to_i.positive? }
+        lines[path] = hits.map(&:succ) unless hits.empty?
+        entered = conditions(counts).select { it[:hits].positive? }
+        branches[path] = entered unless entered.empty?
+      end
+      File.write(File.join(SimpleCov.coverage_path, "startup.json"), JSON.generate(lines:, branches:))
+    end
+
+    private
+
+    def project_files(data)
+      root = "#{SimpleCov.root}/"
+      data.each do |path, counts|
+        yield path.delete_prefix(root), counts if path.start_with?(root)
+      end
+    end
+
+    def conditions(counts)
+      branches = counts[:branches] || counts["branches"] || {}
+      branches.filter_map do |key, arms|
+        type, _, line, column = SimpleCov::SourceFile::RubyDataParser.call(key)
+        { line:, column:, hits: arms.values.sum } if type == :if
+      end
+    end
+  end
+
+  # Rails can choose a named URL or an explicit database.yml URL over DATABASE_URL.
+  # Validate the resolved connection before Active Record creates the pool.
+  WorkerDatabase = Data.define(:url) do
+    def start(_name, _id, payload)
+      expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
+      actual = payload.fetch(:config)
+      endpoint = %i[adapter database host hostaddr port socket service]
+      return if actual.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
+
+      raise "Active Record did not select the worker database. Check database.yml and named database URLs."
+    end
+
+    def finish(*) = nil
+  end
+
+  # The Rust supervisor starts this process as a Linux child subreaper.
+  module Preloader
+    private
+
+    def preload
+      raise "Preloading requires Linux" unless RUBY_PLATFORM.include?("linux")
+      raise "Generate coverage in a fresh process" if @request["coverage_dir"]
+
+      ENV.delete("RMT_ACTIVE")
+      require File.expand_path("config/environment") if @request["rails"]
+      ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
+      wait_for_safe_threads
+      raise "Unsafe preload: application spawned children" unless child_pids.empty?
+
+      File.write("#{@output}.ready", "")
+      $stdin.each_line { |line| run_child(JSON.parse(line)) }
+    end
+
+    # Active Record marks its reaper inside the new thread. Allow it to
+    # initialize before rejecting the worker, without relaxing the check.
+    def wait_for_safe_threads
+      10.times do
+        return if fork_safe?
+
+        sleep 0.01
+      end
+      raise "Unsafe preload: background threads present" unless fork_safe?
+    end
+
+    # Rails discards pools after fork and marks its own reaper safe.
+    def fork_safe?
+      Thread.list.all? do |thread|
+        thread == Thread.current || (thread.name == "AR Pool Reaper" && thread.thread_variable_get(:fork_safe))
+      end
+    end
+
+    def child_pids
+      File.read("/proc/self/task/#{Process.pid}/children").split.map { Integer(it) }
+    end
+
+    # Linux reparents each orphan to this worker. Repeat after each generation
+    # until wait confirms no children remain, even if a /proc snapshot raced exit.
+    def reap_descendants
+      loop do
+        next if Process.wait(-1, Process::WNOHANG)
+
+        child_pids.each do |pid|
+          Process.kill("KILL", pid)
+          Process.wait(pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          next
+        end
+      end
+    rescue Errno::ECHILD
+      nil
+    end
+
+    def run_child(job)
+      output = job.fetch("output")
+      pid = fork do
+        $stdin.reopen(File::NULL)
+        ENV["RMT_ACTIVE"] = job.fetch("active")
+        @request.merge!(job)
+        @output = output
+        execute
+      rescue StandardError, ScriptError => e
+        write(error: e.full_message)
+        exit 1
+      end
+      _, status = Process.wait2(pid)
+      reap_descendants
+      if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
+        File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
+      end
+      File.write("#{output}.done", "")
+    end
+  end
+
+  # Runs one request, or forks a fresh child for each Linux preload job.
+  class Runner
+    include Preloader
+
+    def initialize(request)
+      @request = request
+      @results = []
+      @output = request.fetch("output")
+      @root = Pathname.pwd
+    end
+
+    def run
+      ENV["RAILS_ENV"] = ENV["RACK_ENV"] = "test"
+      ENV["MT_CPU"] = ENV["PARALLEL_WORKERS"] = "1"
+      ENV["RMT_WORKER"] = @request.fetch("worker", 0).to_s
+      $LOAD_PATH.unshift(*%w[lib test spec].map { |dir| File.expand_path(dir) })
+
+      case @request.fetch("runner")
+      when "minitest" then require "minitest"
+      when "rspec" then require "rspec/core"
+      else raise "Expected minitest or rspec"
+      end
+      # SimpleCov installs its RSpec around hook only when RSpec is already loaded.
+      start_coverage if @request["coverage_dir"]
+      guard_database
+      @request["preload"] ? preload : execute
+    rescue StandardError, ScriptError => e
+      write(error: e.full_message)
+      exit 1
+    end
+
+    def start_coverage
+      require "simplecov"
+      request = @request
+      SimpleCov.start do
+        coverage_path request.fetch("coverage_dir")
+        merging false
+        track_tests
+        cover_views if request["rails"]
+        enable_coverage :branch if request["branches"]
+        formats :json
+        formatters [SimpleCov::Formatter::JSONFormatter, BranchFormatter] if request["branches"]
+      end
+    end
+
+    def execute
+      return if plugin_rejected?
+
+      files = @request.fetch("files")
+      raise "No test files" if files.empty?
+
+      tests = @request.fetch("tests", [])
+      locations = tests.empty? ? @request.fetch("locations", []).to_set : Set.new
+      case @request["runner"]
+      when "minitest"
+        require_relative "minitest_adapter"
+        MinitestAdapter.new(self).run(files, tests, @request["bail"], locations)
+      when "rspec"
+        require_relative "rspec_adapter"
+        RSpecAdapter.new(self).run(files, tests, @request["bail"], locations)
+        finish
+      end
+    end
+
+    def capture_startup
+      return if @captured_startup || !@request["coverage_dir"]
+
+      BranchFormatter.new.startup
+      @captured_startup = true
+    end
+
+    def record(source, seconds, **test)
+      file, line = source
+      path = Pathname(file).expand_path.relative_path_from(@root).to_s
+      test[:message] = test[:message]&.scrub
+      @results << test.merge(file: path, line:, duration_ms: (seconds * 1000).round).compact
+    end
+
+    def finish
+      ids = @results.map { |test| test[:id] }
+      raise "No tests executed" if ids.empty?
+      raise "Duplicate test IDs" if ids.uniq.size != ids.size
+
+      check_selection(ids, @request.fetch("tests", []))
+      @plugins&.after_run(@request, @results)
+      write
+    end
+
+    def failed?
+      @results.any? { |test| test[:status] == "failed" }
+    end
+
+    def output_written? = @written
+
+    def write(**extra)
+      @plugins&.close
+      File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
+      File.rename("#{@output}.tmp", @output)
+      @written = true
+    end
+
+    private
+
+    def plugin_rejected?
+      return false if @request.fetch("plugins", []).empty?
+
+      require_relative "plugins"
+      @plugins = Plugins.new(@request["plugins"])
+      if (reason = @plugins.check(@request))
+        write(error: reason, compile_error: true)
+        return true
+      end
+      @plugins.before_run(@request)
+      false
+    end
+
+    def check_selection(ids, expected)
+      return if expected.empty?
+
+      extra = ids - expected
+      raise "Unexpected tests: #{extra}" unless extra.empty?
+      return if @request["bail"] && failed?
+
+      missing = expected - ids
+      raise "Missing tests: #{missing}" unless missing.empty?
+    end
+
+    def guard_database
+      return unless @request["rails"]
+
+      url = ENV["RMT_DATABASE_URL"]&.sub("{worker}", ENV.fetch("RMT_WORKER")) || ENV.fetch("DATABASE_URL", nil)
+      return unless url
+
+      require "active_support"
+      require "active_support/notifications"
+      ActiveSupport::Notifications.subscribe("!connection.active_record", WorkerDatabase.new(url))
+    end
+  end
+end
+
+RubyMutationTesting::Runner.new(JSON.parse(File.read(ARGV.shift))).run if $PROGRAM_NAME == __FILE__

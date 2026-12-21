@@ -1,0 +1,570 @@
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+const SOURCE: &str = "lib/age.rb";
+const REPORT: &str = "reports/mutation/mutation.json";
+const JOURNAL: &str = ".ruby-mutation-recovery.json";
+const CODE: &str = "def adult?(enabled, age)\n  enabled && age >= 18\nend\n";
+const MINI: &str = r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_adult = assert adult?(true, 18)
+end
+"#;
+const SPEC: &str = r#"require "age"
+RSpec.describe "adult?" do
+  it("checks the boundary") { expect(adult?(true, 18)).to be(true) }
+end
+"#;
+
+fn project(source: &str, file: &str, tests: &str) -> Result<TempDir> {
+    let dir = tempfile::tempdir()?;
+    for path in [SOURCE, file] {
+        fs::create_dir_all(dir.path().join(path).parent().unwrap())?;
+    }
+    fs::write(dir.path().join(SOURCE), source)?;
+    fs::write(dir.path().join(file), tests)?;
+    Ok(dir)
+}
+
+fn command(root: &Path, program: &str) -> Result<Command> {
+    // Resolve any Ruby version manager before moving outside the repository.
+    let ruby = Command::new("ruby")
+        .args(["-rrbconfig", "-e", "print File.dirname(RbConfig.ruby)"])
+        .output()?;
+    ensure!(ruby.status.success(), "Ruby 4 is required");
+    let mut cmd = Command::new(program);
+    cmd.current_dir(root)
+        .env(
+            "PATH",
+            format!("{}:{}", String::from_utf8(ruby.stdout)?, env::var("PATH")?),
+        )
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("RUBYOPT")
+        .env_remove("BUNDLE_GEMFILE")
+        .env_remove("RMT_EDITOR_IDS")
+        .env_remove("RMT_LIB")
+        .env_remove("RMT_DATABASE_URL");
+    Ok(cmd)
+}
+
+fn cli(root: &Path) -> Result<Command> {
+    command(root, env!("CARGO_BIN_EXE_ruby-mutation-testing"))
+}
+
+fn run(root: &Path, args: &[&str]) -> Result<Output> {
+    let output = cli(root)?.args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+fn rejects(root: &Path, args: &[&str], message: &str) -> Result<()> {
+    let output = cli(root)?.args(args).output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2) && stderr.contains(message),
+        "{args:?}: {stderr}"
+    );
+    Ok(())
+}
+
+fn mutants(root: &Path, args: &[&str]) -> Result<Vec<Value>> {
+    run(
+        root,
+        &[
+            &["run", "--reporters", "json", "--concurrency", "1"][..],
+            args,
+        ]
+        .concat(),
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    Ok(report["files"][SOURCE]["mutants"]
+        .as_array()
+        .context("Missing mutants")?
+        .clone())
+}
+
+#[test]
+fn both_runners_distinguish_kills_survivors_and_short_circuits() -> Result<()> {
+    for (file, tests) in [("test/age_test.rb", MINI), ("spec/age_spec.rb", SPEC)] {
+        let dir = project(CODE, file, tests)?;
+        let root = dir.path();
+        let cases = [
+            (tests.to_owned(), "Killed"),
+            (tests.replace("true, 18", "true, 19"), "Survived"),
+            (
+                tests
+                    .replace("true, 18", "false, 18")
+                    .replace("assert adult?", "refute adult?")
+                    .replace("be(true)", "be(false)"),
+                "NoCoverage",
+            ),
+        ];
+        for (source, expected) in cases {
+            fs::write(root.join(file), source)?;
+            let records = mutants(root, &[])?;
+            let boundary = records
+                .iter()
+                .find(|m| m["replacement"] == ">")
+                .context("Missing comparison")?;
+            assert_eq!(boundary["status"], expected, "{file}: {boundary}");
+            assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
+        }
+        fs::remove_file(root.join(REPORT))?;
+        fs::write(root.join(file), tests.replace("true, 18", "true, 17"))?;
+        rejects(root, &["run", "--reporters", "json"], "Original test")?;
+        assert!(!root.join(REPORT).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn static_policy_and_invalid_input_are_explicit() -> Result<()> {
+    let dir = project(
+        "ADULT = true\n",
+        "test/age_test.rb",
+        &MINI.replace("adult?(true, 18)", "ADULT"),
+    )?;
+    let root = dir.path();
+    rejects(root, &["run"], "--static")?;
+    let ignored = mutants(root, &["--static", "ignore"])?;
+    assert!(!ignored.is_empty() && ignored.iter().all(|m| m["status"] == "Ignored"));
+    assert!(
+        mutants(root, &["--static", "run"])?
+            .iter()
+            .any(|m| m["status"] == "Killed")
+    );
+    rejects(root, &["run", "--concurrency", "0"], "invalid worker count")?;
+    fs::write(root.join("coverage.json"), "{")?;
+    rejects(
+        root,
+        &["run", "--static", "run", "--coverage-file", "coverage.json"],
+        "Invalid SimpleCov",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn incremental_run_reuses_exact_results_and_invalidates_edited_tests() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    let first = mutants(root, &["--incremental"])?;
+    let cached = mutants(root, &["--incremental"])?;
+    assert!(!first.is_empty() && cached.len() == first.len());
+    for (a, b) in first.iter().zip(&cached) {
+        assert_eq!(a["id"], b["id"]);
+        assert_eq!(a["status"], b["status"]);
+        assert_eq!(b["reused"], true, "{b}");
+    }
+    fs::write(
+        root.join("test/age_test.rb"),
+        MINI.replace("true, 18", "true, 19"),
+    )?;
+    let changed = mutants(root, &["--incremental"])?;
+    assert!(changed.iter().all(|m| m["reused"] != true));
+    assert!(
+        changed
+            .iter()
+            .any(|m| m["replacement"] == ">" && m["status"] == "Survived")
+    );
+    Ok(())
+}
+
+#[test]
+fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
+    let source = format!("{CODE}\ndef unrelated = true\n");
+    let dir = project(&source, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    let git = |args: &[&str]| -> Result<()> {
+        let out = command(root, "git")?
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "test: define age boundary"])?;
+    fs::write(root.join(SOURCE), source.replace("18", "19"))?;
+    git(&["commit", "-qam", "feat: raise age boundary"])?;
+    let result = cli(root)?
+        .env("GIT_DIFF_OPTS", "--unified=10")
+        .args(["discover", "--pr", "HEAD^"])
+        .output()?;
+    assert!(result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    let sites = report["files"][SOURCE]["mutants"]
+        .as_array()
+        .context("Expected PR edits")?;
+    assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+    fs::write(root.join(SOURCE), &source)?;
+    rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
+    let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
+    let coverage = serde_json::json!({
+        "meta":{"schema_version":"1.3","command_name":"Minitest","commit":String::from_utf8(rev.stdout)?.trim(),"line_coverage":true},
+        "coverage":{"lib/age.rb":{"lines":[1,1,null],"contexts":{"0":"2"}}},
+        "contexts":["test/age_test.rb:4"]
+    });
+    fs::write(root.join("coverage.json"), coverage.to_string())?;
+    rejects(
+        root,
+        &["run", "--coverage-file", "coverage.json"],
+        "clean tracked",
+    )?;
+
+    // A pure rename has no changed lines. Subsequent edits are compared with
+    // the original blob even when the path contains spaces.
+    let moved = "lib/renamed age.rb";
+    fs::write(root.join(SOURCE), source.replace("18", "19"))?;
+    git(&["mv", SOURCE, moved])?;
+    git(&["commit", "-qm", "refactor: rename boundary file"])?;
+    for base in ["HEAD", "HEAD^"] {
+        let out = run(root, &["discover", "--pr", base])?;
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["files"], serde_json::json!({}));
+    }
+    fs::write(root.join(moved), source.replace("18", "17"))?;
+    fs::write(
+        root.join("test/age_test.rb"),
+        MINI.replace("require \"age\"", "require \"renamed age\""),
+    )?;
+    git(&["commit", "-qam", "feat: lower boundary"])?;
+    let args = ["run", "--pr", "HEAD^^", "--reporters", "json"];
+    run(root, &args)?;
+    let out = cli(root)?
+        .args(args)
+        .args(["--threshold", "100"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let sites = report["files"][moved]["mutants"]
+        .as_array()
+        .context("missing moved edits")?;
+    assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+
+    git(&["config", "diff.interHunkContext", "50"])?;
+    fs::write(
+        root.join(moved),
+        format!("# age rules\n{}# end\n", source.replace("18", "17")),
+    )?;
+    git(&["commit", "-qam", "docs: surround age rules with comments"])?;
+    let out = run(root, &["discover", "--pr", "HEAD^"])?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["files"], serde_json::json!({}));
+    Ok(())
+}
+
+#[test]
+fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -> Result<()> {
+    let tests = MINI.replace(
+        "require \"age\"",
+        "require \"age\"\nif ENV['RMT_ACTIVE']; File.write('started', '1'); sleep 15; end",
+    );
+    let dir = project(CODE, "test/age_test.rb", &tests)?;
+    let root = dir.path();
+    let mut child = cli(root)?
+        .args([
+            "run",
+            "--in-place",
+            "--coverage",
+            "off",
+            "--timeout-ms",
+            "20000",
+        ])
+        .stdout(Stdio::null())
+        .spawn()?;
+    let start = Instant::now();
+    while !root.join("started").exists() {
+        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("In-place mutation never started");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let journal = fs::read(root.join(JOURNAL))?;
+    let changed = fs::read_to_string(root.join(SOURCE))?;
+    // SAFETY: this PID is our own unreaped CLI child, not the Ruby process group.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(!child.wait()?.success());
+    assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
+    assert!(!root.join(JOURNAL).exists());
+
+    fs::write(root.join(JOURNAL), journal)?;
+    fs::write(root.join(SOURCE), "# user edit\n")?;
+    rejects(root, &["recover"], "preserving both")?;
+    assert_eq!(fs::read_to_string(root.join(SOURCE))?, "# user edit\n");
+    fs::write(root.join(SOURCE), changed)?;
+    run(root, &["recover"])?;
+    assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
+    assert!(!root.join(JOURNAL).exists());
+    Ok(())
+}
+
+#[test]
+fn a_definition_hit_does_not_cover_an_unexecuted_method_body() -> Result<()> {
+    let tests = MINI.replace("assert adult?(true, 18)", "refute adult?(false, 18)");
+    let dir = project(
+        "def adult?(enabled, age) = enabled && age >= 18\n",
+        "test/age_test.rb",
+        &tests,
+    )?;
+    let results = mutants(dir.path(), &["--static", "ignore"])?;
+    let rhs = results
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(rhs["status"], "NoCoverage", "{rhs}");
+    Ok(())
+}
+
+#[test]
+fn explicit_full_suite_mode_never_invents_test_coverage() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let results = mutants(dir.path(), &["--coverage", "off"])?;
+    assert!(
+        results
+            .iter()
+            .all(|m| m.get("coveredBy").is_none() && m["testsCompleted"] == 1)
+    );
+    assert!(results.iter().any(|m| m["status"] == "Killed"));
+    Ok(())
+}
+
+#[test]
+fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    run(root, &["init"])?;
+    let path = root.join(".ruby-mutation.json");
+    let text = fs::read(&path)?;
+    rejects(root, &["init"], "overwriting")?;
+    assert_eq!(fs::read(&path)?, text);
+    fs::write(
+        &path,
+        r#"{"version":1,"dashboard":{"module":"lib","project":"example"},"mutate":[],"reporters":[]}"#,
+    )?;
+    let json: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+    assert_eq!(json["files"], serde_json::json!({}));
+    let output = run(
+        root,
+        &[
+            "run",
+            "--mutate",
+            SOURCE,
+            "--coverage",
+            "off",
+            "--quiet",
+            "--file-log-level",
+            "trace",
+            "--log-file",
+            "audit.log",
+        ],
+    )?;
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(fs::read_to_string(root.join("audit.log"))?.contains("Killed"));
+    fs::write(&path, r#"{"version":2}"#)?;
+    rejects(root, &["discover"], "configuration version")?;
+    Ok(())
+}
+
+#[test]
+fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let check = "echo existing; if grep -q 'age > 18' lib/age.rb; then echo new; fi; exit 1";
+    let results = mutants(dir.path(), &["--checker", check, "--coverage", "off"])?;
+    let changed = results
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(changed["status"], "CompileError");
+    assert_eq!(changed["statusReason"], "new");
+    assert!(results.iter().any(|m| m["status"] == "Killed"));
+    let rejects_changes =
+        "grep -Fq 'enabled && age >= 18' lib/age.rb || { echo mutation; exit 1; }";
+    rejects(
+        dir.path(),
+        &["run", "--checker", rejects_changes, "--reporters", "json"],
+        "No valid mutations",
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(dir.path().join(REPORT))?)?;
+    let edits = report["files"][SOURCE]["mutants"].as_array().unwrap();
+    assert!(!edits.is_empty() && edits.iter().all(|m| m["status"] == "CompileError"));
+    rejects(
+        dir.path(),
+        &["run", "--checker", "exit 2"],
+        "Project checker failed",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    fs::write(root.join("lib/other.rb"), "def unrelated = 42\n")?;
+    fs::write(
+        root.join(".ruby-mutation.json"),
+        r#"{"mutate":["lib/other.rb"],"concurrency":2}"#,
+    )?;
+    let args = [
+        "run",
+        "-mlib/age.rb",
+        "-c1",
+        "--coverage",
+        "off",
+        "--incremental",
+        "--output",
+        "out",
+        "--reporters",
+        "json,html,event-recorder",
+    ];
+    for reused in [false, true] {
+        run(root, &args)?;
+        let doc: Value = serde_json::from_slice(&fs::read(root.join("out/mutation.json"))?)?;
+        assert_eq!(doc["files"].as_object().unwrap().len(), 1);
+        let sites = doc["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("missing results")?;
+        assert!(!sites.is_empty() && sites.iter().all(|s| (s["reused"] == true) == reused));
+        assert_eq!(doc["thresholds"]["high"].as_u64(), Some(80));
+    }
+    rejects(root, &["discover", "--high", "80.5"], "invalid value")?;
+    run(root, &["discover", "--threshold", "92.5"])?;
+    Ok(())
+}
+
+#[test]
+fn boot_and_runtime_calls_use_fresh_processes_and_all_tests() -> Result<()> {
+    let source = "def adult?(age)\n  age >= 18\nend\nAT_BOOT = adult?(18)\n";
+    let mini = r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_call = assert adult?(19)
+  def test_boot = assert AT_BOOT
+end
+"#;
+    let spec = r#"require "age"
+RSpec.describe "age" do
+  it("calls") { expect(adult?(19)).to be(true) }
+  it("boot") { expect(AT_BOOT).to be(true) }
+end
+"#;
+    for (file, tests, killer) in [
+        ("test/age_test.rb", mini, "minitest:AgeTest#test_boot"),
+        ("spec/age_spec.rb", spec, "rspec:spec/age_spec.rb[1:2]"),
+    ] {
+        let dir = project(source, file, tests)?;
+        let root = dir.path();
+        rejects(root, &["run", "--mutate", "lib/age.rb:2"], "--static")?;
+        let results = mutants(root, &["--mutate", "lib/age.rb:2", "--static", "run"])?;
+        let boundary = results
+            .iter()
+            .find(|m| m["replacement"] == ">")
+            .context("comparison")?;
+        assert_eq!(boundary["static"], true, "{file} {boundary}");
+        assert_eq!(boundary["status"], "Killed", "{file} {boundary}");
+        assert_eq!(boundary["killedBy"], serde_json::json!([killer]));
+    }
+    Ok(())
+}
+
+#[test]
+fn both_runners_match_fresh_verdicts_after_incremental_edits() -> Result<()> {
+    for (file, tests) in [("test/age_test.rb", MINI), ("spec/age_spec.rb", SPEC)] {
+        let log = tempfile::NamedTempFile::new()?;
+        let source = "require 'limit'\ndef adult?(_, age)\n  age >= LIMIT\nend\n";
+        let tests = format!(
+            "require_relative 'helper'\n{}",
+            tests.replace("true, 18", "true, sample_age")
+        );
+        let dir = project(source, file, &tests)?;
+        let root = dir.path();
+        let helper = Path::new(file).with_file_name("helper.rb");
+        let sample = |age| {
+            format!(
+                "def sample_age\n  File.write({:?}, 'x', mode: 'a') if ENV['RMT_ACTIVE']\n  {age}\nend\n",
+                log.path()
+            )
+        };
+        fs::write(root.join(&helper), sample(18))?;
+        let dependency = "lib/limit.rb";
+        let args = [
+            "--mutate",
+            "lib/age.rb:3",
+            "--exclude",
+            "MethodBody,ConditionalExpression",
+        ];
+        let comparisons = |flags: &[&str]| -> Result<Vec<Value>> {
+            let mut records = mutants(root, &[&args[..], flags].concat())?;
+            records.retain(|m| m["status"] != "Ignored");
+            assert_eq!(records.len(), 2);
+            Ok(records)
+        };
+        let mut last = Vec::new();
+        for (path, contents, expected) in [
+            (dependency, "LIMIT = 18\n".into(), "Killed"),
+            (helper.to_str().unwrap(), sample(19), "Survived"),
+            (
+                file,
+                tests.replace("sample_age", "sample_age - 1"),
+                "Killed",
+            ),
+            (dependency, "LIMIT = 17\nOTHER = 18\n".into(), "Survived"),
+            (SOURCE, source.replace(">= LIMIT", ">= OTHER"), "Killed"),
+        ] {
+            fs::write(root.join(path), contents)?;
+            let actual = comparisons(&["--incremental"])?;
+            let fresh = comparisons(&["--preload", "off"])?;
+            assert!(actual.iter().all(|m| m["reused"] != true));
+            for (a, b) in actual.iter().zip(&fresh) {
+                assert_eq!(a["id"], b["id"]);
+                assert_eq!(a["status"], b["status"], "{file} after {path}");
+            }
+            assert!(
+                actual
+                    .iter()
+                    .any(|m| m["replacement"] == ">" && m["status"] == expected),
+                "{file} after {path}: {actual:?}"
+            );
+            last = fresh;
+        }
+        let count = log.as_file().metadata()?.len();
+        assert!(count > 0);
+        let repeat = comparisons(&["--incremental"])?;
+        assert_eq!(repeat.len(), last.len());
+        for (cached, fresh) in repeat.iter().zip(last) {
+            assert_eq!(cached["reused"], true);
+            assert_eq!(cached["id"], fresh["id"]);
+            assert_eq!(cached["status"], fresh["status"]);
+        }
+        assert_eq!(log.as_file().metadata()?.len(), count);
+    }
+    Ok(())
+}

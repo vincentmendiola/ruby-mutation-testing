@@ -1,0 +1,106 @@
+# Ruby Mutation Testing
+
+Would your tests notice if `age >= 18` became `age > 18`? Ruby Mutation Testing finds expressions with [Prism](https://docs.rs/ruby-prism/), changes one at a time, then runs your Minitest tests or RSpec examples. Rust and [Tokio](https://docs.rs/tokio/) manage the workers. The tool runs Ruby code in real Ruby processes.
+
+**Release candidate.** Targets MRI 4.0+, Rails 8.1+ and ERB. Native gems cover Linux x86-64 and arm64 with glibc or musl, plus Apple Silicon macOS. No JavaScript runtime is required.
+
+[Builds and gem artifacts](https://github.com/yknx4/ruby-mutation-testing/actions/workflows/release.yml) · [Tracked work](https://github.com/yknx4/ruby-mutation-testing/milestones) · [Feature map](docs/parity.md)
+
+## Get started
+
+Until publication, download the gem artifact for your platform from a successful build. Unpack it, verify the included checksum with `shasum -a 256 -c *.sha256`, and put the gem in your project's `vendor/cache`. In the app's Gemfile use the local candidate and your existing test framework.
+
+```ruby
+group :test do
+  gem "ruby-mutation-testing", "0.1.0", require: false
+  gem "simplecov", "~> 1.3", require: false
+end
+```
+
+Run `bundle install` from the project root. For fully offline installation, first cache the rest of the bundle and use `bundle install --local`. Use a disposable test database and test-only credentials. Tests, Rails initializers, plugins, build commands and checkers execute project code with the caller's permissions. The working copy isolates source edits, not network or service access.
+
+```sh
+bundle exec ruby-mutation-testing init --runner minitest
+bundle exec ruby-mutation-testing discover --mutate lib/age.rb
+bundle exec ruby-mutation-testing run --mutate lib/age.rb --static ignore
+```
+
+Use `--runner rspec` for RSpec. With both test trees present, select one runner per invocation. Initialization creates `.ruby-mutation.json` and refuses to overwrite it. Use `--config PATH` for a different JSON file. Explicit CLI values replace matching configuration entries.
+
+An example with an RSpec suite and two workers follows.
+
+```json
+{
+  "version": 1,
+  "runner": "rspec",
+  "mutate": ["app/**/*.rb", "app/views/**/*.erb", "!app/generated/**"],
+  "tests": ["spec/**/*_spec.rb"],
+  "static": "ignore",
+  "coverage": "per-test",
+  "concurrency": 2,
+  "reporters": ["clear-text", "progress", "html", "json"]
+}
+```
+
+Look at `reports/mutation/mutation.html`. **Killed** means a test failed after the edit. **Survived** means the relevant tests still passed. **NoCoverage** means the baseline found no execution. In the example above, add a test at exactly 18 if the boundary change survives. See [all reporters and scoring](docs/reporting.md).
+
+## Pull requests and CI
+
+Run the normal tests on the exact commit being evaluated. Enable SimpleCov's `track_tests` and JSON output before loading application files. Preserve the merged report and shard manifest when the job runs in parallel. [Coverage setup](docs/coverage.md) explains the required fields and examples.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
+  --coverage-file coverage/coverage.json --static ignore \
+  --incremental --reporters clear-text,json,html
+```
+
+- Fetch the comparison base and sufficient history for a merge base. The CLI checks tracked changes between the merge base and HEAD. It rejects dirty tracked files. Empty and deletion-only diffs select zero edits.
+- Imported coverage narrows the unmodified baseline to relevant test definitions when possible. A missing report, stale commit, unresolved test map or inconsistent shard evidence stops the run. Without an import the tool captures SimpleCov itself. Avoid a second unconditional `SimpleCov.start` in your test helper.
+- The default is **report only**. Add `--threshold 80` to require 80% on the selected mutations. An unmet threshold returns 1. Invalid input, failing original tests and broken workers return 2. A normal report returns 0.
+- `--incremental` journals completed results under `reports/mutation`. Persist the snapshot and journal across jobs in a trusted cache. A repeat still checks the baseline. Edits to code, helpers, test dependencies or run settings invalidate affected evidence conservatively. Scoped runs write a separate partial `project.json`. Only the selected mutations count toward the threshold. Use `--force` to rerun the selection.
+- Avoid publishing source-bearing reports or dashboard credentials from untrusted checkouts. The [reporting guide](docs/reporting.md) explains score-only uploads.
+
+## Control scope and execution
+
+| Need | Option or behavior |
+| --- | --- |
+| Inspect the run | `discover` emits JSON. `run --dry-run-only` validates the baseline without a score. |
+| Pick sources | Defaults include Ruby under lib and app, routes, initializers and ERB under app/views. Repeat `--mutate` for ordered globs, directories or ranges. `lib/age.rb:4:2-6:8` uses one-based lines and inclusive zero-based UTF-16 columns. Reports use one-based, end-exclusive positions. |
+| Pick tests | Set `--tests` independently. Defaults include `test/**/*_test.rb`, `test/**/test_*.rb` or `spec/**/*_spec.rb`. |
+| Suppress changes | `--exclude` filters operator IDs. `--ignore` removes files from the working copy. Use [Ruby comment directives](docs/catalog.md) to keep local suppression reasons. |
+| Handle load-time changes | Explicitly set `--static run` for fresh processes or `--static ignore` to report them as ignored. No default decision is made when these sites occur. |
+| Change coverage | `per-test` requires attribution. Explicit `all` skips proven uncovered sites and uses the suite elsewhere. Explicit `off` runs selected tests without SimpleCov evidence. |
+| Bound execution | Use `--concurrency 4` or `--concurrency 50%`. Set `--baseline-timeout` in seconds. Mutant limits use `--timeout-ms` plus `--timeout-factor` times the original duration. `--no-bail` collects all killers. |
+| Debug | Use `--verbose`, `--log-file FILE --file-log-level trace`, `--keep-temp`, or `--preload off`. See `run --help` for the full list. |
+| Check code | `--build-command` prepares the copy. Repeat `--checker` with project commands. Exit 0 is clean, 1 emits stable line diagnostics, other failures abort. New diagnostics become CompileError. |
+| Extend | [Ruby plugins](docs/plugins.md) support ignore, checker, runner and reporter hooks. |
+
+The Linux fast path verifies disabled switches in the original suite before activating one in each fork. Static edits, unsupported expressions, macOS and unsafe preload conditions use fresh processes. Use `--max-worker-reuse` to recycle the preloader. The baseline uses worker 0. Each mutation worker has its own `RMT_WORKER`. With a database configuration the default is serial. To enable parallel databases, provision disposable test databases and set a URL such as `RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'`. Isolate queues, caches and other external resources in the test setup too.
+
+Prefer the default temporary copy. An explicit `--in-place` run uses one worker and journals source before each edit. After a hard crash run `ruby-mutation-testing recover` from the same project. Concurrent edits stop automatic recovery. Compare the original stored in `.ruby-mutation-recovery.json` with the live file before resolving such a conflict.
+
+## Other entry points
+
+```ruby
+require "ruby_mutation_testing"
+exit RubyMutationTesting.run("run", "--runner", "rspec", "--static", "ignore")
+```
+
+In a Rakefile, `require "ruby_mutation_testing/tasks"` adds `mutation:init`, `mutation:discover` and `mutation:run`. Run `bundle exec rake 'mutation:run[--runner,rspec,--static,ignore]'`. Editors can launch `ruby-mutation-testing serve stdio` or `serve socket --port 0` for the loopback Mutation Server Protocol. The socket port goes to stderr. Supply default run settings after `--`.
+
+## Build, verify and recover
+
+From this repository use Ruby 4, current stable Rust, Cargo and a C toolchain. Install the test gems listed in [script/ci.sh](script/ci.sh). Build the native binary and package for the host.
+
+```sh
+cargo build --release --locked
+ruby script/package.rb
+ruby test/package.rb
+RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
+```
+
+The workflow builds and installs each native gem, exercises both frameworks, validates reports, tests the gem against its own Ruby code and times the [Rails PR workload](script/benchmark.rb). It runs strict RuboCop, rustfmt and Clippy. A tag alone does not publish. Publishing requires a configured RubyGems trusted publisher, a matching release tag and a manual release workflow invocation. To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), identified by `LicenseRef-MITNC-1.0`. Read the exclusion and redistribution terms before using or redistributing the gem.

@@ -1,0 +1,459 @@
+use crate::{
+    options::{Options, Static},
+    plugins,
+};
+use anyhow::{Context, Result, bail, ensure};
+use globset::{GlobBuilder, GlobMatcher};
+use regex::Regex;
+use ruby_mutation_testing::mutate::{self, Mutation};
+use ruby_prism::Version;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+    process::Command,
+    sync::Arc,
+};
+
+#[derive(Debug, Clone)]
+pub struct Site {
+    pub path: Arc<str>,
+    pub source: Arc<str>,
+    pub edit: Mutation,
+    pub line: usize,
+    pub end_line: usize,
+    pub record: Value,
+    pub index: usize,
+}
+
+impl Site {
+    pub fn changed(&self) -> String {
+        let mut s = self.source.to_string();
+        s.replace_range(self.edit.start..self.edit.end, &self.edit.replacement);
+        s
+    }
+    pub fn status(&mut self, status: &str, reason: impl Into<String>) {
+        self.record["status"] = json!(status);
+        let reason = reason.into();
+        if !reason.is_empty() {
+            self.record["statusReason"] = json!(reason)
+        }
+    }
+    pub fn pending(&self) -> bool {
+        self.record["status"] == "Pending"
+    }
+}
+
+pub struct Project {
+    pub files: Vec<String>,
+    pub tests: Vec<String>,
+    pub sites: Vec<Site>,
+    pub runtime: String,
+}
+
+type Point = (usize, usize);
+struct Pattern {
+    glob: GlobMatcher,
+    include: bool,
+    range: Option<(Point, Point)>,
+}
+fn patterns(values: &[String]) -> Result<Vec<Pattern>> {
+    fn point(s: &str, default: usize) -> Result<Point> {
+        let (line, col) = s
+            .split_once(':')
+            .map_or((s, Ok(default)), |(a, b)| (a, b.parse()));
+        let line: usize = line.parse()?;
+        ensure!(line > 0, "line numbers start at 1");
+        Ok((line, col?))
+    }
+    values
+        .iter()
+        .map(|value| {
+            let (include, p) = value
+                .strip_prefix('!')
+                .map_or((true, value.as_str()), |v| (false, v));
+            let (p, range) = if let Some((p, r)) = p.split_once(':') {
+                let (a, b) = r.split_once('-').unwrap_or((r, r));
+                let (a, b) = (point(a, 0)?, point(b, usize::MAX)?);
+                ensure!(a <= b, "invalid range {value}");
+                (p, Some((a, b)))
+            } else {
+                (p, None)
+            };
+            ensure!(
+                !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|s| s == ".."),
+                "expected a relative project path: {p}"
+            );
+            let mut p = p.strip_prefix("./").unwrap_or(p).to_string();
+            if p == "." {
+                p = "**/*".into()
+            } else if Path::new(&p).is_dir() {
+                p = format!("{}/**/*", p.trim_end_matches('/'))
+            }
+            let glob = GlobBuilder::new(&p)
+                .literal_separator(true)
+                .build()?
+                .compile_matcher();
+            Ok(Pattern {
+                glob,
+                include,
+                range,
+            })
+        })
+        .collect()
+}
+fn selected(ps: &[Pattern], file: &str, a: Point, b: Point) -> bool {
+    ps.iter()
+        .rev()
+        .find(|p| p.glob.is_match(file) && p.range.is_none_or(|(start, end)| a <= end && b > start))
+        .is_some_and(|p| p.include)
+}
+
+fn git(args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .env_remove("GIT_DIFF_OPTS")
+        .args(args)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "git {}: {}",
+        args[0],
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+fn files(o: &Options) -> Result<Vec<String>> {
+    let mut paths = vec![];
+    fn scan(dir: &Path, paths: &mut Vec<String>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let p = entry.path();
+            let name = p
+                .strip_prefix(".")?
+                .to_str()
+                .context("non-UTF-8 project path")?;
+            if skip(name) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                scan(&p, paths)?
+            } else if entry.file_type()?.is_file() || entry.file_type()?.is_symlink() {
+                paths.push(name.into())
+            }
+        }
+        Ok(())
+    }
+    fn skip(p: &str) -> bool {
+        matches!(
+            p.split('/').next(),
+            Some(
+                ".git"
+                    | ".bundle"
+                    | "tmp"
+                    | "log"
+                    | "coverage"
+                    | "reports"
+                    | "target"
+                    | "pkg"
+                    | "node_modules"
+            )
+        ) || p.starts_with("vendor/bundle/")
+            || p.starts_with(".ruby-mutation-")
+    }
+    if Path::new(".git").exists() {
+        paths = git(&[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?
+        .split_terminator('\0')
+        .filter(|p| !skip(p) && Path::new(p).is_file())
+        .map(str::to_owned)
+        .collect();
+    } else {
+        scan(Path::new("."), &mut paths)?
+    }
+    let ignored = patterns(&o.ignore)?;
+    paths.retain(|p| !selected(&ignored, p, (1, 0), (usize::MAX, 0)));
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
+    let rev = git(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{base}^{{commit}}"),
+    ])?;
+    let base = git(&["merge-base", rev.trim(), "HEAD"])?;
+    ensure!(
+        git(&["diff", "--name-only", "HEAD", "--"])?.is_empty(),
+        "--pr requires a clean tracked checkout"
+    );
+    let files = git(&[
+        "diff",
+        "--name-status",
+        "--find-renames",
+        "--diff-filter=AMRT",
+        "-z",
+        base.trim(),
+        "HEAD",
+        "--",
+    ])?;
+    let hunk = Regex::new(r"(?m)^@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@")?;
+    let mut changes = BTreeMap::new();
+    let mut fields = files.split_terminator('\0');
+    while let Some(status) = fields.next() {
+        let path = fields.next().context("Missing Git path")?;
+        let renamed = status.starts_with('R');
+        let file = if renamed {
+            fields.next().context("Missing Git rename destination")?
+        } else {
+            path
+        };
+        if !file.ends_with(".rb") && !file.ends_with(".erb") {
+            continue;
+        }
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=0",
+            "--inter-hunk-context=0",
+        ];
+        // A pathspec limited to the destination makes a rename look like a
+        // whole-file addition. Compare the exact old and new blobs instead.
+        let (before, after);
+        if renamed {
+            before = format!("{}:{path}", base.trim());
+            after = format!("HEAD:{file}");
+            args.extend([before.as_str(), after.as_str(), "--"]);
+        } else {
+            args.extend([base.trim(), "HEAD", "--", file]);
+        }
+        let patch = git(&args)?;
+        let mut hunks = vec![];
+        for m in hunk.captures_iter(&patch) {
+            let line: usize = m[1].parse()?;
+            let count: usize = m.get(2).map_or(Ok(1), |n| n.as_str().parse())?;
+            if count > 0 {
+                hunks.push((line, line + count - 1))
+            }
+        }
+        if !hunks.is_empty() {
+            changes.insert(file.to_string(), hunks);
+        }
+    }
+    Ok(changes)
+}
+
+fn coordinate(source: &str, starts: &[usize], offset: usize) -> Point {
+    let line = starts.partition_point(|p| *p <= offset);
+    (
+        line,
+        source[starts[line - 1]..offset].encode_utf16().count(),
+    )
+}
+fn runtime(rails: bool) -> Result<(Version, String)> {
+    let mut ruby = Command::new("ruby");
+    if Path::new("Gemfile").exists() {
+        ruby.arg("-rbundler/setup");
+    }
+    let output = ruby
+        .args([
+            "-e",
+            r#"abort "Ruby 4+ required" if RUBY_VERSION.to_i < 4
+print RUBY_VERSION
+if ARGV.first == 'rails'
+  require 'rails/version'
+  abort "Rails 8.1+ required" if Rails.gem_version < Gem::Version.new('8.1')
+  print " Rails ", Rails.version
+end"#,
+            if rails { "rails" } else { "ruby" },
+        ])
+        .output()
+        .context("Ruby 4+ required")?;
+    ensure!(
+        output.status.success(),
+        "Ruby environment: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runtime = String::from_utf8(output.stdout)?;
+    let grammar = if runtime.starts_with("4.0.") {
+        Version::CRuby4_0
+    } else if runtime.starts_with("4.1.") {
+        Version::CRuby4_1
+    } else {
+        Version::Latest
+    };
+    Ok((grammar, runtime))
+}
+
+pub fn discover(o: &mut Options) -> Result<Project> {
+    let files = files(o)?;
+    let (grammar, runtime) = runtime(o.rails)?;
+    let changes = o.pr.as_deref().map(diff).transpose()?;
+    let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
+    let spec = patterns(&["spec/**/*_spec.rb".into()])?;
+    let tests = patterns(&o.tests)?;
+    let find = |p: &[Pattern]| {
+        files
+            .iter()
+            .filter(|f| selected(p, f, (1, 0), (usize::MAX, 0)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let all = if tests.is_empty() {
+        files.clone()
+    } else {
+        find(&tests)
+    };
+    if o.runner.is_none() {
+        let matches = |p: &[Pattern]| all.iter().any(|f| selected(p, f, (1, 0), (usize::MAX, 0)));
+        o.runner = match (matches(&mini), matches(&spec)) {
+            (true, false) => Some("minitest".into()),
+            (false, true) => Some("rspec".into()),
+            (true, true) => {
+                bail!("Both Minitest and RSpec found. Select --runner minitest or --runner rspec")
+            }
+            _ => None,
+        };
+    }
+    let tests = if !tests.is_empty() {
+        all
+    } else if o.runner.as_deref() == Some("rspec") {
+        find(&spec)
+    } else {
+        find(&mini)
+    };
+    let sources = if o.mutate.is_empty() {
+        patterns(&[
+            "lib/**/*.rb".into(),
+            "app/**/*.rb".into(),
+            "app/views/**/*.erb".into(),
+            "config/routes.rb".into(),
+            "config/initializers/**/*.rb".into(),
+        ])?
+    } else {
+        patterns(&o.mutate)?
+    };
+    let requested: Option<HashSet<String>> = std::env::var("RMT_EDITOR_IDS")
+        .ok()
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?;
+    let mut sites = vec![];
+    let mut found = HashSet::new();
+    for path in &files {
+        if !path.ends_with(".rb") && !path.ends_with(".erb")
+            || !sources.iter().any(|p| p.include && p.glob.is_match(path))
+            || changes.as_ref().is_some_and(|map| !map.contains_key(path))
+        {
+            continue;
+        }
+        ensure!(
+            !Path::new(path).is_symlink(),
+            "Refusing to mutate symlink {path}"
+        );
+        let source: Arc<str> = fs::read_to_string(path)
+            .with_context(|| format!("reading {path}"))?
+            .into();
+        let mut starts = vec![0];
+        starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
+        let mut edits = mutate::generate_with_options(path, &source, o.rails, grammar)?;
+        if !o.plugin.is_empty() {
+            plugins::ignore(o, path, &source, &mut edits)?;
+        }
+        let path: Arc<str> = path.as_str().into();
+        for mut edit in edits {
+            let (line, col) = coordinate(&source, &starts, edit.start);
+            let (end_line, end_col) = coordinate(&source, &starts, edit.end);
+            if !selected(&sources, &path, (line, col), (end_line, end_col)) {
+                continue;
+            }
+            if let Some(map) = &changes
+                && !map[path.as_ref()]
+                    .iter()
+                    .any(|&(a, b)| line <= b && (end_line, end_col) > (a, 0))
+            {
+                continue;
+            }
+            let id = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(
+                    &path.as_ref(),
+                    edit.start,
+                    edit.end,
+                    &edit.operator,
+                    &edit.replacement
+                ))?)
+            )[..24]
+                .to_string();
+            if let Some(ids) = &requested
+                && !ids.contains(&id)
+            {
+                continue;
+            }
+            ensure!(found.insert(id.clone()), "duplicate mutant id {id}");
+            if o.exclude.contains(&edit.operator) {
+                edit.ignored = Some("Excluded operator".into())
+            }
+            if edit.static_site && o.static_policy == Some(Static::Ignore) && edit.ignored.is_none()
+            {
+                edit.ignored = Some("Static mutation excluded by policy".into())
+            }
+            let record = json!({"id":id,"mutatorName":edit.operator,"replacement":edit.replacement,"static":edit.static_site,"status":"Pending",
+                "location":{"start":{"line":line,"column":col+1},"end":{"line":end_line,"column":end_col+1}}});
+            let mut site = Site {
+                path: path.clone(),
+                source: source.clone(),
+                line,
+                end_line,
+                edit,
+                record,
+                index: sites.len(),
+            };
+            if let Some(reason) = site.edit.ignored.clone() {
+                site.status("Ignored", reason)
+            }
+            sites.push(site);
+        }
+    }
+    ensure!(
+        requested.is_none_or(|set| set == found),
+        "one or more requested mutant IDs no longer exist"
+    );
+    Ok(Project {
+        files,
+        tests,
+        sites,
+        runtime,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ranges_intersect_only_edited_bytes() -> Result<()> {
+        let rules = patterns(&[
+            "**/*.rb".into(),
+            "!test/**".into(),
+            "!app/x.rb".into(),
+            "app/x.rb:2:2-2:4".into(),
+        ])?;
+        assert!(!selected(&rules, "test/x.rb", (1, 0), (2, 0)));
+        assert!(!selected(&rules, "app/x.rb", (1, 0), (2, 2)));
+        assert!(selected(&rules, "app/x.rb", (2, 4), (2, 5)));
+        assert!(!selected(&rules, "app/x.rb", (2, 5), (2, 6)));
+        assert_eq!(coordinate("é\n😀>", &[0, 3], 7), (2, 2));
+        assert!(patterns(&["../out.rb".into()]).is_err());
+        Ok(())
+    }
+}

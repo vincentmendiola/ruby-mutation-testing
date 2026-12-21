@@ -7,3 +7,6 @@
 /.ruby-mutation-*/
 *.gem
 .DS_Store
+
+/.ruby-mutation-lock
+/.ruby-mutation-recovery.json

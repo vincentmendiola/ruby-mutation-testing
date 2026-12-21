@@ -181,6 +181,13 @@ pub struct Options {
     pub ruby_arg: Vec<String>,
     #[arg(long)]
     pub log_file: Option<PathBuf>,
+    /// Write sensitive runner stdout and stderr to a NEW file outside the project
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip)]
+    pub runner_log: Option<PathBuf>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub runner_output: Option<std::sync::Arc<fs::File>>,
     #[arg(long, value_enum, default_value = "info")]
     pub log_level: Level,
     #[arg(long, value_enum, default_value = "info")]
@@ -249,6 +256,10 @@ impl Options {
             let command = Self::command();
             for (key, val) in cfg {
                 let name = key.replace('_', "-");
+                ensure!(
+                    name != "runner-log",
+                    "--runner-log requires explicit CLI opt-in"
+                );
                 let opt = command
                     .get_arguments()
                     .find(|o| o.get_long() == Some(&name))

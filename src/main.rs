@@ -67,6 +67,77 @@ fn root() -> Result<()> {
     Ok(())
 }
 
+fn owner_only(file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    if !no_extended_acl(file) {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    file.metadata()
+        .is_ok_and(|m| m.uid() == uid && m.mode() & 0o077 == 0)
+}
+
+// Darwin can grant inherited access even when the file mode is 0600.
+#[cfg(target_os = "macos")]
+fn no_extended_acl(file: &fs::File) -> bool {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    // SAFETY: file owns the live descriptor and any returned ACL is freed once.
+    unsafe {
+        let acl = acl_get_fd(file.as_raw_fd());
+        if acl.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        acl_free(acl);
+    }
+    false
+}
+
+// Resolve aliases while the new file is still empty, so even previously
+// dangling report symlinks and case-insensitive names resolve correctly.
+fn conflicts_with_output(o: &Options, log: &Path) -> bool {
+    // Writers create missing directories. Only a missing suffix of ordinary
+    // names is safe to ignore: '..' or a dangling link could redirect it.
+    let conflicts = |path: &Path, events: bool| {
+        for part in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match part.canonicalize() {
+                Ok(dest) => return dest == log || events && part == path && log.starts_with(dest),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && part.file_name().is_some()
+                        && !part.is_symlink() =>
+                {
+                    continue;
+                }
+                Err(_) => return true,
+            }
+        }
+        false
+    };
+    let same = |path: &Path| conflicts(path, false);
+    let report = |file: &Option<std::path::PathBuf>, default: &str| {
+        same(file.as_deref().unwrap_or(&o.output.join(default)))
+    };
+    o.log_file.as_deref().is_some_and(same)
+        || !o.in_place && o.temp_dir.as_deref().is_some_and(same)
+        || o.reporter("json") && report(&o.json_file, "mutation.json")
+        || o.reporter("html") && report(&o.html_file, "mutation.html")
+        || o.reporter("event-recorder")
+            && conflicts(
+                o.event_dir.as_ref().unwrap_or(&o.output.join("events")),
+                true,
+            )
+        || o.incremental
+            && (same(&o.incremental_file)
+                || same(&o.incremental_file.with_added_extension("journal"))
+                || same(&o.output.join("project.json")))
+}
+
 async fn execute() -> Result<bool> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     let action = if args.first().is_some_and(|s| !s.starts_with('-')) {
@@ -145,6 +216,36 @@ async fn execute() -> Result<bool> {
         result["runtime"] = json!(project.runtime);
         println!("{result}");
         return Ok(true);
+    }
+    if let Some(path) = &o.runner_log {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::path::absolute(path)?;
+        let dir = path
+            .parent()
+            .context("Missing runner log directory")?
+            .canonicalize()?;
+        ensure!(
+            !dir.starts_with(fs::canonicalize(".")?),
+            "--runner-log must be outside the project"
+        );
+        let path = dir.join(path.file_name().context("Missing runner log filename")?);
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .context("Cannot create private runner log")?;
+        if !owner_only(&file) {
+            fs::remove_file(path)?;
+            bail!(
+                "Cannot guarantee a private runner log. Choose a directory with private permissions and no inherited ACLs"
+            );
+        }
+        if conflicts_with_output(&o, &path.canonicalize()?) {
+            fs::remove_file(path)?;
+            bail!("--runner-log must be distinct from other outputs");
+        }
+        o.runner_output = Some(file.into());
     }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

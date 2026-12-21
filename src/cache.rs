@@ -473,6 +473,7 @@ mod tests {
             edit,
             line,
             end_line: line,
+            diagnostic: None,
             index,
             record: json!({"id":format!("{index}-{line}"),"status":"Pending","coveredBy":["a"],"line":line}),
         })

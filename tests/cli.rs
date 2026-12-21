@@ -885,6 +885,282 @@ fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn runner_log_rejects_inherited_read_access() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    ensure!(
+        Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(logs.path())
+            .status()?
+            .success()
+    );
+    rejects(
+        dir.path(),
+        &["run", "--runner-log", path.to_str().unwrap()],
+        "inherited ACLs",
+    )?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn runner_log_rejects_aliased_outputs() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    let alias = dir.path().join("alias");
+    symlink(logs.path(), &alias)?;
+    for (option, destination) in [
+        ("--json-file", "alias/runner.log"),
+        ("--html-file", "alias/runner.log"),
+        ("--log-file", "alias/runner.log"),
+        ("--event-dir", "alias"),
+        ("--incremental-file", "alias/runner.log"),
+        ("--json-file", "alias/new/../runner.log"),
+        ("--event-dir", "alias/new/.."),
+        ("--output", "alias/runner.log"),
+        ("--temp-dir", "alias/runner.log"),
+        ("--html-file", "alias/runner.log/sub/report.html"),
+    ] {
+        rejects(
+            dir.path(),
+            &[
+                "run",
+                "--runner-log",
+                path.to_str().unwrap(),
+                "--reporters",
+                "json,html,event-recorder",
+                "--incremental",
+                option,
+                destination,
+            ],
+            "distinct from other outputs",
+        )?;
+        assert!(!path.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn runner_log_preserves_output_before_timeout() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", "print 'before timeout'; sleep 30")?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("timeout.log");
+    rejects(
+        dir.path(),
+        &[
+            "run",
+            "--baseline-timeout",
+            "2",
+            "--runner-log",
+            path.to_str().unwrap(),
+        ],
+        "timed out",
+    )?;
+    assert!(fs::read_to_string(path)?.contains("before timeout"));
+    Ok(())
+}
+
+#[test]
+fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let root = dir.path();
+    fs::write(root.join(".rspec"), "--require spec_helper\n")?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    let args = ["run", "--runner-log", path.to_str().unwrap()];
+    rejects(
+        root,
+        &["run", "--runner-log", "local.log"],
+        "outside the project",
+    )?;
+    fs::create_dir_all(root.join("vendor/bundle"))?;
+    fs::write(
+        root.join("vendor/bundle/gem.rb"),
+        "raise ArgumentError, 'missing setup'",
+    )?;
+    for helper in [
+        "abort 'missing setup'",
+        "RSpec.configure { |c| c.before(:suite) { abort 'missing setup' } }",
+        "RSpec.configure { |c| c.after(:suite) { abort 'missing setup' } }",
+    ] {
+        fs::write(root.join("spec/spec_helper.rb"), helper)?;
+        rejects(
+            root,
+            &["run"],
+            "spec/spec_helper.rb:1: SystemExit: missing setup",
+        )?;
+    }
+    for (failure, options) in [
+        (
+            "Dir.chdir('lib'); require_relative '../vendor/bundle/gem'",
+            &["run", "--in-place"][..],
+        ),
+        (
+            "RSpec.configure { |c| c.before(:suite) { raise ArgumentError, 'missing setup' }; c.after(:suite) { abort 'cleanup' } }",
+            &["run"][..],
+        ),
+        (
+            "RSpec.configure { |c| c.before(:suite) { raise ArgumentError, 'missing setup' } }",
+            &args[..],
+        ),
+    ] {
+        fs::write(
+            root.join("spec/spec_helper.rb"),
+            format!("puts 'private stdout'\nwarn 'private stderr'\n{failure}\n"),
+        )?;
+        let output = cli(root)?.args(options).output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(2)
+                && stderr.contains("ArgumentError: missing setup")
+                && stderr.contains("spec/spec_helper.rb:3")
+                && !stderr.contains("private "),
+            "{stderr}"
+        );
+    }
+    let log = fs::read_to_string(&path)?;
+    assert!(log.contains("private stdout") && log.contains("private stderr"));
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    rejects(root, &args, "Cannot create private runner log")?;
+    fs::write(root.join("spec/spec_helper.rb"), "puts 'private output'")?;
+    let success_log = logs.path().join("success.log");
+    mutants(root, &["--runner-log", success_log.to_str().unwrap()])?;
+    assert!(fs::read_to_string(success_log)?.contains("private output"));
+    assert!(!fs::read_to_string(root.join(REPORT))?.contains("private output"));
+    Ok(())
+}
+
+#[test]
+fn rspec_diagnostic_escapes_controls_only_on_the_cli() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", r#"require_relative "bad\tfile""#)?;
+    fs::write(
+        dir.path().join("spec/bad\tfile.rb"),
+        r#"message = "café\r\n\e[31m\u2028終"
+warn message
+raise ArgumentError, message
+"#,
+    )?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    rejects(
+        dir.path(),
+        &["run", "--runner-log", path.to_str().unwrap()],
+        r#"spec/bad\tfile.rb:3: ArgumentError: café\r\n\e[31m\u2028終"#,
+    )?;
+    assert!(fs::read_to_string(path)?.contains("café\r\n\x1b[31m\u{2028}終"));
+    Ok(())
+}
+
+#[test]
+fn rspec_mutation_suite_failure_stays_out_of_reports() -> Result<()> {
+    check_private_suite_failure(r#""private exception \xff""#)?;
+    check_private_suite_failure(r#""private exception \xff".b"#)
+}
+
+fn check_private_suite_failure(message: &str) -> Result<()> {
+    check_formatter_failure(message, "raise")?;
+    check_formatter_failure(message, "abort")
+}
+
+fn check_formatter_failure(message: &str, action: &str) -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/age_spec.rb"),
+        format!(
+            r#"{SPEC}
+RSpec.configure do |config|
+  config.before(:suite) do
+    next unless ENV["RMT_ACTIVE"]
+    exit! 1 if ENV["RMT_ACTIVE"] == "0"
+    puts "private stdout"
+    raise ArgumentError, {message}
+  end
+end
+if ENV["RMT_ACTIVE"]
+  formatter = Object.new
+  def formatter.message(*)
+    {action} "private formatter error" if RSpec.world.non_example_failure
+  end
+  RSpec.configuration.reporter.register_listener(formatter, :message)
+end
+"#
+        ),
+    )?;
+    let result = cli(root)?
+        .args([
+            "run",
+            "--preload",
+            "off",
+            "--retries",
+            "0",
+            "--reporters",
+            "json,html,event-recorder",
+        ])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    ensure!(
+        result.status.code() == Some(2)
+            && stderr.contains("ArgumentError: private exception �")
+            && stderr.contains("spec/age_spec.rb:11")
+            && !stderr.contains("private stdout"),
+        "{stderr}"
+    );
+    let reports = root.join("reports/mutation");
+    assert!(fs::read_to_string(root.join(REPORT))?.contains("RuntimeError"));
+    let mut paths = vec![root.join(REPORT), reports.join("mutation.html")];
+    for event in fs::read_dir(reports.join("events"))? {
+        paths.push(event?.path());
+    }
+    for path in paths {
+        ensure!(
+            !fs::read_to_string(&path)?.contains("private "),
+            "leaked suite data in {path:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rspec_mutation_error_survives_a_report_error() -> Result<()> {
+    let suite = format!(
+        r#"{SPEC}
+RSpec.configure do |config|
+  config.before(:suite) {{ raise "private setup failure" if ENV["RMT_ACTIVE"] }}
+end"#
+    );
+    let dir = project(CODE, "spec/age_spec.rb", &suite)?;
+    let output = cli(dir.path())?
+        .args([
+            "run",
+            "--preload",
+            "off",
+            "--checker",
+            "grep -Fq 'age >= 18' lib/age.rb || { echo mutation; exit 1; }",
+            "--reporters",
+            "json",
+        ])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2)
+            && stderr.contains("RuntimeError: private setup failure")
+            && stderr.contains("No valid mutations"),
+        "{stderr}"
+    );
+    let report = fs::read_to_string(dir.path().join(REPORT))?;
+    assert!(report.contains("CompileError") && report.contains("RuntimeError"));
+    assert!(!report.contains("private setup failure"));
+    Ok(())
+}
+
 #[test]
 fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
     let dir = project(CODE, "test/age_test.rb", MINI)?;

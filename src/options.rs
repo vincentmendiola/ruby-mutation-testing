@@ -100,9 +100,9 @@ pub struct Options {
     pub html_file: Option<PathBuf>,
     #[arg(long)]
     pub event_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = 80)]
+    #[arg(long, default_value_t = 80.0)]
     pub high: f64,
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, default_value_t = 60.0)]
     pub low: f64,
     #[arg(short = 'b', long)]
     pub threshold: Option<f64>,

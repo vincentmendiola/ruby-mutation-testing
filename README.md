@@ -80,6 +80,16 @@ To distribute mutations across CI jobs, use [numbered shards or ID lists](docs/r
 
 The Linux fast path verifies disabled switches in the original suite before activating one in each fork. Static edits, unsupported expressions, macOS and unsafe preload conditions use fresh processes. Use `--max-worker-reuse` to recycle the preloader. The baseline uses worker 0. Each mutation worker has its own `RMT_WORKER`. With a database configuration the default is serial. To enable parallel databases, provision disposable test databases and set a URL such as `RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'`. Isolate queues, caches and other external resources in the test setup too.
 
+For Rails apps with multiple databases, set a template for each `test` configuration in `database.yml`, including replicas. Use `RMT_DATABASE_URL` for `primary` and uppercase the other configuration names. Use lowercase names starting with a letter and containing only letters, digits and underscores. Names equal to `rmt` or starting with `rmt_` are reserved. For example, with `connects_to database: { writing: :catalog, reading: :catalog_replica }`, set
+
+```sh
+export RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'
+export RMT_CATALOG_DATABASE_URL='postgresql://localhost/catalog_test_{worker}'
+export RMT_CATALOG_REPLICA_DATABASE_URL='postgresql://localhost/catalog_replica_test_{worker}'
+```
+
+The CLI sets Rails' `DATABASE_URL`, `CATALOG_DATABASE_URL` and `CATALOG_REPLICA_DATABASE_URL` before boot. Provision disjoint databases for worker 0 and each mutation worker. Replicas may share their own worker’s database. The CLI rejects overlapping database names (SQLite filenames) across workers, ignoring case, hosts, directories, credentials and query options. When named templates are present, the runner rejects unrecognized configurations and checks each resolved endpoint against its own template before creating the pool. An explicit `url:` in `database.yml` must resolve to the same endpoint.
+
 Prefer the default temporary copy. An explicit `--in-place` run uses one worker and journals source before each edit. After a hard crash run `ruby-mutation-testing recover` from the same project. Concurrent edits stop automatic recovery. Compare the original stored in `.ruby-mutation-recovery.json` with the live file before resolving such a conflict.
 
 ## Other entry points
@@ -102,11 +112,13 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
-The workflow builds and installs each native gem, exercises both frameworks, validates reports, tests the gem against its own Ruby code and times the [Rails PR workload](script/benchmark.rb). It runs strict RuboCop, rustfmt and Clippy.
+PRs run Rust and Ruby tests on Linux and Apple Silicon, plus strict RuboCop, rustfmt and Clippy. Linux reuses the test executable to mutation-test the project’s Ruby code. CI caches Cargo dependencies and installed gems.
+
+Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If either runner’s median reaches 120 seconds, CI opens a [benchmark issue](https://github.com/yknx4/ruby-mutation-testing/labels/benchmark) or adds the measurements to the open one. Close the issue after verifying the fix. Open issues labeled `benchmark` block RubyGems publication. Tags and release dispatches skip the benchmark.
 
 For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
 
-Pushing a tag only stages artifacts. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow verifies all five gems before requesting credentials.
+Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
 
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 

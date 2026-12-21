@@ -21,6 +21,8 @@ pub struct Mutation {
     pub operator: String,
     pub ignored: Option<String>,
     pub static_site: bool,
+    #[serde(skip)]
+    pub array_entry: Option<usize>,
 }
 
 // (compiled start, template start, length), in bytes
@@ -302,6 +304,27 @@ impl Catalog<'_, '_> {
             .parents
             .iter()
             .any(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
+        // Only use the entry of an array that is itself a statement. In a
+        // nested array the line hit can belong solely to a deferred lambda.
+        let array_entry = self
+            .parents
+            .rsplit(|n| {
+                matches!(
+                    n,
+                    Node::StatementsNode { .. }
+                        | Node::LambdaNode { .. }
+                        | Node::BlockNode { .. }
+                        | Node::DefNode { .. }
+                )
+            })
+            .next()
+            .and_then(|nodes| nodes.first())
+            .and_then(|n| n.as_array_node())
+            .and_then(|a| a.elements().iter().next())
+            .and_then(|n| n.as_call_node().filter(|call| call.block().is_none()))
+            .map(|first| first.location())
+            .filter(|loc| loc.start_line() == loc.end_line())
+            .map(|loc| loc.start_line() as usize);
         self.edits.push(Mutation {
             start,
             end,
@@ -309,6 +332,7 @@ impl Catalog<'_, '_> {
             operator: operator.into(),
             ignored: None,
             static_site,
+            array_entry,
         });
     }
 }

@@ -164,8 +164,8 @@ impl Coverage {
                 "External coverage commit missing or different from HEAD"
             );
             let tracked = Command::new("git")
-                .args(["diff", "--quiet", "HEAD", "--"])
-                .status()?;
+                .args(["diff", "--name-only", "-z", "HEAD", "--"])
+                .output()?;
             let added = Command::new("git")
                 .args([
                     "ls-files",
@@ -177,12 +177,26 @@ impl Coverage {
                     "*.erb",
                     "Gemfile*",
                     "config/",
+                    // Match discovery's installed bundle exclusion only for untracked files.
+                    ":(exclude)vendor/bundle/",
                 ])
                 .output()?;
-            ensure!(
-                tracked.success() && added.status.success() && added.stdout.is_empty(),
-                "External coverage requires a clean tracked checkout with no untracked Ruby, ERB or configuration files"
-            );
+            for changes in [tracked, added] {
+                ensure!(
+                    changes.status.success(),
+                    "Cannot verify external coverage checkout"
+                );
+                if let Some(path) = changes
+                    .stdout
+                    .split(|&byte| byte == 0)
+                    .find(|p| !p.is_empty())
+                {
+                    anyhow::bail!(
+                        "External coverage requires a clean tracked checkout with no untracked Ruby, ERB or configuration files. Check {:?}",
+                        String::from_utf8_lossy(path)
+                    );
+                }
+            }
             let meta = &mut report.meta;
             if meta.command_names.is_empty() {
                 meta.command_names = meta.command_name.split(", ").map(str::to_owned).collect();
@@ -240,6 +254,15 @@ impl Coverage {
             );
         }
         Ok(())
+    }
+
+    /// Only an explicit null is a missing MRI counter. Missing data and
+    /// SimpleCov's "ignored" marker must still fail coverage validation.
+    pub fn counterless(&self, path: &str, start: usize, end: usize) -> bool {
+        self.coverage
+            .get(path)
+            .and_then(|f| f.lines.get(start.saturating_sub(1)..end))
+            .is_some_and(|lines| !lines.is_empty() && lines.iter().all(serde_json::Value::is_null))
     }
 
     pub fn candidates(&self, path: &str, line: usize) -> Result<Option<Vec<String>>> {

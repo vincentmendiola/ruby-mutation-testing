@@ -109,97 +109,272 @@ fn selective_directives() {
 
 #[test]
 fn rails_dsl_needs_evidence() {
-    let cases = [
-        (
-            "ApplicationRecord",
-            "validates :age, presence: true",
-            "RailsValidates",
-            "validates :age, presence: true",
-            "nil",
-        ),
-        (
-            "ApplicationRecord",
-            "belongs_to :owner, optional: true",
-            "RailsAssociationOptional",
-            "true",
-            "false",
-        ),
-        (
-            "ActiveRecord::Base",
-            "where(active: true)",
-            "RailsWhere",
-            "where",
-            "where.not",
-        ),
-        (
-            "ActiveRecord::Base",
-            "where.not(active: true)",
-            "RailsWhereNot",
-            ".not",
-            "",
-        ),
-        (
-            "ApplicationRecord",
-            "order(age: :asc)",
-            "RailsOrderDirection",
-            ":asc",
-            ":desc",
-        ),
-        (
-            "ApplicationController",
-            "before_action :authenticate",
-            "RailsBeforeAction",
-            "before_action",
-            "after_action",
-        ),
-        (
-            "ApplicationController",
-            "params.require(:user)",
-            "RailsParameterRequired",
-            "require",
-            "fetch",
-        ),
-        (
-            "ApplicationController",
-            "render status: :ok",
-            "RailsResponseStatus",
-            ":ok",
-            ":internal_server_error",
-        ),
-        (
-            "ApplicationJob",
-            "retry_on StandardError",
-            "RailsRetry",
-            "retry_on StandardError",
-            "nil",
-        ),
-        (
-            "ApplicationMailer",
-            "mail(to: user).deliver_later",
-            "RailsDeliverLater",
-            "deliver_later",
-            "deliver_now",
-        ),
-    ];
-    for (base, body, id, before, after) in cases {
-        let src = format!("class X < {base}\n{body}\nend");
-        assert_edit(&src, "app/x.rb", id, before, after);
-        for (source, enabled) in [(&src, false), (&src.replace(base, "Other"), true)] {
-            assert!(
-                generate("app/x.rb", source, enabled)
-                    .unwrap()
-                    .iter()
-                    .all(|m| !m.operator.starts_with("Rails"))
-            );
+    let mut covered = HashSet::new();
+    let mut check = |base: &str, cases: &[(&'static str, &str, &str, &str)]| {
+        for &(id, body, before, after) in cases {
+            covered.insert(id);
+            let (path, src, unrelated) = match base {
+                "routes" => (
+                    "config/routes.rb",
+                    format!("Rails.application.routes.draw do\n{body}\nend"),
+                    format!("router.draw do\n{body}\nend"),
+                ),
+                "duration" => (
+                    "app/x.rb",
+                    body.to_owned(),
+                    body.replace("2.days", "calendar.days"),
+                ),
+                _ => (
+                    "app/x.rb",
+                    format!("class X < {base}\n{body}\nend"),
+                    format!("class X < Other\n{body}\nend"),
+                ),
+            };
+            assert_edit(&src, path, id, before, after);
+            for (source, enabled) in [(&src, false), (&unrelated, true)] {
+                assert!(
+                    generate(path, source, enabled)
+                        .unwrap()
+                        .iter()
+                        .all(|m| !m.operator.starts_with("Rails")),
+                    "{id} in {source} with rails={enabled}"
+                );
+            }
         }
-    }
-    assert_edit(
-        "Rails.application.routes.draw do\n get 'x'\nend",
-        "config/routes.rb",
-        "RailsGet",
-        "get",
-        "post",
+    };
+    check(
+        "ActiveRecord::Base",
+        &[
+            ("RailsWhere", "where(active: true)", "where", "where.not"),
+            ("RailsWhereNot", "where.not(active: true)", ".not", ""),
+            ("RailsOrder", "order(:age)", "order", "reorder"),
+            ("RailsReorder", "reorder(:age)", "reorder", "order"),
+            ("RailsOrderDirection", "order(age: :asc)", ":asc", ":desc"),
+            ("RailsJoins", "joins(:user)", "joins", "left_joins"),
+            ("RailsLeftJoins", "left_joins(:user)", "left_joins", "joins"),
+            ("RailsRemoveLimit", "X.limit(1)", "X.limit(1)", "X"),
+            ("RailsRemoveOffset", "offset(2)", "offset(2)", "all"),
+            ("RailsRemoveDistinct", "distinct", "distinct", "all"),
+            ("RailsRemoveLock", "lock", "lock", "all"),
+            ("RailsRemoveIncludes", "includes(:x)", "includes(:x)", "all"),
+            ("RailsRemoveGroup", "group(:age)", "group(:age)", "all"),
+            ("RailsRemoveHaving", "having('x')", "having('x')", "all"),
+            ("RailsFind", "find(1)", "find", "find_by_id"),
+            ("RailsFindBy", "find_by(id: 1)", "find_by", "find_by!"),
+            ("RailsFindByBang", "find_by!(id: 1)", "find_by!", "find_by"),
+            ("RailsCreate", "create", "create", "create!"),
+            ("RailsCreateBang", "create!", "create!", "create"),
+            (
+                "RailsTransaction",
+                "transaction { work }",
+                "transaction",
+                "tap",
+            ),
+        ],
     );
+    check(
+        "ApplicationRecord",
+        &[
+            ("RailsSave", "def f = save", "save", "save!"),
+            ("RailsSaveBang", "def f = save!", "save!", "save"),
+            ("RailsUpdate", "def f = update(x)", "update", "update!"),
+            ("RailsUpdateBang", "def f = update!(x)", "update!", "update"),
+            ("RailsDestroy", "def f = destroy", "destroy", "delete"),
+            (
+                "RailsScope",
+                "scope :x, -> { all }",
+                "scope :x, -> { all }",
+                "nil",
+            ),
+            (
+                "RailsDefaultScope",
+                "default_scope { all }",
+                "default_scope { all }",
+                "nil",
+            ),
+            ("RailsEnum", "enum :x, [:y]", "enum :x, [:y]", "nil"),
+            ("RailsHasMany", "has_many :xs", "has_many :xs", "nil"),
+            ("RailsHasOne", "has_one :x", "has_one :x", "nil"),
+            ("RailsBelongsTo", "belongs_to :x", "belongs_to :x", "nil"),
+            (
+                "RailsAssociationOptional",
+                "belongs_to :owner, optional: true",
+                "true",
+                "false",
+            ),
+            (
+                "RailsDependent",
+                "has_many :xs, dependent: :destroy",
+                ":destroy",
+                ":nullify",
+            ),
+            ("RailsValidate", "validate :x", "validate :x", "nil"),
+            (
+                "RailsValidates",
+                "validates :age, presence: true",
+                "validates :age, presence: true",
+                "nil",
+            ),
+            (
+                "RailsValidationOption",
+                "validates :age, presence: true",
+                "true",
+                "false",
+            ),
+            ("RailsCallback", "before_save :x", "before_save :x", "nil"),
+            ("RailsCondition", "before_save :x, if: :y", "if:", "unless:"),
+            ("RailsBlank", "name.blank?", "blank?", "present?"),
+            ("RailsPresent", "name.present?", "present?", "blank?"),
+        ],
+    );
+    check(
+        "ApplicationController",
+        &[
+            (
+                "RailsBeforeAction",
+                "before_action :authenticate",
+                "before_action",
+                "after_action",
+            ),
+            (
+                "RailsAfterAction",
+                "after_action :x",
+                "after_action",
+                "before_action",
+            ),
+            (
+                "RailsAroundAction",
+                "around_action :x",
+                "around_action :x",
+                "nil",
+            ),
+            (
+                "RailsSkipBeforeAction",
+                "skip_before_action :x",
+                "skip_before_action :x",
+                "nil",
+            ),
+            (
+                "RailsFilterActions",
+                "before_action :x, only: :y",
+                "only:",
+                "except:",
+            ),
+            (
+                "RailsParameterRequired",
+                "params.require(:user)",
+                "require",
+                "fetch",
+            ),
+            (
+                "RailsPermittedParameters",
+                "params.permit(:x)",
+                "params.permit(:x)",
+                "nil",
+            ),
+            ("RailsRedirect", "redirect_to x", "redirect_to x", "nil"),
+            (
+                "RailsHeadStatus",
+                "head :ok",
+                ":ok",
+                ":internal_server_error",
+            ),
+            (
+                "RailsResponseStatus",
+                "render status: :ok",
+                ":ok",
+                ":internal_server_error",
+            ),
+        ],
+    );
+    check(
+        "ApplicationJob",
+        &[
+            ("RailsQueueAs", "queue_as :x", "queue_as :x", "nil"),
+            (
+                "RailsPerformNow",
+                "X.perform_now",
+                "perform_now",
+                "perform_later",
+            ),
+            (
+                "RailsPerformLater",
+                "X.perform_later",
+                "perform_later",
+                "perform_now",
+            ),
+            (
+                "RailsDiscard",
+                "discard_on Error",
+                "discard_on Error",
+                "nil",
+            ),
+            (
+                "RailsRetry",
+                "retry_on StandardError",
+                "retry_on StandardError",
+                "nil",
+            ),
+            (
+                "RailsRetryAttempts",
+                "retry_on Error, attempts: 4",
+                "4",
+                "1",
+            ),
+            ("RailsRetryWait", "retry_on Error, wait: 4", "4", "0"),
+        ],
+    );
+    check(
+        "ApplicationMailer",
+        &[
+            ("RailsMail", "mail(to: user)", "mail(to: user)", "nil"),
+            (
+                "RailsDeliverLater",
+                "mail(to: user).deliver_later",
+                "deliver_later",
+                "deliver_now",
+            ),
+            (
+                "RailsDeliverNow",
+                "X.welcome.deliver_now",
+                "deliver_now",
+                "deliver_later",
+            ),
+        ],
+    );
+    check(
+        "routes",
+        &[
+            ("RailsGet", "get 'x'", "get", "post"),
+            ("RailsPost", "post 'x'", "post", "get"),
+            (
+                "RailsConstraints",
+                "constraints(x) { y }",
+                "constraints(x) { y }",
+                "nil",
+            ),
+            (
+                "RailsRouteConstraints",
+                "get 'x', constraints: {id: /x/}",
+                "{id: /x/}",
+                "{}",
+            ),
+        ],
+    );
+    check(
+        "duration",
+        &[
+            ("RailsAgo", "2.days.ago", "ago", "from_now"),
+            ("RailsFromNow", "2.days.from_now", "from_now", "ago"),
+        ],
+    );
+    let documented = include_str!("../../docs/catalog.md")
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .flat_map(|line| line.split([',', ' ']))
+        .filter(|word| word.starts_with("Rails"))
+        .collect::<HashSet<_>>();
+    assert_eq!(covered, documented);
     let unrelated = "class A < ApplicationRecord; def self.where(x); x; end; where(a: 1); repo.where(a: 2); end";
     assert!(
         generate("app/x.rb", unrelated, true)

@@ -72,6 +72,29 @@ jobs:
           path: pkg/
           if-no-files-found: error
 
+  dogfood:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: "4.0"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gem-x86_64-linux-gnu
+          path: pkg
+      - run: gem install --no-document minitest:6.1.0 simplecov:1.3.2
+      - run: gem install --local --no-document pkg/*.gem
+      - run: ruby script/dogfood.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: self-mutation-report
+          path: reports/mutation/
+
   benchmark:
     needs: package
     runs-on: ubuntu-24.04
@@ -91,7 +114,7 @@ jobs:
           path: benchmark.json
 
   publish:
-    needs: [benchmark, rust-checks, ruby-lint]
+    needs: [benchmark, dogfood, rust-checks, ruby-lint]
     if: github.event_name == 'workflow_dispatch' && github.repository == 'yknx4/ruby-mutation-testing' && startsWith(github.ref, 'refs/tags/v') && inputs.publish == github.ref_name
     environment: rubygems.org
     runs-on: ubuntu-24.04

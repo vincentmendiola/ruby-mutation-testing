@@ -69,8 +69,12 @@ async fn narrow(
     let mut discover = false;
     let known: HashSet<_> = project.tests.iter().map(String::as_str).collect();
     for site in project.sites.iter().filter(|s| s.pending()) {
-        // Verify file identities against an unfiltered baseline before expanding contexts.
-        if site.edit.static_site || ignored_fallback(o, coverage, site) {
+        // An array entry hit in a group hook can be credited to the preceding
+        // example. Measure counterless switches before filtering out any tests.
+        if site.edit.static_site
+            || ignored_fallback(o, coverage, site)
+            || coverage.counterless(&site.path, site.line, site.end_line)
+        {
             return Ok(project.tests.clone());
         }
         for key in keys(coverage, site)? {
@@ -248,8 +252,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     // load-time line hit alone cannot tell which expression ran.
                     uncertain.insert(site.index);
                 } else if counterless {
-                    // Array entry locations can narrow an import. Validate them
-                    // even though only the switch can prove which tests reached it.
+                    // Validate imported array entry locations even though only
+                    // the switch can prove which tests reached this expression.
                     if !contexts.iter().any(|key| key == "*") {
                         c.matching(&contexts, &tests)?;
                     }
@@ -294,6 +298,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let mut switched = HashMap::new();
     let mut switch_ids = HashSet::new();
     let mut markers = vec![];
+    let branch_dir = tempfile::tempdir()?;
+    // Quote the absolute path for Ruby, including interpolation characters.
+    let probe_dir =
+        serde_json::to_string(&std::path::absolute(branch_dir.path())?)?.replace('#', r"\#");
     let pattern = regex::Regex::new(r"::ENV\['RMT_ACTIVE'\] == '([0-9]+)'")?;
     for (path, indices) in groups {
         let source = &project.sites[indices[0]].source;
@@ -322,7 +330,12 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 if let Ok(id) = m[1].parse::<usize>()
                     && needs_probe.contains(&id)
                 {
-                    format!("::RubyMutationTesting.record_probe({id}); {}", &m[0])
+                    // A fork can exit! before Ruby flushes coverage. An exec
+                    // may not load the runner at all. Persist the visit inline.
+                    format!(
+                        "(defined?(::RubyMutationTesting.record_probe?) && ::RubyMutationTesting.record_probe?({id})) || ::File.binwrite({probe_dir} + '/outside-{id}', ''); {}",
+                        &m[0]
+                    )
                 } else {
                     m[0].to_owned()
                 }
@@ -346,7 +359,6 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         switched.insert(path, code);
     }
     if !markers.is_empty() {
-        let branch_dir = tempfile::tempdir()?;
         let mut response = worker.run(request, Some(branch_dir.path()), limit).await?;
         let probes = std::mem::take(&mut response.probes);
         let probe = original(response).context("Disabled mutation switches changed behavior")?;
@@ -372,6 +384,24 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 site.path,
                 site.line
             );
+            // Prefer expression-level boot evidence to declaration hits on the same line.
+            if boot.entered(&site.path, line, col) {
+                uncertain.insert(i);
+            } else if hits.is_some() {
+                uncertain.remove(&i);
+            }
+            if needs_probe.contains(&i)
+                && branch_dir
+                    .path()
+                    .join(format!("outside-{i}"))
+                    .try_exists()?
+            {
+                // No parent counter can establish how a child used the code.
+                // A fresh edit also works when a subprocess clears RMT_ACTIVE.
+                switch_ids.remove(&i);
+                needs_probe.remove(&i);
+                continue;
+            }
             if let Some(total) = hits {
                 let counterless = needs_probe.remove(&i);
                 // Do not narrow on partial evidence from suite hooks or other threads.
@@ -384,12 +414,6 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 {
                     site.record["coveredBy"] = json!(counts.keys().collect::<Vec<_>>());
                 }
-            }
-            // Prefer expression-level boot evidence to declaration hits on the same line.
-            if boot.entered(&site.path, line, col) {
-                uncertain.insert(i);
-            } else if hits.is_some() {
-                uncertain.remove(&i);
             }
             if hits == Some(0) {
                 site.status(
@@ -419,13 +443,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             switch_ids.remove(&index);
         }
     }
-    // Boot-time values and unattributed hits may affect tests outside
-    // the imported selection. Verify the full suite on the original sources.
+    // Boot-time values may affect tests outside the imported selection.
+    // Verify the full suite on the original sources.
     if narrowed
         && project
             .sites
             .iter()
-            .any(|s| s.pending() && (s.edit.static_site || s.record.get("coveredBy").is_none()))
+            .any(|s| s.pending() && s.edit.static_site)
     {
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;

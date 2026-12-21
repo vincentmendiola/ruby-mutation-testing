@@ -739,6 +739,49 @@ end
 }
 
 #[test]
+fn counterless_array_import_does_not_filter_out_a_group_hook() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  [\n    v + 1,\n    v + 2,\n  ]\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("reads the first price") { expect(prices(3).first).to eq(4) }
+  context "shared prices" do
+    before(:context) { @last = prices(3).last }
+    it("reads the last price") { expect(@last).to eq(5) }
+  end
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let cases = mutants(
+        root,
+        &[
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--mutate",
+            "lib/age.rb:4",
+            "--exclude",
+            "MethodBody,ArrayDeclaration",
+            "--no-bail",
+        ],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("second price")?;
+    assert_eq!(edit["testsCompleted"], 2, "{edit}");
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/price_spec.rb[1:2:1]"])
+    );
+    assert!(edit.get("coveredBy").is_none());
+    Ok(())
+}
+
+#[test]
 fn counterless_array_elements_use_the_expression_in_local_and_imported_coverage() -> Result<()> {
     let dir = project(
         "def prices(value)\n  [\n    value + 1,\n    value + 2,\n  ]\nend\n",
@@ -917,7 +960,7 @@ end
 }
 
 #[test]
-fn unprobeable_nested_call_widens_an_imported_array_entry_selection() -> Result<()> {
+fn unprobeable_nested_call_keeps_the_full_imported_selection() -> Result<()> {
     let dir = project(
         "def prices(v)\n  [\n    v + 0,\n    [\n      v + 1,\n      v + 2,\n    ].min,\n  ]\nend\n",
         "spec/price_spec.rb",

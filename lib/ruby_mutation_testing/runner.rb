@@ -4,11 +4,15 @@ require "json"
 
 # Runs test requests and records coverage for the mutation engine.
 module RubyMutationTesting
-  # Only the disabled baseline inserts these calls. Fiber-local counters leave
-  # work on other threads or outside an example unattributed.
-  def self.record_probe(id)
+  RUNNER_PID = Process.pid
+
+  # Forked children inherit the active test's counters but cannot update them.
+  def self.record_probe?(id)
+    return false unless Process.pid == RUNNER_PID
+
     counters = Thread.current[:rmt_probe_hits]
     counters[id] += 1 if counters
+    true
   end
 
   # SimpleCov JSON omits the byte columns needed to distinguish inline branches.

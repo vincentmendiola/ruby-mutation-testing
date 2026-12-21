@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -12,6 +13,12 @@ pub enum CoverageMode {
     PerTest,
     All,
     Off,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffScope {
+    Lines,
+    Files,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
 pub enum Static {
@@ -53,6 +60,9 @@ pub struct Options {
     /// Select edits touching the diff from the merge base of this ref
     #[arg(long)]
     pub pr: Option<String>,
+    /// Select changed lines or all eligible edits in changed files
+    #[arg(long, value_enum, default_value = "lines", requires = "pr")]
+    pub diff_scope: DiffScope,
     #[arg(long, value_enum, default_value = "per-test")]
     pub coverage: CoverageMode,
     /// Reuse public SimpleCov coverage.json for the exact tested commit
@@ -70,7 +80,7 @@ pub struct Options {
     /// Separate test database URL per worker. Must contain {worker}
     #[arg(skip)]
     #[serde(skip)]
-    pub database_url: Option<String>,
+    pub database_urls: BTreeMap<String, String>,
     #[arg(long, default_value_t = 0)]
     pub max_worker_reuse: usize,
     #[arg(long, default_value_t = 1)]
@@ -308,10 +318,38 @@ impl Options {
         }
         o.rails |= Path::new("config/application.rb").exists()
             || Path::new("config/environment.rb").exists();
-        o.database_url = std::env::var("RMT_DATABASE_URL").ok();
-        if let Some(db) = &o.database_url {
-            validate_database(db, true)?;
-        } else if let Some(db) = std::env::var_os("DATABASE_URL") {
+        let mut database_names = Vec::new();
+        let named = regex::Regex::new(r"^RMT_([A-Z][A-Z0-9_]*)_DATABASE_URL$")?;
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_str().unwrap_or_default();
+            let name = if key == "RMT_DATABASE_URL" {
+                "primary"
+            } else if let Some(groups) = named.captures(key) {
+                let name = groups.get(1).unwrap().as_str();
+                ensure!(name != "PRIMARY", "Use RMT_DATABASE_URL for primary");
+                ensure!(
+                    name != "RMT" && !name.starts_with("RMT_"),
+                    "{key} conflicts with the RMT environment"
+                );
+                name
+            } else {
+                continue;
+            };
+            let url = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{key} must be UTF-8"))?;
+            let database =
+                validate_database(&url, true).with_context(|| format!("Invalid {key} template"))?;
+            database_names.push(database.to_ascii_lowercase());
+            o.database_urls.insert(name.to_ascii_lowercase(), url);
+        }
+        ensure!(
+            o.database_urls.is_empty() || o.database_urls.contains_key("primary"),
+            "Named databases require RMT_DATABASE_URL"
+        );
+        if o.database_urls.is_empty()
+            && let Some(db) = std::env::var_os("DATABASE_URL")
+        {
             validate_database(db.to_str().context("DATABASE_URL must be UTF-8")?, false)?;
         }
         ensure!(
@@ -356,7 +394,21 @@ impl Options {
             );
         }
         o.plugin.append(&mut o.append_plugin);
-        o.workers()?;
+        let workers = o.workers()?;
+        if database_names.len() > 1 {
+            let mut owners = BTreeMap::new();
+            for worker in 0..=workers {
+                for template in &database_names {
+                    let database = template.replace("{worker}", &worker.to_string());
+                    if let Some(previous) = owners.insert(database, worker) {
+                        ensure!(
+                            previous == worker,
+                            "Database templates overlap for workers {previous} and {worker}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(o)
     }
 
@@ -375,7 +427,7 @@ impl Options {
         ensure!((1..=1024).contains(&count), "invalid worker count");
         Ok(
             if self.in_place
-                || self.database_url.is_none()
+                || self.database_urls.is_empty()
                     && (Path::new("config/database.yml").exists()
                         || std::env::var_os("DATABASE_URL").is_some())
             {
@@ -407,7 +459,11 @@ impl Options {
 }
 
 // Query options and credentials cannot establish database isolation.
-fn validate_database(url: &str, workers: bool) -> Result<()> {
+fn validate_database(url: &str, workers: bool) -> Result<&str> {
+    ensure!(
+        !url.contains('#'),
+        "DATABASE_URL must not contain a URI fragment"
+    );
     let (scheme, address) = url
         .split_once("://")
         .context("Expected a test database URL")?;
@@ -456,7 +512,7 @@ fn validate_database(url: &str, workers: bool) -> Result<()> {
             "RMT_DATABASE_URL must include {{worker}} in the test database name"
         );
     }
-    Ok(())
+    Ok(name)
 }
 #[test]
 fn database_name_must_establish_isolation() {
@@ -465,9 +521,12 @@ fn database_name_must_establish_isolation() {
         "postgresql://host/test?application_name={worker}",
         "mysql2://host/contest{worker}",
         "postgresql://host/test_{worker}?dbname=shared",
+        "sqlite3:///tmp/shared.sqlite3#/shop_test_{worker}.sqlite3",
     ] {
         assert!(validate_database(url, true).is_err());
     }
+    assert!(validate_database("sqlite3:///tmp/shared#/shop_test.sqlite3", false).is_err());
+    assert!(validate_database("postgresql://user:p%23ss@host/shop_test_{worker}", true).is_ok());
     assert!(validate_database("postgresql://host/production", false).is_err());
     assert!(validate_database("postgresql://host/shop_test_{worker}?pool=5", true).is_ok());
     assert!(validate_database("sqlite3:///tmp/shop_test.sqlite3", false).is_ok());

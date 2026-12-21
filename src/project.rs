@@ -1,5 +1,5 @@
 use crate::{
-    options::{Options, Static},
+    options::{DiffScope, Options, Static},
     plugins,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -185,7 +185,7 @@ fn files(o: &Options) -> Result<Vec<String>> {
     paths.dedup();
     Ok(paths)
 }
-fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
+fn diff(base: &str, scope: DiffScope) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
     let rev = git(&[
         "rev-parse",
         "--verify",
@@ -219,6 +219,10 @@ fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
             path
         };
         if !file.ends_with(".rb") && !file.ends_with(".erb") {
+            continue;
+        }
+        if scope == DiffScope::Files {
+            changes.insert(file.to_string(), vec![(1, usize::MAX)]);
             continue;
         }
         let mut args = vec![
@@ -301,7 +305,10 @@ end"#,
 pub fn discover(o: &mut Options) -> Result<Project> {
     let files = files(o)?;
     let (grammar, runtime) = runtime(o.rails)?;
-    let changes = o.pr.as_deref().map(diff).transpose()?;
+    let changes =
+        o.pr.as_deref()
+            .map(|base| diff(base, o.diff_scope))
+            .transpose()?;
     let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
     let spec = patterns(&["spec/**/*_spec.rb".into()])?;
     let tests = patterns(&o.tests)?;
@@ -316,24 +323,6 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         files.clone()
     } else {
         find(&tests)
-    };
-    if o.runner.is_none() {
-        let matches = |p: &[Pattern]| all.iter().any(|f| selected(p, f, (1, 0), (usize::MAX, 0)));
-        o.runner = match (matches(&mini), matches(&spec)) {
-            (true, false) => Some("minitest".into()),
-            (false, true) => Some("rspec".into()),
-            (true, true) => {
-                bail!("Both Minitest and RSpec found. Select --runner minitest or --runner rspec")
-            }
-            _ => None,
-        };
-    }
-    let tests = if !tests.is_empty() {
-        all
-    } else if o.runner.as_deref() == Some("rspec") {
-        find(&spec)
-    } else {
-        find(&mini)
     };
     let sources = if o.mutate.is_empty() {
         patterns(&[
@@ -354,7 +343,12 @@ pub fn discover(o: &mut Options) -> Result<Project> {
     let mut found = HashSet::new();
     for path in &files {
         if !path.ends_with(".rb") && !path.ends_with(".erb")
-            || !sources.iter().any(|p| p.include && p.glob.is_match(path))
+            || !sources
+                .iter()
+                .rev()
+                // A range exclusion can leave other edits in the file eligible.
+                .find(|p| (p.include || p.range.is_none()) && p.glob.is_match(path))
+                .is_some_and(|p| p.include)
             || changes.as_ref().is_some_and(|map| !map.contains_key(path))
         {
             continue;
@@ -432,6 +426,29 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         requested.is_none_or(|set| set == found),
         "one or more requested mutant IDs no longer exist"
     );
+    if o.runner.is_none() {
+        let matches = |p: &[Pattern]| all.iter().any(|f| selected(p, f, (1, 0), (usize::MAX, 0)));
+        o.runner = match (matches(&mini), matches(&spec)) {
+            (true, false) => Some("minitest".into()),
+            (false, true) => Some("rspec".into()),
+            (true, true)
+                if o.diff_scope == DiffScope::Files && sites.is_empty() && !o.dry_run_only =>
+            {
+                None
+            }
+            (true, true) => {
+                bail!("Both Minitest and RSpec found. Select --runner minitest or --runner rspec")
+            }
+            _ => None,
+        };
+    }
+    let tests = if !tests.is_empty() {
+        all
+    } else if o.runner.as_deref() == Some("rspec") {
+        find(&spec)
+    } else {
+        find(&mini)
+    };
     Ok(Project {
         files,
         tests,

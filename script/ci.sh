@@ -2,7 +2,7 @@
 set -eu
 
 if [ -f /etc/alpine-release ]; then
-  apk add --no-cache build-base cargo git yaml-dev
+  apk add --no-cache build-base cargo git yaml-dev tzdata
 fi
 gem install --no-document minitest:6.1.0 rspec-core:3.13.7 rspec-expectations:3.13.6 simplecov:1.3.2 railties:8.1.4.1
 if [ "$1" = benchmark ]; then

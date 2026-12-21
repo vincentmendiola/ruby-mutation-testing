@@ -312,3 +312,40 @@ fn explicit_full_suite_mode_never_invents_test_coverage() -> Result<()> {
     assert!(results.iter().any(|m| m["status"] == "Killed"));
     Ok(())
 }
+
+#[test]
+fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    run(root, &["init"])?;
+    let path = root.join(".ruby-mutation.json");
+    let text = fs::read(&path)?;
+    rejects(root, &["init"], "overwriting")?;
+    assert_eq!(fs::read(&path)?, text);
+    fs::write(
+        &path,
+        r#"{"version":1,"dashboard":{"module":"lib","project":"example"},"mutate":[],"reporters":[]}"#,
+    )?;
+    let json: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+    assert_eq!(json["files"], serde_json::json!({}));
+    let output = run(
+        root,
+        &[
+            "run",
+            "--mutate",
+            SOURCE,
+            "--coverage",
+            "off",
+            "--quiet",
+            "--file-log-level",
+            "trace",
+            "--log-file",
+            "audit.log",
+        ],
+    )?;
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(fs::read_to_string(root.join("audit.log"))?.contains("Killed"));
+    fs::write(&path, r#"{"version":2}"#)?;
+    rejects(root, &["discover"], "configuration version")?;
+    Ok(())
+}

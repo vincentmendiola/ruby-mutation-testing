@@ -97,8 +97,7 @@ async fn execute() -> Result<bool> {
     }
     let mut o = Options::parse_options(args)?;
     if action == "init" {
-        let mut config =
-            json!({"coverage":"per-test","reporters":["clear-text","progress","html","json"]});
+        let mut config = json!({"version":1,"coverage":"per-test","reporters":["clear-text","progress","html","json"]});
         if let Some(r) = o.runner {
             config["runner"] = json!(r)
         }

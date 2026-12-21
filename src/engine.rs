@@ -1,6 +1,6 @@
 use crate::{
     document,
-    options::{CoverageMode, Options, Preload, Static},
+    options::{CoverageMode, Level, Options, Preload, Static},
     plugins,
     process::{Response, Worker},
     project::{Project, Site},
@@ -379,9 +379,10 @@ async fn execute(
                     }
                     Err(e) if o.preload == Preload::Auto => {
                         preload_failed = true;
-                        if !o.no_warnings && !o.quiet {
-                            eprintln!("Preload unavailable, using fresh Ruby: {e:#}")
-                        }
+                        o.log(
+                            Level::Warn,
+                            &format!("Preload unavailable, using fresh Ruby: {e:#}"),
+                        )?;
                         loaded = false;
                     }
                     Err(e) => return Err(e),
@@ -413,6 +414,13 @@ async fn execute(
 }
 
 fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
+    o.log(
+        Level::Trace,
+        &format!(
+            "{}:{} {} {}",
+            site.path, site.line, site.record["id"], site.record["status"]
+        ),
+    )?;
     report::progress(o, &site.path, &site.record, done, total)?;
     if std::env::var("RMT_EDITOR_PROGRESS").as_deref() == Ok("1") {
         println!(
@@ -443,14 +451,15 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
         o.runner.is_some() && !project.tests.is_empty(),
         "No matching test files. Set --runner and --tests"
     );
-    if o.verbose && !o.quiet {
-        eprintln!(
+    o.log(
+        Level::Debug,
+        &format!(
             "Ruby {} with {:?}, {} files selected",
             project.runtime,
             o.runner,
             project.tests.len()
-        )
-    }
+        ),
+    )?;
     let base = Arc::new(baseline(&o, &mut project).await?);
     if o.dry_run_only {
         if !o.quiet {

@@ -1,11 +1,10 @@
-use crate::options::Options;
+use crate::options::{Level, Options};
 use anyhow::{Context, Result, bail, ensure};
 use ruby_mutation_testing::Test;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -93,14 +92,13 @@ impl Worker {
     }
 
     fn log(&self, event: &str) -> Result<()> {
-        if let Some(path) = &self.options.log_file {
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            file.write_all(format!("worker {}: {event}\n", self.worker).as_bytes())?;
-        }
-        Ok(())
+        let level = if event.contains("failed") || event.contains("timed out") {
+            Level::Warn
+        } else {
+            Level::Info
+        };
+        self.options
+            .log(level, &format!("worker {}: {event}", self.worker))
     }
 
     fn command(&self, program: &str) -> Command {

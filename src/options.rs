@@ -25,6 +25,17 @@ pub enum Preload {
     Required,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialOrd, Ord, PartialEq, Eq, ValueEnum, Serialize)]
+pub enum Level {
+    Off,
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
 #[derive(Clone, Debug, Parser, Serialize)]
 #[command(
     name = "ruby-mutation-testing run",
@@ -139,6 +150,10 @@ pub struct Options {
     pub ruby_arg: Vec<String>,
     #[arg(long)]
     pub log_file: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "info")]
+    pub log_level: Level,
+    #[arg(long, value_enum, default_value = "info")]
+    pub file_log_level: Level,
     #[arg(long)]
     pub verbose: bool,
     #[arg(long)]
@@ -168,7 +183,9 @@ pub struct Options {
 pub const CONFIG: &str = ".ruby-mutation.json";
 impl Options {
     pub fn parse_options(mut args: Vec<String>) -> Result<Self> {
-        let config = if let Some(i) = args.iter().position(|a| a == "--config") {
+        let config = if let Some(i) = args.iter().position(|a| a.starts_with("--config=")) {
+            Some(args.remove(i)["--config=".len()..].to_string())
+        } else if let Some(i) = args.iter().position(|a| a == "--config") {
             ensure!(i + 1 < args.len(), "--config requires a path");
             let path = args.remove(i + 1);
             args.remove(i);
@@ -178,8 +195,26 @@ impl Options {
         };
         let mut defaults = vec!["ruby-mutation-testing".to_string()];
         if let Some(path) = config {
-            let cfg: serde_json::Map<String, serde_json::Value> =
+            let mut cfg: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_slice(&fs::read(&path).with_context(|| path.clone())?)?;
+            if let Some(schema) = cfg.remove("version") {
+                ensure!(schema == 1, "Expected configuration version 1");
+            }
+            if let Some(dashboard) = cfg.remove("dashboard") {
+                for (name, value) in dashboard
+                    .as_object()
+                    .context("dashboard must be an object")?
+                {
+                    let key = match name.as_str() {
+                        "score_only" | "score-only" => "score-only".to_string(),
+                        _ => format!("dashboard-{name}"),
+                    };
+                    ensure!(
+                        cfg.insert(key.clone(), value.clone()).is_none(),
+                        "duplicate setting {key}"
+                    );
+                }
+            }
             let command = Self::command();
             for (key, val) in cfg {
                 let name = key.replace('_', "-");
@@ -195,7 +230,17 @@ impl Options {
                 }) {
                     continue;
                 }
-                if opt.get_action().takes_values() {
+                if val.as_array().is_some_and(Vec::is_empty) {
+                    ensure!(
+                        matches!(opt.get_action(), clap::ArgAction::Append),
+                        "expected a scalar for {key}"
+                    );
+                    match name.as_str() {
+                        "tests" | "mutate" => defaults.push(format!("{flag}=!**/*")),
+                        "reporters" => defaults.push("--reporters=".into()),
+                        _ => (),
+                    }
+                } else if opt.get_action().takes_values() {
                     for v in val
                         .as_array()
                         .map_or(std::slice::from_ref(&val), Vec::as_slice)
@@ -218,6 +263,36 @@ impl Options {
         }
         defaults.extend(args);
         let mut o = Self::try_parse_from(defaults)?;
+        if o.reporters == [""] {
+            o.reporters.clear()
+        }
+        for list in [&mut o.mutate, &mut o.tests] {
+            if *list == [""] {
+                *list = vec!["!**/*".into()]
+            }
+        }
+        for list in [
+            &mut o.exclude,
+            &mut o.ignore,
+            &mut o.checker,
+            &mut o.ruby_arg,
+        ] {
+            if *list == [""] {
+                list.clear()
+            }
+        }
+        if o.plugin == [PathBuf::new()] {
+            o.plugin.clear()
+        }
+        if o.log_level >= Level::Debug {
+            o.verbose = true
+        }
+        if o.log_level < Level::Warn {
+            o.no_warnings = true
+        }
+        if o.log_level == Level::Off {
+            o.quiet = true
+        }
         o.rails |= Path::new("config/application.rb").exists()
             || Path::new("config/environment.rb").exists();
         o.database_url = std::env::var("RMT_DATABASE_URL").ok();
@@ -297,6 +372,22 @@ impl Options {
                 count
             },
         )
+    }
+    pub fn log(&self, level: Level, message: &str) -> Result<()> {
+        use std::io::Write;
+        if self.log_level >= level && !self.quiet && (level != Level::Warn || !self.no_warnings) {
+            eprintln!("{message}")
+        }
+        if let Some(path) = &self.log_file
+            && self.file_log_level >= level
+        {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            file.write_all(format!("{level:?} {message}\n").as_bytes())?;
+        }
+        Ok(())
     }
     pub fn reporter(&self, name: &str) -> bool {
         self.reporters.iter().any(|s| s == name)

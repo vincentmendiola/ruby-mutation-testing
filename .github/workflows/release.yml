@@ -41,7 +41,7 @@ jobs:
         with:
           ruby-version: '4.0'
       - run: gem install --no-document rubocop:1.93.0
-      - run: rubocop --lint --disable-pending-cops lib exe test script src/*.rb *.gemspec
+      - run: rubocop --fail-level convention
 
   package:
     strategy:

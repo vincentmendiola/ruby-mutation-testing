@@ -13,9 +13,10 @@ class MappedTemplate < ActionView::Template::Handlers::ERB::Erubi
     @tags = []
     input.b.scan(::Erubi::Engine::DEFAULT_REGEXP) do |kind, ruby|
       next if kind == "%"
+
       @tags << [Regexp.last_match.begin(2), kind == "#" ? nil : ruby]
     end
-    super(input)
+    super
     raise "unmapped ERB tag" unless @tags.empty?
   end
 
@@ -34,15 +35,17 @@ class MappedTemplate < ActionView::Template::Handlers::ERB::Erubi
     before = src.bytesize
     yield
     return if !ruby || ruby.strip.empty?
+
     # The compiler can fold indentation and a newline into a code tag.
     start = src.byteslice(before..).b.rindex(code.b)
     inner = code.b.index(ruby)
     raise "unresolved ERB source mapping at byte #{offset}" unless start && inner
+
     @regions << [before + start + inner, offset, ruby.bytesize]
   end
 end
 
-template = MappedTemplate.new(STDIN.read)
+template = MappedTemplate.new($stdin.read)
 # Template-level yield and return are legal inside Action View's render method.
 RubyVM::InstructionSequence.compile("def __rmt_template__\n#{template.src}\nend")
 puts JSON.generate([template.src, template.regions])

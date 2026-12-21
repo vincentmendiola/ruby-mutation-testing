@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 module RubyMutationTesting
+  # Uses scoped example IDs for execution and definition locations for coverage.
   class RSpecAdapter
     def initialize(runner)
       @runner = runner
@@ -20,9 +21,11 @@ module RubyMutationTesting
       example = notification.example
       result = example.execution_result
       status = result.status == :pending ? "skipped" : result.status.to_s
-      @runner.record("rspec:#{example.id.delete_prefix('./')}", example.full_description,
-                     example.metadata[:file_path], example.metadata[:line_number], status,
-                     result.run_time, result.exception&.message || result.pending_message)
+      @runner.record(
+        example.metadata.values_at(:file_path, :line_number), result.run_time,
+        id: "rspec:#{example.id.delete_prefix("./")}", name: example.full_description,
+        status:, message: result.exception&.message || result.pending_message,
+      )
     end
   end
 end

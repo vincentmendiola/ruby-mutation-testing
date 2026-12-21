@@ -3,16 +3,18 @@
 require "json"
 
 module RubyMutationTesting
+  # SimpleCov JSON omits the byte columns needed to distinguish inline branches.
   class BranchFormatter
     def format(result)
       files = {}
+      root = "#{SimpleCov.root}/"
       result.original_result.each do |path, counts|
-        next unless path.start_with?(SimpleCov.root + "/")
+        next unless path.start_with?(root)
 
         branches = counts[:branches] || counts["branches"]
         next unless branches
 
-        files[path.delete_prefix(SimpleCov.root + "/")] = branches.filter_map do |key, arms|
+        files[path.delete_prefix(root)] = branches.filter_map do |key, arms|
           type, _, line, column = SimpleCov::SourceFile::RubyDataParser.call(key)
           { line:, column:, hits: arms.values.sum } if type == :if
         end
@@ -21,6 +23,7 @@ module RubyMutationTesting
     end
   end
 
+  # Runs one request, or forks a fresh child for each Linux preload job.
   class Runner
     def initialize(request)
       @request = request
@@ -63,17 +66,11 @@ module RubyMutationTesting
     end
 
     def execute
-      unless @request.fetch("plugins", []).empty?
-        require_relative "plugins"
-        @plugins = Plugins.new(@request["plugins"])
-        if (reason = @plugins.check(@request))
-          write(error: reason, compile_error: true)
-          return
-        end
-        @plugins.before_run(@request)
-      end
+      return if plugin_rejected?
+
       files = @request.fetch("files")
       raise "No test files" if files.empty?
+
       tests = @request.fetch("tests", [])
       locations = tests.empty? ? @request.fetch("locations", []).to_set : Set.new
       case @request["runner"]
@@ -87,23 +84,19 @@ module RubyMutationTesting
       end
     end
 
-    def record(id, name, file, line, status, seconds, message)
+    def record(source, seconds, **test)
+      file, line = source
       path = Pathname(file).expand_path.relative_path_from(@root).to_s
-      @results << { id:, name:, file: path, line:, status:, duration_ms: (seconds * 1000).round,
-                    message: message&.scrub }.compact
+      test[:message] = test[:message]&.scrub
+      @results << test.merge(file: path, line:, duration_ms: (seconds * 1000).round).compact
     end
 
     def finish
       ids = @results.map { |test| test[:id] }
       raise "No tests executed" if ids.empty?
       raise "Duplicate test IDs" if ids.uniq.size != ids.size
-      expected = @request.fetch("tests", [])
-      unless expected.empty?
-        raise "Unexpected tests: #{ids - expected}" unless (ids - expected).empty?
-        if !(expected - ids).empty? && !(@request["bail"] && failed?)
-          raise "Missing tests: #{expected - ids}"
-        end
-      end
+
+      check_selection(ids, @request.fetch("tests", []))
       @plugins&.after_run(@request, @results)
       write
     end
@@ -121,34 +114,62 @@ module RubyMutationTesting
       @written = true
     end
 
+    private
+
+    def plugin_rejected?
+      return false if @request.fetch("plugins", []).empty?
+
+      require_relative "plugins"
+      @plugins = Plugins.new(@request["plugins"])
+      if (reason = @plugins.check(@request))
+        write(error: reason, compile_error: true)
+        return true
+      end
+      @plugins.before_run(@request)
+      false
+    end
+
+    def check_selection(ids, expected)
+      return if expected.empty?
+
+      extra = ids - expected
+      raise "Unexpected tests: #{extra}" unless extra.empty?
+      return if @request["bail"] && failed?
+
+      missing = expected - ids
+      raise "Missing tests: #{missing}" unless missing.empty?
+    end
+
     def preload
       raise "Preloading requires Linux" unless RUBY_PLATFORM.include?("linux")
       raise "Generate coverage in a fresh process" if @request["coverage_dir"]
+
       ENV.delete("RMT_ACTIVE")
       require File.expand_path("config/environment") if @request["rails"]
       ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
       raise "Unsafe preload: background threads present" if Thread.list.size > 1
 
       File.write("#{@output}.ready", "")
-      STDIN.each_line do |line|
-        job = JSON.parse(line)
-        output = job.fetch("output")
-        pid = fork do
-          STDIN.reopen(File::NULL)
-          ENV["RMT_ACTIVE"] = job.fetch("active")
-          @request.merge!(job)
-          @output = output
-          execute
-        rescue StandardError, ScriptError => e
-          write(error: e.full_message)
-          exit 1
-        end
-        _, status = Process.wait2(pid)
-        if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
-          File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
-        end
-        File.write("#{output}.done", "")
+      $stdin.each_line { |line| run_child(JSON.parse(line)) }
+    end
+
+    def run_child(job)
+      output = job.fetch("output")
+      pid = fork do
+        $stdin.reopen(File::NULL)
+        ENV["RMT_ACTIVE"] = job.fetch("active")
+        @request.merge!(job)
+        @output = output
+        execute
+      rescue StandardError, ScriptError => e
+        write(error: e.full_message)
+        exit 1
       end
+      _, status = Process.wait2(pid)
+      if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
+        File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
+      end
+      File.write("#{output}.done", "")
     end
   end
 end

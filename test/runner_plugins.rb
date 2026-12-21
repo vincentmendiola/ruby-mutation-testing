@@ -5,6 +5,31 @@ require "tmpdir"
 require "open3"
 require_relative "../lib/ruby_mutation_testing/plugins"
 
+def verify_registration(dir, plugin, trace)
+  File.write(trace, "")
+  File.delete(File.join(dir, "sample.rb"))
+  override = File.join(dir, "override.rb")
+  File.write(override, <<~SOURCE)
+    class Override
+      def ignore(*) = "excluded"
+    end
+    RubyMutationTesting.register("sample", Override.new, replace: true)
+  SOURCE
+  plugins = RubyMutationTesting::Plugins.new([dir])
+  raise unless plugins.ignore("x.rb", "", [{}, { "ignored" => "already" }]) == ["excluded", nil]
+
+  plugins.close
+  raise unless File.readlines(trace, chomp: true) == ["close"]
+
+  begin
+    RubyMutationTesting::Plugins.new([plugin, plugin])
+    raise "Duplicate registration succeeded"
+  rescue ArgumentError => e
+    raise unless e.message.include?("Duplicate plugin")
+  end
+  raise unless File.readlines(trace, chomp: true) == %w[close close]
+end
+
 runner = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
 Dir.mktmpdir do |dir|
   plugin = File.join(dir, "hooks.rb")
@@ -24,7 +49,7 @@ Dir.mktmpdir do |dir|
   SOURCE
   cases = {
     "minitest" => "require 'minitest/autorun'; class Sample < Minitest::Test; def test_ok = assert(true); end",
-    "rspec" => "RSpec.describe('sample') { it('passes') { expect(true).to be(true) } }"
+    "rspec" => "RSpec.describe('sample') { it('passes') { expect(true).to be(true) } }",
   }
   cases.each do |framework, code|
     File.write(File.join(dir, "sample.rb"), code)
@@ -35,38 +60,19 @@ Dir.mktmpdir do |dir|
       File.write(path, JSON.generate(runner: framework, active:, output:, files: ["sample.rb"], plugins: [plugin]))
       log, status = Open3.capture2e(RbConfig.ruby, runner, path, chdir: dir)
       raise log unless status.success?
+
       result = JSON.parse(File.read(output))
       expected = active ? ["check"] : []
       if active == "bad"
         raise result.inspect unless result["compile_error"] && result["error"] == "invalid mutation"
       else
-        expected.concat(["before #{framework}", "after passed"])
+        expected.push("before #{framework}", "after passed")
       end
       actual = File.readlines(trace, chomp: true)
       raise [result, actual].inspect unless actual == expected + ["close"]
     end
   end
 
-  File.write(trace, "")
-  File.delete(File.join(dir, "sample.rb"))
-  override = File.join(dir, "override.rb")
-  File.write(override, <<~'SOURCE')
-    class Override
-      def ignore(*) = "excluded"
-    end
-    RubyMutationTesting.register("sample", Override.new, replace: true)
-  SOURCE
-  plugins = RubyMutationTesting::Plugins.new([dir])
-  raise unless plugins.ignore("x.rb", "", [{}, { "ignored" => "already" }]) == ["excluded", nil]
-  plugins.close
-  raise unless File.readlines(trace, chomp: true) == ["close"]
-
-  begin
-    RubyMutationTesting::Plugins.new([plugin, plugin])
-    raise "Duplicate registration succeeded"
-  rescue ArgumentError => e
-    raise unless e.message.include?("Duplicate plugin")
-  end
-  raise unless File.readlines(trace, chomp: true) == %w[close close]
+  verify_registration(dir, plugin, trace)
 end
 puts "Ruby plugin checks passed"

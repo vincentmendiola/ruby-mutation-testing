@@ -204,6 +204,7 @@ module RubyMutationTesting
       SimpleCov.start do
         coverage_path request.fetch("coverage_dir")
         merging false
+        parallel_tests false
         track_tests
         cover_views if request["rails"]
         enable_coverage :branch if request["branches"]

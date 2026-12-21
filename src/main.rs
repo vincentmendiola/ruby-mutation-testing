@@ -67,6 +67,18 @@ fn root() -> Result<()> {
     Ok(())
 }
 
+fn owner_only(file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    if !no_extended_acl(file) {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    file.metadata()
+        .is_ok_and(|m| m.uid() == uid && m.mode() & 0o077 == 0)
+}
+
 // Darwin can grant inherited access even when the file mode is 0600.
 #[cfg(target_os = "macos")]
 fn no_extended_acl(file: &fs::File) -> bool {
@@ -223,11 +235,10 @@ async fn execute() -> Result<bool> {
             .mode(0o600)
             .open(&path)
             .context("Cannot create private runner log")?;
-        #[cfg(target_os = "macos")]
-        if !no_extended_acl(&file) {
+        if !owner_only(&file) {
             fs::remove_file(path)?;
             bail!(
-                "Cannot guarantee a private runner log. Choose a directory without inherited ACLs"
+                "Cannot guarantee a private runner log. Choose a directory with private permissions and no inherited ACLs"
             );
         }
         if conflicts_with_output(&o, &path.canonicalize()?) {

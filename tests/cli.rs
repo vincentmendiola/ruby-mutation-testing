@@ -395,6 +395,45 @@ fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
 }
 
 #[test]
+fn runner_log_rejects_aliased_outputs() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    let alias = dir.path().join("alias");
+    symlink(logs.path(), &alias)?;
+    for option in [
+        "--json-file",
+        "--html-file",
+        "--log-file",
+        "--event-dir",
+        "--incremental-file",
+    ] {
+        let destination = if option == "--event-dir" {
+            "alias"
+        } else {
+            "alias/runner.log"
+        };
+        rejects(
+            dir.path(),
+            &[
+                "run",
+                "--runner-log",
+                path.to_str().unwrap(),
+                "--reporters",
+                "json,html,event-recorder",
+                "--incremental",
+                option,
+                destination,
+            ],
+            "distinct from other outputs",
+        )?;
+        assert!(!path.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn runner_log_preserves_output_before_timeout() -> Result<()> {
     let dir = project(CODE, "spec/age_spec.rb", "print 'before timeout'; sleep 30")?;
     let logs = tempfile::tempdir()?;

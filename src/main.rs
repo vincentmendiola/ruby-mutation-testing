@@ -63,6 +63,28 @@ fn root() -> Result<()> {
     Ok(())
 }
 
+// Resolve aliases while the new file is still empty, so even previously
+// dangling report symlinks and case-insensitive names resolve correctly.
+fn conflicts_with_output(o: &Options, log: &Path) -> bool {
+    let same = |path: &Path| path.canonicalize().is_ok_and(|p| p == log);
+    let report = |file: &Option<std::path::PathBuf>, default: &str| {
+        same(file.as_deref().unwrap_or(&o.output.join(default)))
+    };
+    o.log_file.as_deref().is_some_and(same)
+        || o.reporter("json") && report(&o.json_file, "mutation.json")
+        || o.reporter("html") && report(&o.html_file, "mutation.html")
+        || o.reporter("event-recorder")
+            && o.event_dir
+                .as_ref()
+                .unwrap_or(&o.output.join("events"))
+                .canonicalize()
+                .is_ok_and(|dir| log.starts_with(dir))
+        || o.incremental
+            && (same(&o.incremental_file)
+                || same(&o.incremental_file.with_added_extension("journal"))
+                || same(&o.output.join("project.json")))
+}
+
 async fn execute() -> Result<bool> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     let action = if args.first().is_some_and(|s| !s.starts_with('-')) {
@@ -135,12 +157,17 @@ async fn execute() -> Result<bool> {
             !dir.starts_with(fs::canonicalize(".")?),
             "--runner-log must be outside the project"
         );
+        let path = dir.join(path.file_name().context("Missing runner log filename")?);
         let file = fs::OpenOptions::new()
             .append(true)
             .create_new(true)
             .mode(0o600)
-            .open(dir.join(path.file_name().context("Missing runner log filename")?))
+            .open(&path)
             .context("Cannot create private runner log")?;
+        if conflicts_with_output(&o, &path.canonicalize()?) {
+            fs::remove_file(path)?;
+            bail!("--runner-log must be distinct from other outputs");
+        }
         o.runner_output = Some(file.into());
     }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

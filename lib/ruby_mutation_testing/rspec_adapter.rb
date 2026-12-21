@@ -36,7 +36,9 @@ module RubyMutationTesting
       root = "#{Dir.pwd}/"
       frame = error.backtrace_locations&.find { |location| location.absolute_path&.start_with?(root) }
       site = "#{frame.absolute_path.delete_prefix(root)}:#{frame.lineno}" if frame
-      raise RuntimeError, "RSpec failed outside an example: #{error.class}: #{error.message}", [site].compact
+      diagnostic = [site, "#{error.class}: #{error.message}"].compact.join(": ")
+      @runner.write(error: "RSpec failed outside an example", diagnostic:)
+      exit 1
     end
 
     def example_started(*) = @runner.capture_startup

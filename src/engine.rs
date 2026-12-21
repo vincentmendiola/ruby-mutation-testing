@@ -67,7 +67,7 @@ fn narrow(project: &Project, coverage: &Coverage) -> Result<(Vec<String>, Vec<St
 
 fn original(response: Response) -> Result<Vec<Test>> {
     ensure!(!response.timeout, "Original tests timed out");
-    if let Some(e) = response.error {
+    if let Some(e) = response.diagnostic.or(response.error) {
         bail!("Original suite failed: {e}")
     }
     if let Some(test) = response.tests.iter().find(|t| t.status == "failed") {
@@ -329,6 +329,7 @@ fn classify(site: &mut Site, r: Response) {
     } else if r.compile_error {
         site.status("CompileError", r.error.unwrap_or_default())
     } else if let Some(e) = r.error {
+        site.diagnostic = r.diagnostic;
         site.status("RuntimeError", e)
     } else if r.tests.is_empty() {
         site.status("RuntimeError", "No tests executed")
@@ -599,7 +600,9 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
             "Mutation at {}:{} had a runner error: {}",
             s.path,
             s.line,
-            s.record["statusReason"]
+            s.diagnostic
+                .clone()
+                .unwrap_or_else(|| s.record["statusReason"].to_string())
         )
     }
     Ok(pass)

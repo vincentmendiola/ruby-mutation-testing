@@ -26,6 +26,7 @@ pub fn lib_dir() -> PathBuf {
 pub struct Response {
     pub tests: Vec<Test>,
     pub error: Option<String>,
+    pub diagnostic: Option<String>,
     #[serde(default)]
     pub compile_error: bool,
     #[serde(skip)]

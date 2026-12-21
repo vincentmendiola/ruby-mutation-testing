@@ -442,6 +442,56 @@ fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
 }
 
 #[test]
+fn rspec_mutation_suite_failure_stays_out_of_reports() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/age_spec.rb"),
+        format!(
+            r#"{SPEC}
+RSpec.configure do |config|
+  config.before(:suite) do
+    next unless ENV["RMT_ACTIVE"]
+    puts "private stdout"
+    raise ArgumentError, "private exception"
+  end
+end
+"#
+        ),
+    )?;
+    let result = cli(root)?
+        .args([
+            "run",
+            "--preload",
+            "off",
+            "--reporters",
+            "json,html,event-recorder",
+        ])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    ensure!(
+        result.status.code() == Some(2)
+            && stderr.contains("ArgumentError: private exception")
+            && stderr.contains("spec/age_spec.rb:10")
+            && !stderr.contains("private stdout"),
+        "{stderr}"
+    );
+    let reports = root.join("reports/mutation");
+    assert!(fs::read_to_string(root.join(REPORT))?.contains("RuntimeError"));
+    for path in [
+        root.join(REPORT),
+        reports.join("mutation.html"),
+        reports.join("events/00002-onMutantTested.json"),
+    ] {
+        ensure!(
+            !fs::read_to_string(&path)?.contains("private "),
+            "leaked suite data in {path:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
     let dir = project(CODE, "test/age_test.rb", MINI)?;
     let check = "echo existing; if grep -q 'age > 18' lib/age.rb; then echo new; fi; exit 1";

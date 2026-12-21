@@ -25,7 +25,7 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
   --reporters json --output "reports/shard-$INDEX"
 ```
 
-Upload each job's `mutation.json`, including empty shards. Keep the directories separate when downloading the artifacts into a final job. Run the merge only after every shard succeeds.
+Upload each job's `mutation.json`, including empty shards. Keep the directories separate when downloading the artifacts into a final job. Put generated ID lists, caches and reports under `reports/` or outside the checkout so they cannot change the next job’s input fingerprint. Run the merge only after every shard succeeds.
 
 ```sh
 bundle exec ruby-mutation-testing merge reports/shard-*/mutation.json \

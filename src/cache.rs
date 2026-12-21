@@ -59,7 +59,6 @@ fn fingerprint(
     sidecar: &Path,
 ) -> Result<(String, HashMap<String, usize>)> {
     let mut h = Sha256::new();
-    let mut offsets = HashMap::new();
     // A range, PR base, force switch or report destination does not change a
     // test's behavior. Runner, dependency, source and test changes do.
     let settings = json!([
@@ -86,6 +85,18 @@ fn fingerprint(
         o.database_url
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
+    project_inputs(h, o, p, Some(sidecar))
+}
+
+// Include fixtures, configuration and plugin contents in both cache and shard
+// identity. Only the incremental cache normalizes harmless leading blank lines.
+pub(crate) fn project_inputs(
+    mut h: Sha256,
+    o: &Options,
+    p: &Project,
+    sidecar: Option<&Path>,
+) -> Result<(String, HashMap<String, usize>)> {
+    let mut offsets = HashMap::new();
     for name in [
         "RUBYOPT",
         "RUBYLIB",
@@ -114,7 +125,8 @@ fn fingerprint(
     for file in &p.files {
         let path = Path::new(file);
         if path == o.incremental_file
-            || path == sidecar
+            || Some(path) == sidecar
+            || (sidecar.is_none() && o.ids_file.as_deref() == Some(path))
             || path == o.output.join("project.json")
             || path == json
             || path == html
@@ -128,7 +140,8 @@ fn fingerprint(
         // Only reuse shifted offsets for a leading blank-line change.
         // More general movement can alter binding, magic comments or __LINE__.
         let mut offset = 0;
-        if file.ends_with(".rb")
+        if sidecar.is_some()
+            && file.ends_with(".rb")
             && !file.starts_with("test/")
             && !file.starts_with("spec/")
             && !file.starts_with("config/")

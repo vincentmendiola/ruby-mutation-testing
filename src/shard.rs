@@ -90,16 +90,7 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
             );
         }
     }
-    // Report directories, ID lists and per-worker resource names can differ.
-    for file in &p.files {
-        if file.ends_with(".rb")
-            || file.ends_with(".erb")
-            || matches!(file.as_str(), "Gemfile" | "Gemfile.lock")
-        {
-            update(&mut h, file, &fs::read(file)?);
-        }
-    }
-    Ok(format!("{:x}", h.finalize()))
+    Ok(crate::cache::project_inputs(h, o, p, None)?.0)
 }
 
 fn identity(path: &str, source: &str, m: &Value) -> Result<String> {
@@ -192,6 +183,10 @@ pub fn merge(o: &Options) -> Result<bool> {
             part["schemaVersion"] == merged["schemaVersion"]
                 && part["framework"] == merged["framework"],
             "Incompatible report version"
+        );
+        ensure!(
+            part.get("partial").is_none() && part.get("testPaths").is_none(),
+            "Expected completed shard results, not a partial or discovery report"
         );
         let mut config = part["config"].take();
         let mut meta: Partition = serde_json::from_value(

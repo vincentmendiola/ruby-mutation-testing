@@ -133,6 +133,10 @@ async fn execute() -> Result<bool> {
     );
     let mut project = project::discover(&mut o)?;
     if o.shard.is_some() || o.ids_file.is_some() {
+        ensure!(
+            action == "discover" || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
+            "No matching mutations. Check --mutate or use --allow-empty"
+        );
         shard::select(&mut o, &mut project)?;
     }
     if action == "discover" {

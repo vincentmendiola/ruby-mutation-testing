@@ -443,6 +443,11 @@ fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
 
 #[test]
 fn rspec_mutation_suite_failure_stays_out_of_reports() -> Result<()> {
+    check_private_suite_failure(r#""private exception \xff""#)?;
+    check_private_suite_failure(r#""private exception \xff".b"#)
+}
+
+fn check_private_suite_failure(message: &str) -> Result<()> {
     let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
     let root = dir.path();
     fs::write(
@@ -453,7 +458,7 @@ RSpec.configure do |config|
   config.before(:suite) do
     next unless ENV["RMT_ACTIVE"]
     puts "private stdout"
-    raise ArgumentError, "private exception"
+    raise ArgumentError, {message}
   end
 end
 "#
@@ -471,7 +476,7 @@ end
     let stderr = String::from_utf8_lossy(&result.stderr);
     ensure!(
         result.status.code() == Some(2)
-            && stderr.contains("ArgumentError: private exception")
+            && stderr.contains("ArgumentError: private exception �")
             && stderr.contains("spec/age_spec.rb:10")
             && !stderr.contains("private stdout"),
         "{stderr}"

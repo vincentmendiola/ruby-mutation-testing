@@ -8,6 +8,7 @@ Gem::Specification.new do |spec|
   spec.summary = "Mutation testing for Ruby and Rails with Minitest and RSpec"
   spec.homepage = "https://github.com/yknx4/ruby-mutation-testing"
   spec.required_ruby_version = ">= 4.0"
+  spec.add_dependency "simplecov", "~> 1.3.2"
   spec.metadata["allowed_push_host"] = "https://rubygems.org"
   spec.metadata["rubygems_mfa_required"] = "true"
 

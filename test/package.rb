@@ -48,6 +48,14 @@ def install_project(dir, gemfile)
   system("bundle", "install", "--local", "--no-cache", exception: true)
 end
 
+def run_standalone
+  File.rename("Gemfile", "Gemfile.saved")
+  system(File.join(ENV.fetch("GEM_HOME"), "bin", "ruby-mutation-testing"), "run",
+         "--runner", "minitest", "--mutate", "lib/subject.rb", "--tests", "test/test_subject.rb",
+         "--static", "ignore", "--reporters", "json", exception: true,)
+  File.rename("Gemfile.saved", "Gemfile")
+end
+
 schema = if ENV["RMT_REPORT_SCHEMA"]
            File.read(ENV.fetch("RMT_REPORT_SCHEMA"))
          else
@@ -61,6 +69,7 @@ Dir.mktmpdir("rmt-consumer") do |dir|
   Dir.mkdir(File.join(dir, "project"))
   Dir.chdir(File.join(dir, "project")) do
     install_project(dir, gemfile)
+    run_standalone
     system("bundle", "exec", "ruby-mutation-testing", "--version", exception: true)
     system("bundle", "exec", "ruby", "-rruby_mutation_testing", "-e",
            'exit RubyMutationTesting.run("--version")', exception: true,)
@@ -91,7 +100,7 @@ Dir.mktmpdir("rmt-consumer") do |dir|
         report = "reports/mutation/mutation.json"
         FileUtils.rm_f(report)
         system("bundle", "exec", "ruby-mutation-testing", "run", "--runner", runner,
-               "--coverage", "off", "--static", "ignore", "--mutate", target,
+               "--coverage", rails ? "off" : "per-test", "--static", "ignore", "--mutate", target,
                "--tests", test, "--reporters", "json", exception: true,)
         result = JSON.parse(File.read(report))
         errors = validator.validate(result).map { it.fetch("error") }

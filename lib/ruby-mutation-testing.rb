@@ -1,0 +1,1 @@
+require_relative "ruby_mutation_testing"

@@ -173,6 +173,9 @@ end
     let mut data: Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
     let args = ["--mutate", "lib/age.rb:4:10-4:10", "--static", "ignore"];
     let import = ["--coverage-file", file];
+    let gems = root.join("vendor/bundle/ruby/4.0.0/gems/example/lib");
+    fs::create_dir_all(&gems)?;
+    fs::write(gems.join("example.rb"), "# installed dependency")?;
     for extra in [&[][..], &import[..]] {
         let cases = mutants(root, &[&args[..], extra].concat())?;
         let edit = cases
@@ -185,6 +188,11 @@ end
             serde_json::json!(["rspec:spec/price_spec.rb[1:1]"])
         );
     }
+    let verify = [&["run", "--dry-run-only"][..], &args, &import].concat();
+    fs::write(root.join("lib/untracked.rb"), "# application code")?;
+    rejects(root, &verify, "lib/untracked.rb")?;
+    fs::remove_file(root.join("lib/untracked.rb"))?;
+
     // No usable enclosing counter must widen selection, never borrow a nearby test.
     let mut wide = data.clone();
     wide["coverage"][SOURCE]["lines"][2] = Value::Null;

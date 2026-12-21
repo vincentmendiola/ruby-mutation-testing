@@ -204,6 +204,7 @@ module RubyMutationTesting
         MinitestAdapter.new(self).run(files, tests, @request["bail"], locations)
       when "rspec"
         require_relative "rspec_adapter"
+        RSpec.configuration.dry_run = true if @request["dry_run"]
         RSpecAdapter.new(self).run(files, tests, @request["bail"], locations)
         finish
       end

@@ -15,6 +15,12 @@ pub enum CoverageMode {
     Off,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IgnoredCoverage {
+    Strict,
+    Fallback,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffScope {
     Lines,
@@ -63,8 +69,23 @@ pub struct Options {
     /// Select changed lines or all eligible edits in changed files
     #[arg(long, value_enum, default_value = "lines", requires = "pr")]
     pub diff_scope: DiffScope,
+    /// Select partition I/N of the discovered mutation IDs, numbered from 1
+    #[arg(long, value_name = "I/N", conflicts_with = "ids_file")]
+    pub shard: Option<String>,
+    /// Select IDs from a UTF-8 file, one per line
+    #[arg(long)]
+    pub ids_file: Option<PathBuf>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub partition: Option<crate::shard::Partition>,
+    /// JSON shard reports, for the merge command only
+    #[arg(value_name = "SHARD_REPORT")]
+    pub inputs: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "per-test")]
     pub coverage: CoverageMode,
+    /// Select tests conservatively for explicitly ignored SimpleCov lines
+    #[arg(long, value_enum, default_value = "strict")]
+    pub ignored_coverage: IgnoredCoverage,
     /// Reuse public SimpleCov coverage.json for the exact tested commit
     #[arg(long)]
     pub coverage_file: Option<PathBuf>,

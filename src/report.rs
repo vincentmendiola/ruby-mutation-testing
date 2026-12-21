@@ -1,4 +1,4 @@
-use crate::options::{DiffScope, Options};
+use crate::options::Options;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -365,6 +365,11 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
             )?;
         }
     }
+    // Compilation and score gates apply to the full selection. The engine
+    // still propagates runner failures after writing diagnostics.
+    if o.partition.is_some() {
+        return Ok(true);
+    }
     // Keep diagnostic reports for an invalid run without treating it as a
     // successful report-only job or publishing a score to the dashboard.
     ensure!(
@@ -375,7 +380,7 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
                 .any(|m| m["status"] == "CompileError"),
         "No valid mutations. Check compilation errors in the report."
     );
-    if o.diff_scope == DiffScope::Files && files.is_empty() {
+    if report["config"]["diffScope"] == "files" && files.is_empty() {
         return Ok(true);
     }
     if o.reporter("dashboard") {

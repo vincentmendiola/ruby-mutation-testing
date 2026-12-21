@@ -82,6 +82,7 @@ cases.each do |framework, (file, source)|
         $visited = true
         ENV["RMT_ACTIVE"] != "bad" && (if self; nil; else; nil; end; age >= 18)
       end
+      raise "worker number lost" unless ENV["TEST_ENV_NUMBER"] == "2"
       adult?(18) unless ENV.key?("RMT_ACTIVE")
     CODE
     output = File.join(dir, "result.json")
@@ -90,7 +91,8 @@ cases.each do |framework, (file, source)|
     invoke = lambda do |active: nil, input: "", **opts|
       FileUtils.rm_f(output)
       File.write(request, JSON.generate(runner: framework, files: [file], output:, **opts))
-      log, status = Open3.capture2e({ "RMT_ACTIVE" => active }, RbConfig.ruby, runner, request,
+      env = { "RMT_ACTIVE" => active, "TEST_ENV_NUMBER" => "2" }
+      log, status = Open3.capture2e(env, RbConfig.ruby, runner, request,
                                     chdir: dir, stdin_data: input,)
       next if opts[:preload] && status.success?
       raise log unless File.file?(output)

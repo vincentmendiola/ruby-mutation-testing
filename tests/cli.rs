@@ -218,7 +218,7 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
                 "--output",
                 name,
                 "--coverage-file",
-                "coverage.json",
+                if ids.is_empty() { "coverage.json" } else { "." },
                 "--threshold",
                 "100",
             ],

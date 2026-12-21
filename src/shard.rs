@@ -79,14 +79,19 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
         }
     }
     for (name, path) in [
-        ("coverage", &o.coverage_file),
-        ("manifest", &o.coverage_manifest),
+        (
+            "coverage",
+            o.coverage_file
+                .as_deref()
+                .map(ruby_mutation_testing::coverage::Coverage::report_path),
+        ),
+        ("manifest", o.coverage_manifest.clone()),
     ] {
         if let Some(path) = path {
             update(
                 &mut h,
                 name,
-                &fs::read(path).with_context(|| path.display().to_string())?,
+                &fs::read(&path).with_context(|| path.display().to_string())?,
             );
         }
     }

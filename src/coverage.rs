@@ -313,13 +313,13 @@ impl Coverage {
         {
             return None;
         }
-        Some(
-            tests
-                .iter()
-                .filter(|t| files.contains(rerun(t)))
-                .map(|t| t.id.clone())
-                .collect(),
-        )
+        let mut selected: Vec<_> = tests
+            .iter()
+            .filter(|t| files.contains(rerun(t)))
+            .map(|t| t.id.clone())
+            .collect();
+        selected.sort_unstable();
+        Some(selected)
     }
 
     pub fn candidates(&self, path: &str, line: usize) -> Result<Option<Vec<String>>> {

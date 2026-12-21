@@ -28,6 +28,10 @@ struct Snapshot {
 struct Entry {
     path: String,
     offset: usize,
+    // A full-suite confirmation has no measured coveredBy. Keep its original
+    // candidate list for cache validation only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_candidates: Option<Value>,
     record: Value,
 }
 struct State {
@@ -328,7 +332,11 @@ impl Cache {
         let record = &old.record;
         if old.path != site.path.as_ref()
             || record["static"] != site.record["static"]
-            || record["coveredBy"] != site.record["coveredBy"]
+            || old
+                .fallback_candidates
+                .as_ref()
+                .unwrap_or(&record["coveredBy"])
+                != &site.record["coveredBy"]
             || !matches!(record["status"].as_str(), Some("Killed" | "Survived"))
         {
             return Ok(false);
@@ -344,11 +352,14 @@ impl Cache {
                 site.record[field] = value.clone()
             }
         }
+        if old.fallback_candidates.is_some() {
+            site.record.as_object_mut().unwrap().remove("coveredBy");
+        }
         site.record["reused"] = json!(true);
         Ok(true)
     }
 
-    pub fn record(&mut self, site: &Site) -> Result<()> {
+    pub fn record(&mut self, site: &Site, plan: &Site) -> Result<()> {
         let Some(state) = &mut self.0 else {
             return Ok(());
         };
@@ -361,6 +372,11 @@ impl Cache {
                     .get(site.path.as_ref())
                     .copied()
                     .unwrap_or_default(),
+                fallback_candidates: plan
+                    .record
+                    .get("coveredBy")
+                    .filter(|_| site.record.get("coveredBy").is_none())
+                    .cloned(),
                 record: site.record.clone(),
             });
         if state.snapshot.entries.get(&key) == entry.as_ref() {
@@ -470,7 +486,7 @@ mod tests {
         s.record["killedBy"] = json!(["a"]);
         let mut cache = Cache::open(&o, &p)?;
         assert!(Cache::open(&o, &p).is_err());
-        cache.record(&s)?;
+        cache.record(&s, &s)?;
         cache.0.as_mut().unwrap().journal.write_all(b"[\"cut")?;
         let _inherited = cache.0.as_ref().unwrap().journal.try_clone()?;
         drop(cache);
@@ -490,7 +506,7 @@ mod tests {
         let (_dir, mut o, mut p) = fixture()?;
         let mut s = site(&p, 0)?;
         s.status("Survived", "");
-        Cache::open(&o, &p)?.record(&s)?;
+        Cache::open(&o, &p)?.record(&s, &s)?;
         fs::write(&p.files[0], "\n\nage >= 18")?;
         let mut moved = site(&p, 0)?;
         assert!(Cache::open(&o, &p)?.reuse(&mut moved)?);
@@ -519,7 +535,7 @@ mod tests {
         for index in 0..2 {
             let mut s = site(&p, index)?;
             s.status("Survived", "");
-            cache.record(&s)?;
+            cache.record(&s, &s)?;
         }
         drop(cache);
         o.force = true;
@@ -528,7 +544,7 @@ mod tests {
         let mut s = site(&p, 0)?;
         assert!(!cache.reuse(&mut s)?);
         s.status("Timeout", "");
-        cache.record(&s)?;
+        cache.record(&s, &s)?;
         let scoped = json!({"files":{(&p.files[0]):{"mutants":[s.record]}}});
         cache.finish(&scoped)?;
         drop(cache);

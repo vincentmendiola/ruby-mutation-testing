@@ -1467,19 +1467,27 @@ RSpec.describe "age" do
 end
 "#,
     )?;
-    let cases = mutants(
-        root,
-        &[
-            "--mutate",
-            "lib/age.rb:3",
-            "--exclude",
-            "MethodBody",
-            "--static",
-            "run",
-            "--ignored-coverage",
-            "fallback",
-        ],
-    )?;
+    let args = [
+        "--mutate",
+        "lib/age.rb:3",
+        "--exclude",
+        "MethodBody",
+        "--static",
+        "run",
+        "--ignored-coverage",
+        "fallback",
+        "--incremental",
+    ];
+    let first = mutants(root, &args)?;
+    assert!(first.iter().all(|m| m.get("reused").is_none()));
+    let cases = mutants(root, &args)?;
+    assert!(
+        cases
+            .iter()
+            .filter(|m| m["status"] != "Ignored")
+            .all(|m| m["reused"] == true && m.get("coveredBy").is_none()),
+        "{cases:?}"
+    );
     let edit = cases
         .iter()
         .find(|m| m["replacement"] == "-")

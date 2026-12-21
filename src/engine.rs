@@ -680,7 +680,7 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
     drop(tx);
     while let Some(site) = rx.recv().await {
         done += 1;
-        cache.record(&site)?;
+        cache.record(&site, &project.sites[site.index])?;
         progress(&o, &site, done, total)?;
         let i = site.index;
         project.sites[i] = site;

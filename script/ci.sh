@@ -13,7 +13,7 @@ fi
 if [ -f /etc/debian_version ] && ! command -v cargo >/dev/null; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
   sh /tmp/rustup.sh -y --profile minimal
-  . "$HOME/.cargo/env"
+  export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
 cargo test --locked

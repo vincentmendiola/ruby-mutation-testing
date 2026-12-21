@@ -4,7 +4,8 @@ require "tmpdir"
 require "fileutils"
 require "json"
 
-gemfile = File.realpath(Dir["pkg/*.gem"].fetch(0))
+spec = Gem::Specification.load("ruby-mutation-testing.gemspec")
+gemfile = File.realpath("pkg/#{spec.file_name}")
 Dir.mktmpdir("rmt-consumer") do |dir|
   Dir.mkdir(File.join(dir, "project"))
   Dir.chdir(File.join(dir, "project")) do
@@ -53,7 +54,10 @@ Dir.mktmpdir("rmt-consumer") do |dir|
     system("bundle", "exec", "rake", "mutation:run[--help]", exception: true)
 
     [false, true].each do |rails|
+      target = rails ? "app/views/price.html.erb" : "lib/subject.rb"
       if rails
+        FileUtils.mkdir_p("app/views")
+        File.write(target, "<%= Price.double(5) %>")
         Dir.mkdir("config")
         File.write("config/environment.rb", <<~CODE)
           require "rails"
@@ -66,7 +70,7 @@ Dir.mktmpdir("rmt-consumer") do |dir|
           Store.initialize!
         CODE
         %w[test/test_subject.rb spec/subject_spec.rb].each do |path|
-          source = File.read(path).sub("Price.double(5)", 'ActionView::Base.with_empty_template_cache.empty.render(inline: "<%= Price.double(5) %>").to_i')
+          source = File.read(path).sub("Price.double(5)", 'ActionView::Base.with_empty_template_cache.empty.render(inline: File.read("app/views/price.html.erb")).to_i')
           File.write(path, %(require_relative "../config/environment"\n) + source)
         end
       end
@@ -74,9 +78,9 @@ Dir.mktmpdir("rmt-consumer") do |dir|
         report = "reports/mutation/mutation.json"
         FileUtils.rm_f(report)
         system("bundle", "exec", "ruby-mutation-testing", "run", "--runner", runner,
-               "--coverage", "off", "--static", "ignore", "--mutate", "lib/subject.rb",
+               "--coverage", "off", "--static", "ignore", "--mutate", target,
                "--tests", test, "--reporters", "json", exception: true)
-        mutants = JSON.parse(File.read(report)).fetch("files").fetch("lib/subject.rb").fetch("mutants")
+        mutants = JSON.parse(File.read(report)).fetch("files").fetch(target).fetch("mutants")
         abort "Expected a kill" unless mutants.any? { |m| m.fetch("status") == "Killed" }
       end
     end

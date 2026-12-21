@@ -80,10 +80,12 @@ jobs:
           merge-multiple: true
       - name: Verify all five packages before pushing any
         run: |
-          sha256sum --check *.gem.sha256
-          test "$(ls *.gem | wc -l)" -eq 5
+          set -- ./*.gem
+          test "$#" -eq 5
           for platform in {x86_64,aarch64}-linux-{gnu,musl} arm64-darwin; do
-            test -f "ruby-mutation-testing-${GITHUB_REF_NAME#v}-$platform.gem"
+            package="ruby-mutation-testing-${GITHUB_REF_NAME#v}-$platform.gem"
+            test -f "$package"
+            sha256sum --check "$package.sha256"
           done
       - uses: rubygems/configure-rubygems-credentials@44354d1a44d128dcb972f40e303d154df1d01577
         with:

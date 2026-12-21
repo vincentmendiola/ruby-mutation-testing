@@ -219,6 +219,18 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
     assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
     fs::write(root.join(SOURCE), source)?;
     rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
+    let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
+    let coverage = serde_json::json!({
+        "meta":{"schema_version":"1.3","command_name":"Minitest","commit":String::from_utf8(rev.stdout)?.trim(),"line_coverage":true},
+        "coverage":{"lib/age.rb":{"lines":[1,1,null],"contexts":{"0":"2"}}},
+        "contexts":["test/age_test.rb:4"]
+    });
+    fs::write(root.join("coverage.json"), coverage.to_string())?;
+    rejects(
+        root,
+        &["run", "--coverage-file", "coverage.json"],
+        "clean tracked",
+    )?;
     Ok(())
 }
 

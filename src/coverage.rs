@@ -134,6 +134,26 @@ impl Coverage {
                 report.meta.commit.as_deref() == Some(head),
                 "External coverage commit missing or different from HEAD"
             );
+            let tracked = Command::new("git")
+                .args(["diff", "--quiet", "HEAD", "--"])
+                .status()?;
+            let added = Command::new("git")
+                .args([
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    "*.rb",
+                    "*.erb",
+                    "Gemfile*",
+                    "config/",
+                ])
+                .output()?;
+            ensure!(
+                tracked.success() && added.status.success() && added.stdout.is_empty(),
+                "External coverage requires a clean tracked checkout with no untracked Ruby, ERB or configuration files"
+            );
             let meta = &mut report.meta;
             if meta.command_names.is_empty() {
                 meta.command_names = meta.command_name.split(", ").map(str::to_owned).collect();
@@ -148,6 +168,13 @@ impl Coverage {
                     meta.command_names.len() == 1,
                     "Collated coverage requires --coverage-manifest"
                 );
+                if let Some(name) = meta.command_names.first() {
+                    report.runner = match name.to_lowercase().as_str() {
+                        "minitest" => Some("minitest".into()),
+                        "rspec" => Some("rspec".into()),
+                        _ => None,
+                    };
+                }
             }
         } else {
             let branches = path.with_file_name("branches.json");

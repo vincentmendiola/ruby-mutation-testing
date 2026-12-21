@@ -308,7 +308,15 @@ impl Catalog<'_, '_> {
         // nested array the line hit can belong solely to a deferred lambda.
         let array_entry = self
             .parents
-            .rsplit(|n| matches!(n, Node::StatementsNode { .. }))
+            .rsplit(|n| {
+                matches!(
+                    n,
+                    Node::StatementsNode { .. }
+                        | Node::LambdaNode { .. }
+                        | Node::BlockNode { .. }
+                        | Node::DefNode { .. }
+                )
+            })
             .next()
             .and_then(|nodes| nodes.first())
             .and_then(|n| n.as_array_node())

@@ -2,6 +2,7 @@ Gem::Specification.new do |spec|
   spec.name = "ruby-mutation-testing"
   spec.version = File.read("Cargo.toml").match(/^version = "([^"]+)"/)[1]
   spec.authors = ["yknx4"]
+  spec.license = "LicenseRef-MITNC-1.0"
   spec.summary = "Mutation testing for Ruby and Rails with Minitest and RSpec"
   spec.homepage = "https://github.com/yknx4/ruby-mutation-testing"
   spec.required_ruby_version = ">= 4.0"

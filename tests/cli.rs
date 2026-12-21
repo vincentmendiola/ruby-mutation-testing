@@ -1065,6 +1065,11 @@ fn rspec_mutation_suite_failure_stays_out_of_reports() -> Result<()> {
 }
 
 fn check_private_suite_failure(message: &str) -> Result<()> {
+    check_formatter_failure(message, "raise")?;
+    check_formatter_failure(message, "abort")
+}
+
+fn check_formatter_failure(message: &str, action: &str) -> Result<()> {
     let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
     let root = dir.path();
     fs::write(
@@ -1082,7 +1087,7 @@ end
 if ENV["RMT_ACTIVE"]
   formatter = Object.new
   def formatter.message(*)
-    raise "private formatter error" if RSpec.world.non_example_failure
+    {action} "private formatter error" if RSpec.world.non_example_failure
   end
   RSpec.configuration.reporter.register_listener(formatter, :message)
 end

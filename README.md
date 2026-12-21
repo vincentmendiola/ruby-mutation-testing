@@ -114,7 +114,7 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
-PRs run Rust and Ruby tests on Linux and Apple Silicon, plus strict RuboCop, rustfmt and Clippy. Linux reuses the test executable to mutation-test the project’s Ruby code. CI caches Cargo dependencies and installed gems.
+PRs run Rust and Ruby tests on Linux, plus strict RuboCop, rustfmt and Clippy. Pushes to `main` also run the tests on Apple Silicon. Linux reuses the test executable to mutation-test the project’s Ruby code. CI caches Cargo dependencies and installed gems.
 
 Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If either runner’s median reaches 120 seconds, CI opens a [benchmark issue](https://github.com/yknx4/ruby-mutation-testing/labels/benchmark) or adds the measurements to the open one. Close the issue after verifying the fix. Open issues labeled `benchmark` block RubyGems publication. Tags and release dispatches skip the benchmark.
 

@@ -1,0 +1,145 @@
+# frozen_string_literal: true
+
+require "json"
+require "pathname"
+
+module RubyMutationTesting
+  class BranchFormatter
+    def format(result)
+      files = {}
+      result.original_result.each do |path, counts|
+        next unless path.start_with?(SimpleCov.root + "/")
+
+        branches = counts[:branches] || counts["branches"]
+        next unless branches
+
+        files[path.delete_prefix(SimpleCov.root + "/")] = branches.filter_map do |key, arms|
+          type, _, line, column = SimpleCov::SourceFile::RubyDataParser.call(key)
+          { line:, column:, hits: arms.values.sum } if type == :if
+        end
+      end
+      File.write(File.join(SimpleCov.coverage_path, "branches.json"), JSON.generate(files))
+    end
+  end
+
+  class Runner
+    def initialize(request)
+      @request = request
+      @results = []
+      @output = request.fetch("output")
+      @root = Pathname.pwd
+    end
+
+    def run
+      ENV["RAILS_ENV"] = ENV["RACK_ENV"] = "test"
+      ENV["MT_CPU"] = ENV["PARALLEL_WORKERS"] = "1"
+      ENV["RMT_WORKER"] = @request.fetch("worker", 0).to_s
+      $LOAD_PATH.unshift(*%w[lib test spec].map { |dir| File.expand_path(dir) })
+
+      case @request.fetch("runner")
+      when "minitest" then require "minitest"
+      when "rspec" then require "rspec/core"
+      else raise "Expected minitest or rspec"
+      end
+      # SimpleCov installs its RSpec around hook only when RSpec is already loaded.
+      start_coverage if @request["coverage_dir"]
+      @request["preload"] ? preload : execute
+    rescue StandardError, ScriptError => e
+      write(error: e.full_message)
+      exit 1
+    end
+
+    def start_coverage
+      require "simplecov"
+      request = @request
+      SimpleCov.start do
+        coverage_path request.fetch("coverage_dir")
+        merging false
+        track_tests
+        cover_views if request["rails"]
+        enable_coverage :branch if request["branches"]
+        formats :json
+        formatters [SimpleCov::Formatter::JSONFormatter, BranchFormatter] if request["branches"]
+      end
+    end
+
+    def execute
+      files = @request.fetch("files")
+      raise "No test files" if files.empty?
+      tests = @request.fetch("tests", [])
+      case @request["runner"]
+      when "minitest"
+        require_relative "minitest_adapter"
+        MinitestAdapter.new(self).run(files, tests, @request["bail"])
+      when "rspec"
+        require_relative "rspec_adapter"
+        RSpecAdapter.new(self).run(files, tests, @request["bail"])
+        finish
+      end
+    end
+
+    def record(id, name, file, line, status, seconds, message)
+      path = Pathname(file).expand_path.relative_path_from(@root).to_s
+      @results << { id:, name:, file: path, line:, status:, duration_ms: (seconds * 1000).round,
+                    message: message&.scrub }.compact
+    end
+
+    def finish
+      ids = @results.map { |test| test[:id] }
+      raise "No tests executed" if ids.empty?
+      raise "Duplicate test IDs" if ids.uniq.size != ids.size
+      expected = @request.fetch("tests", [])
+      unless expected.empty?
+        raise "Unexpected tests: #{ids - expected}" unless (ids - expected).empty?
+        if !(expected - ids).empty? && !(@request["bail"] && failed?)
+          raise "Missing tests: #{expected - ids}"
+        end
+      end
+      write
+    end
+
+    def failed?
+      @results.any? { |test| test[:status] == "failed" }
+    end
+
+    def output_written? = @written
+
+    def write(**extra)
+      File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
+      File.rename("#{@output}.tmp", @output)
+      @written = true
+    end
+
+    def preload
+      raise "Preloading requires Linux" unless RUBY_PLATFORM.include?("linux")
+      raise "Generate coverage in a fresh process" if @request["coverage_dir"]
+      ENV.delete("RMT_ACTIVE")
+      require File.expand_path("config/environment") if @request["rails"]
+      ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
+      raise "Unsafe preload: background threads present" if Thread.list.size > 1
+
+      File.write("#{@output}.ready", "")
+      STDIN.each_line do |line|
+        job = JSON.parse(line)
+        output = job.fetch("output")
+        pid = fork do
+          STDIN.reopen(File::NULL)
+          ENV["RMT_ACTIVE"] = job.fetch("active")
+          @request.merge!(job)
+          @output = output
+          execute
+        rescue StandardError, ScriptError => e
+          write(error: e.full_message)
+          exit 1
+        end
+        _, status = Process.wait2(pid)
+        unless status.success? && File.file?(output)
+          File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}")) unless File.file?(output)
+        end
+        File.write("#{output}.done", "")
+      end
+    end
+  end
+end
+
+RubyMutationTesting::Runner.new(JSON.parse(File.read(ARGV.shift))).run

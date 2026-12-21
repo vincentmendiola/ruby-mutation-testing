@@ -308,6 +308,56 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
 }
 
 #[test]
+fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let first = repo.path().join("first");
+    let second = repo.path().join("second");
+    for root in [&first, &second] {
+        let dir = project(CODE, "test/age_test.rb", MINI)?;
+        fs::rename(dir.path(), root)?;
+        fs::write(root.join("Gemfile.ci"), "")?;
+    }
+    init_project(repo.path())?;
+    let shard = |root: &Path, number: &str| -> Result<()> {
+        let out = cli(root)?
+            .env("BUNDLE_GEMFILE", root.canonicalize()?.join("Gemfile.ci"))
+            .args([
+                "run",
+                "--coverage",
+                "off",
+                "--shard",
+                number,
+                "--reporters",
+                "json",
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    shard(&first, "1/2")?;
+    shard(&second, "2/2")?;
+    let other = second.join(REPORT);
+    let merge = [
+        "merge",
+        REPORT,
+        other.to_str().unwrap(),
+        "--reporters",
+        "clear-text",
+    ];
+    run(&first, &merge)?;
+    git(
+        repo.path(),
+        &["commit", "--allow-empty", "-qm", "test: change only HEAD"],
+    )?;
+    shard(&second, "2/2")?;
+    rejects(&first, &merge, "Mixed shard inputs")
+}
+
+#[test]
 fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
     // Only MethodBody mutates here. Returning nil still passes the negative case.
     let dir = project(

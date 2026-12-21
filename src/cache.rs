@@ -106,7 +106,15 @@ pub(crate) fn project_inputs(
         "RACK_ENV",
     ] {
         if let Ok(value) = std::env::var(name) {
-            update(&mut h, name, value.as_bytes())
+            if sidecar.is_none()
+                && name == "BUNDLE_GEMFILE"
+                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
+                && p.files.iter().any(|file| Path::new(file) == local)
+            {
+                update(&mut h, name, local.as_os_str().as_encoded_bytes());
+            } else {
+                update(&mut h, name, value.as_bytes())
+            }
         }
     }
     let tests: HashSet<_> = p.tests.iter().collect();

@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
-    path::Path,
     process::Command,
 };
 
@@ -63,7 +62,10 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
         o.max_worker_reuse
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
-    if Path::new(".git").exists() {
+    if env::current_dir()?
+        .ancestors()
+        .any(|dir| dir.join(".git").exists())
+    {
         let head = Command::new("git")
             .args(["rev-parse", "--verify", "HEAD"])
             .output()?;

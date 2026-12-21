@@ -182,7 +182,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let mut worker = Worker::new(o, &workspace.root, 0)?;
     let checks = prepare(o, &mut worker).await?;
     let limit = o.baseline_timeout.saturating_mul(1000);
-    let mut request = json!({"bail":false});
+    // Both probes still measure startup and branches. Only a local baseline
+    // needs to collect the per-test map used for selection.
+    let track_tests = imported.is_none();
+    let mut request = json!({"bail":false, "track_tests":track_tests});
     let mut files = if let Some(c) = &imported {
         narrow(project, c, &mut worker, o, &mut request, limit).await?
     } else {
@@ -332,7 +335,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             outcomes(&tests) == outcomes(&probe),
             "Instrumented baseline ran different tests"
         );
-        let branches = Coverage::load(branch_dir.path(), per_test, false, None)?;
+        let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
         let boot = Startup::load(branch_dir.path())?;
         for (i, line, col) in markers {
             let site = &mut project.sites[i];

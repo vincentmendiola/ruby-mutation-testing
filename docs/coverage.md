@@ -39,7 +39,7 @@ The CLI starts each preloader in a private process group as a Linux child subrea
 
 ## Boot-time coverage
 
-Immediately before the first Minitest test or RSpec example, the runner snapshots SimpleCov's active counters without resetting them. The local `startup.json` records positive line numbers and entered branches by source path. This lets the engine distinguish a method called during boot and again by tests from one called only by tests. Imported CI reports still need a local baseline because the public per-test maps alone cannot distinguish those cases.
+Immediately before the first Minitest test or RSpec example, the runner snapshots SimpleCov's active counters without resetting them. The local `startup.json` records positive line numbers and entered branches by source path. This lets the engine distinguish a method called during boot and again by tests from one called only by tests. With `--coverage-file`, the original and instrumented baselines reuse the imported test map. Both runs still collect startup and branch counters and must agree on test IDs and outcomes. Neither takes per-example coverage snapshots. Without an import, the runner collects the test map locally.
 
 ## Shared RSpec examples
 

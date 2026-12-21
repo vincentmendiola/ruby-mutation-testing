@@ -421,6 +421,104 @@ fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
     rejects(root, &["run", "--shard", "1/2"], "File escapes project")
 }
 
+fn write_rspec_coverage(root: &Path) -> Result<()> {
+    let output = command(root, "ruby")?.args([
+        "-Ilib", "-rrspec/core", "-rsimplecov", "-e",
+        "SimpleCov.start { track_tests; formats :json; merging false }; exit RSpec::Core::Runner.run(['spec'])"
+    ]).output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_contexts_skip_tracking_in_both_probes_without_changing_results() -> Result<()> {
+    let dir = project(
+        &format!("def next_age(age)\n  age + 1\nend\nAT_BOOT = next_age(17)\n{CODE}"),
+        "spec/age_spec.rb",
+        r#"require "age"
+if ENV["TRACKERS"] && defined?(SimpleCov)
+  File.open(ENV.fetch("TRACKERS"), "a") { |f| f.puts !SimpleCov.test_tracker.nil? }
+end
+RSpec.describe "age" do
+  32.times do |i|
+    it(i.to_s) do
+      expect(next_age(17)).to eq(AT_BOOT)
+      expect(adult?(false, 18)).to be(false)
+    end
+  end
+  it("unrelated") { expect(1).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+
+    let collect = |extra: &[&str]| -> Result<(Value, String)> {
+        let log = tempfile::NamedTempFile::new()?;
+        let output = cli(root)?
+            .env("TRACKERS", log.path())
+            .args([
+                "run",
+                "--mutate",
+                "lib/age.rb:2,lib/age.rb:6",
+                "--static",
+                "ignore",
+                "--reporters",
+                "json",
+            ])
+            .args(extra)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+        Ok((report, fs::read_to_string(log.path())?))
+    };
+    let (local, tracked) = collect(&[])?;
+    let (imported, probes) = collect(&["--coverage-file", "coverage/coverage.json"])?;
+    assert_eq!(tracked, "true\ntrue\n");
+    let selected = imported["testFiles"]["spec/age_spec.rb"]["tests"]
+        .as_array()
+        .unwrap();
+    assert_eq!(selected.len(), 32);
+    assert!(
+        selected
+            .iter()
+            .all(|t| !t["name"].as_str().unwrap().contains("unrelated"))
+    );
+    let expected = local["files"][SOURCE]["mutants"].as_array().unwrap();
+    let actual = imported["files"][SOURCE]["mutants"].as_array().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        for field in ["id", "coveredBy", "status", "static"] {
+            assert_eq!(a[field], b[field], "{field} for {a}");
+        }
+    }
+    assert!(
+        actual
+            .iter()
+            .any(|m| m["static"] == true && m["status"] == "Ignored")
+    );
+    assert!(
+        actual
+            .iter()
+            .any(|m| m["replacement"] == ">" && m["status"] == "NoCoverage")
+    );
+    assert!(
+        actual.iter().any(|m| m["status"] == "Killed"
+            && m["coveredBy"].as_array().is_some_and(|ids| ids.len() == 32))
+    );
+    assert_eq!(probes, "false\nfalse\n");
+    Ok(())
+}
+
 #[test]
 fn counterless_array_elements_use_the_expression_in_local_and_imported_coverage() -> Result<()> {
     let dir = project(
@@ -454,15 +552,7 @@ end
     ] {
         ensure!(command(root, "git")?.args(args).status()?.success());
     }
-    let result = command(root, "ruby")?.args([
-        "-Ilib", "-rrspec/core", "-rsimplecov", "-e",
-        "SimpleCov.start { track_tests; formats :json; merging false }; exit RSpec::Core::Runner.run(['spec/price_spec.rb'])"
-    ]).output()?;
-    ensure!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    write_rspec_coverage(root)?;
     let file = "coverage/coverage.json";
     let mut data: Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
     let args = ["--mutate", "lib/age.rb:4:10-4:10", "--static", "ignore"];
@@ -1665,10 +1755,7 @@ end
     ] {
         ensure!(command(root, "git")?.args(args).status()?.success());
     }
-    ensure!(command(root, "ruby")?.args([
-        "-Ilib", "-rrspec/core", "-rsimplecov", "-e",
-        "SimpleCov.start { track_tests; formats :json; merging false }; exit RSpec::Core::Runner.run(['spec'])"
-    ]).output()?.status.success());
+    write_rspec_coverage(root)?;
     let file = "coverage/coverage.json";
     let import = ["--coverage-file", file];
     for extra in [&[][..], &import[..]] {

@@ -206,7 +206,7 @@ module RubyMutationTesting
         coverage_path request.fetch("coverage_dir")
         merging false
         parallel_tests false
-        track_tests
+        track_tests request.fetch("track_tests", true)
         cover_views if request["rails"]
         enable_coverage :branch if request["branches"]
         formats :json

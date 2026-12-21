@@ -516,12 +516,18 @@ fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
         root.join("vendor/bundle/gem.rb"),
         "raise ArgumentError, 'missing setup'",
     )?;
-    fs::write(root.join("spec/spec_helper.rb"), "abort 'missing setup'")?;
-    rejects(
-        root,
-        &["run"],
-        "spec/spec_helper.rb:1: SystemExit: missing setup",
-    )?;
+    for helper in [
+        "abort 'missing setup'",
+        "RSpec.configure { |c| c.before(:suite) { abort 'missing setup' } }",
+        "RSpec.configure { |c| c.after(:suite) { abort 'missing setup' } }",
+    ] {
+        fs::write(root.join("spec/spec_helper.rb"), helper)?;
+        rejects(
+            root,
+            &["run"],
+            "spec/spec_helper.rb:1: SystemExit: missing setup",
+        )?;
+    }
     for (failure, options) in [
         (
             "Dir.chdir('lib'); require_relative '../vendor/bundle/gem'",

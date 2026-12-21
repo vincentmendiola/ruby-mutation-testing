@@ -14,8 +14,21 @@ module RubyMutationTesting
       end
     end
 
+    # RSpec excludes SystemExit from its suite hook exception handler.
+    module SuiteExit
+      private
+
+      def run_suite_hooks(description, ...)
+        super
+      rescue SystemExit => e
+        reporter.notify_non_example_exception(e, description)
+        raise
+      end
+    end
+
     def initialize(runner)
       @runner = runner
+      RSpec.configuration.singleton_class.prepend(SuiteExit)
       @root = "#{Dir.pwd}/"
     end
 

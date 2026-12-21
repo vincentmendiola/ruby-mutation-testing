@@ -185,7 +185,7 @@ fn incremental_run_reuses_exact_results_and_invalidates_edited_tests() -> Result
 }
 
 #[test]
-fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
+fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     let source = format!("{CODE}\ndef unrelated = true\n");
     let dir = project(&source, "test/age_test.rb", MINI)?;
     let root = dir.path();
@@ -221,6 +221,18 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         .as_array()
         .context("Expected PR edits")?;
     assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+    let out = run(
+        root,
+        &["discover", "--pr", "HEAD^", "--diff-scope", "files"],
+    )?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(
+        report["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["location"]["start"]["line"] == 5)
+    );
     fs::write(root.join(SOURCE), &source)?;
     rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
     let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
@@ -247,6 +259,12 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         let report: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(report["files"], serde_json::json!({}));
     }
+    let out = run(
+        root,
+        &["discover", "--pr", "HEAD^", "--diff-scope", "files"],
+    )?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(report["files"][moved].is_object());
     fs::write(root.join(moved), source.replace("18", "17"))?;
     fs::write(
         root.join("test/age_test.rb"),
@@ -275,6 +293,33 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
     let out = run(root, &["discover", "--pr", "HEAD^"])?;
     let report: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(report["files"], serde_json::json!({}));
+
+    fs::write(
+        root.join("scope.json"),
+        r#"{"pr":"HEAD^","diff_scope":"files","mutate":["lib/**/*.rb","!lib/excluded.rb"]}"#,
+    )?;
+    fs::write(root.join("lib/new.rb"), CODE)?;
+    fs::write(root.join("lib/excluded.rb"), "def (")?;
+    fs::write(root.join("outside.rb"), CODE)?;
+    git(&["add", "lib", "outside.rb"])?;
+    git(&["commit", "-qm", "feat: add sources"])?;
+    let out = run(root, &["discover", "--config", "scope.json"])?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["files"].as_object().unwrap().len(), 1);
+    assert!(report["files"]["lib/new.rb"].is_object());
+    fs::create_dir(root.join("spec"))?;
+    fs::write(root.join("spec/age_spec.rb"), SPEC)?;
+    rejects(
+        root,
+        &["discover", "--config", "scope.json"],
+        "Both Minitest and RSpec",
+    )?;
+    git(&["rm", "lib/new.rb"])?;
+    git(&["commit", "-qm", "chore: remove source"])?;
+    run(
+        root,
+        &["run", "--config", "scope.json", "--threshold", "100"],
+    )?;
     Ok(())
 }
 

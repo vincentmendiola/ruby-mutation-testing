@@ -440,3 +440,77 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn both_runners_match_fresh_verdicts_after_incremental_edits() -> Result<()> {
+    for (file, tests) in [("test/age_test.rb", MINI), ("spec/age_spec.rb", SPEC)] {
+        let log = tempfile::NamedTempFile::new()?;
+        let source = "require 'limit'\ndef adult?(_, age)\n  age >= LIMIT\nend\n";
+        let tests = format!(
+            "require_relative 'helper'\n{}",
+            tests.replace("true, 18", "true, sample_age")
+        );
+        let dir = project(source, file, &tests)?;
+        let root = dir.path();
+        let helper = Path::new(file).with_file_name("helper.rb");
+        let sample = |age| {
+            format!(
+                "def sample_age\n  File.write({:?}, 'x', mode: 'a') if ENV['RMT_ACTIVE']\n  {age}\nend\n",
+                log.path()
+            )
+        };
+        fs::write(root.join(&helper), sample(18))?;
+        let dependency = "lib/limit.rb";
+        let args = [
+            "--mutate",
+            "lib/age.rb:3",
+            "--exclude",
+            "MethodBody,ConditionalExpression",
+        ];
+        let comparisons = |flags: &[&str]| -> Result<Vec<Value>> {
+            let mut records = mutants(root, &[&args[..], flags].concat())?;
+            records.retain(|m| m["status"] != "Ignored");
+            assert_eq!(records.len(), 2);
+            Ok(records)
+        };
+        let mut last = Vec::new();
+        for (path, contents, expected) in [
+            (dependency, "LIMIT = 18\n".into(), "Killed"),
+            (helper.to_str().unwrap(), sample(19), "Survived"),
+            (
+                file,
+                tests.replace("sample_age", "sample_age - 1"),
+                "Killed",
+            ),
+            (dependency, "LIMIT = 17\nOTHER = 18\n".into(), "Survived"),
+            (SOURCE, source.replace(">= LIMIT", ">= OTHER"), "Killed"),
+        ] {
+            fs::write(root.join(path), contents)?;
+            let actual = comparisons(&["--incremental"])?;
+            let fresh = comparisons(&["--preload", "off"])?;
+            assert!(actual.iter().all(|m| m["reused"] != true));
+            for (a, b) in actual.iter().zip(&fresh) {
+                assert_eq!(a["id"], b["id"]);
+                assert_eq!(a["status"], b["status"], "{file} after {path}");
+            }
+            assert!(
+                actual
+                    .iter()
+                    .any(|m| m["replacement"] == ">" && m["status"] == expected),
+                "{file} after {path}: {actual:?}"
+            );
+            last = fresh;
+        }
+        let count = log.as_file().metadata()?.len();
+        assert!(count > 0);
+        let repeat = comparisons(&["--incremental"])?;
+        assert_eq!(repeat.len(), last.len());
+        for (cached, fresh) in repeat.iter().zip(last) {
+            assert_eq!(cached["reused"], true);
+            assert_eq!(cached["id"], fresh["id"]);
+            assert_eq!(cached["status"], fresh["status"]);
+        }
+        assert_eq!(log.as_file().metadata()?.len(), count);
+    }
+    Ok(())
+}

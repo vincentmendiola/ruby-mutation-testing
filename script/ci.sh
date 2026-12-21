@@ -16,6 +16,7 @@ if [ -f /etc/debian_version ] && ! command -v cargo >/dev/null; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
+gem install --no-document activerecord:8.1.4.1 sqlite3:2.10.2
 cargo test --locked
 for file in test/runner*.rb; do ruby "$file"; done
 cargo build --locked --release

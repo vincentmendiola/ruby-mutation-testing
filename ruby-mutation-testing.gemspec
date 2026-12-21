@@ -20,5 +20,5 @@ Gem::Specification.new do |spec|
                   end
   spec.bindir = "exe"
   spec.executables = [spec.name]
-  spec.files = Dir["lib/**/*.rb", "README.md", "LICENSE*"] + ["target/release/#{spec.name}"]
+  spec.files = Dir["lib/**/*.rb", "README.md", "docs/*.md", "LICENSE*"] + ["target/release/#{spec.name}"]
 end

@@ -31,11 +31,7 @@ def fixture(runner, survive)
     20.times do |i|
       source.puts <<~CODE
         def self.check_#{i}(flag)
-          if flag
-            true
-          else
-            false
-          end
+          flag ? true : false
         end
       CODE
     end

@@ -44,10 +44,11 @@ module RubyMutationTesting
 
   # Rails can choose a named URL or an explicit database.yml URL over DATABASE_URL.
   # Validate the resolved connection before Active Record creates the pool.
-  WorkerDatabase = Data.define(:url) do
+  WorkerDatabase = Data.define(:urls) do
     def start(_name, _id, payload)
-      expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
       actual = payload.fetch(:config)
+      url = urls.is_a?(Hash) ? named_url(actual) : urls
+      expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
       endpoint = %i[adapter database host hostaddr port socket service]
       return if actual.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
 
@@ -55,6 +56,15 @@ module RubyMutationTesting
     end
 
     def finish(*) = nil
+
+    private
+
+    # The notification carries the original configuration hash but omits its name.
+    def named_url(actual)
+      configs = ActiveRecord::Base.configurations.configs_for(env_name: "test", include_hidden: true)
+      config = configs.find { it.configuration_hash.equal?(actual) }
+      urls.fetch(config&.name) { raise "Missing worker database template for #{config&.name || "unknown connection"}" }
+    end
   end
 
   # The Rust supervisor starts this process as a Linux child subreaper.
@@ -269,6 +279,13 @@ module RubyMutationTesting
       url = ENV["RMT_DATABASE_URL"]&.sub("{worker}", ENV.fetch("RMT_WORKER")) || ENV.fetch("DATABASE_URL", nil)
       return unless url
 
+      names = @request.fetch("database_names", [])
+      if names.size > 1
+        url = names.to_h do |name|
+          key = name == "primary" ? "RMT_DATABASE_URL" : "RMT_#{name.upcase}_DATABASE_URL"
+          [name, ENV.fetch(key).sub("{worker}", ENV.fetch("RMT_WORKER"))]
+        end
+      end
       require "active_support"
       require "active_support/notifications"
       ActiveSupport::Notifications.subscribe("!connection.active_record", WorkerDatabase.new(url))

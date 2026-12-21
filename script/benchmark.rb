@@ -69,17 +69,29 @@ def fixture(runner, survive)
   end
 end
 
+def commit_workload
+  source = "app/models/subject.rb"
+  current = File.read(source)
+  system("git", "init", "-q", exception: true)
+  git = %w[git -c user.name=CI -c user.email=ci@example.invalid -c commit.gpgsign=false commit -qm]
+  File.write(source, current.gsub("flag ? true : false", "!!flag"))
+  system("git", "add", ".", exception: true)
+  system(*git, "test: generate benchmark", exception: true)
+  File.write(source, current)
+  system(*git, "refactor: expand predicates", "--", source, exception: true)
+end
+
 def generate_coverage(runner, survive)
   files = fixture(runner, survive)
   system("bundle", "install", "--local", exception: true)
-  system("git", "init", "-q", exception: true)
-  system("git", "add", ".", exception: true)
-  system("git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
-         "-c", "commit.gpgsign=false", "commit", "-qm", "test: generate benchmark", exception: true,)
+  commit_workload
   adapter = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
-  request = { runner:, files:, rails: true, branches: true, coverage_dir: "coverage", output: "baseline.json" }
+  request = { runner:, files:, rails: true, coverage_dir: "coverage", output: "baseline.json" }
   File.write("request.json", JSON.generate(request))
-  system("bundle", "exec", "ruby", adapter, "request.json", out: File::NULL, exception: true)
+  # The imported report needs line counts and test attribution. Avoid copying
+  # framework counters for each test. The application model is lazy-loaded.
+  system({ "RAILS_ENV" => "test" }, "bundle", "exec", "ruby", "-r./config/environment", adapter,
+         "request.json", out: File::NULL, exception: true,)
   tests = JSON.parse(File.read("baseline.json")).fetch("tests")
   abort "Invalid baseline" unless tests.size == 50_000 && tests.all? { it["status"] == "passed" }
 end
@@ -91,7 +103,7 @@ def verify_outcomes(mutants, expected)
 end
 
 def measure(runner, survive)
-  generate_coverage(runner, survive)
+  preload = RUBY_PLATFORM.include?("linux") ? "required" : "off"
   cli = "ruby-mutation-testing"
   source = "app/models/subject.rb"
   glob = runner == "minitest" ? "test/**/*_test.rb" : "spec/**/*_spec.rb"
@@ -100,8 +112,8 @@ def measure(runner, survive)
     FileUtils.rm_f(report)
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     system(cli, "run", "--runner", runner, "--coverage-file", File.realpath("coverage/coverage.json"),
-           "--tests", glob, "--mutate", source, "--static", "ignore", "--concurrency", "4",
-           "--reporters", "json", "--preload", "auto", exception: true,)
+           "--tests", glob, "--pr", "HEAD^", "--static", "ignore", "--concurrency", "4",
+           "--reporters", "json", "--preload", preload, exception: true,)
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
     mutants = JSON.parse(File.read(report)).fetch("files").fetch(source).fetch("mutants")
     verify_outcomes(mutants, survive ? "Survived" : "Killed")
@@ -112,10 +124,16 @@ end
 
 results = {}
 %w[minitest rspec].each do |runner|
-  results[runner] = {}
+  results[runner] = { "workers" => 4, "suite_size" => 50_000, "selected_tests" => 30, "mutants" => 100,
+                      "coverage_seconds" => [], }
   [false, true].each do |survive|
     Dir.mktmpdir("rmt-benchmark") do |root|
-      times = Dir.chdir(root) { measure(runner, survive) }
+      times = Dir.chdir(root) do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        generate_coverage(runner, survive)
+        results[runner]["coverage_seconds"] << (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+        measure(runner, survive)
+      end
       results[runner][survive ? "all_survive" : "seconds"] = times
     end
   end

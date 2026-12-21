@@ -166,6 +166,111 @@ fn details(m: &Value) -> String {
     )
 }
 
+fn label(n: Option<f64>) -> String {
+    n.map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}%"))
+}
+
+fn html_report(report: &Value, title: &str) -> String {
+    let mut page = format!(
+        r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>
+body{{font:1rem/1.6 system-ui;margin:4% auto;max-width:70rem;padding:1rem;color:#172638;overflow-wrap:anywhere}}
+a{{color:#124f94}}a:focus-visible,summary:focus-visible{{outline:3px solid #924800;outline-offset:3px}}
+table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:.4em;border-bottom:1px solid #ccc}}
+summary{{cursor:pointer;font-weight:bold}}details{{padding:.6rem;border-bottom:1px solid #ccc}}
+pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5fa;padding:1em}}
+pre span{{display:block}}:target{{background:#fff1a8;scroll-margin-top:4rem}}
+</style><main><h1 id="scores">{title}</h1>
+<table><caption>Scores by file</caption><thead><tr><th scope="col">File</th><th scope="col">Score</th><th scope="col">Mutants</th></tr></thead><tbody>"##
+    );
+    let mut tests = std::collections::HashMap::new();
+    let mut index = String::new();
+    for (path, file) in report["testFiles"].as_object().into_iter().flatten() {
+        for test in file["tests"].as_array().into_iter().flatten() {
+            let Some(id) = test["id"].as_str() else {
+                continue;
+            };
+            let n = tests.len();
+            tests.insert(id, n);
+            let name = html_escape(test["name"].as_str().unwrap_or(id));
+            let line = test["location"]["start"]["line"]
+                .as_u64()
+                .map_or(String::new(), |l| format!(":{l}"));
+            index.push_str(&format!(
+                "<li id=\"test-{n}\" tabindex=\"-1\"><strong>{name}</strong> · {}{line} · {}</li>",
+                html_escape(path),
+                html_escape(id)
+            ));
+        }
+    }
+    let mut sections = String::new();
+    for (n, (path, file)) in report["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let items = mutants(file);
+        let path = html_escape(path);
+        page.push_str(&format!(r##"<tr><th scope="row"><a href="#file-{n}">{path}</a></th><td>{}</td><td>{}</td></tr>"##,label(percentage(items.iter())),items.len()));
+        sections.push_str(&format!(r##"<section><h2 id="file-{n}" tabindex="-1">{path}</h2><a href="#scores">Back to scores</a>"##));
+        for m in items {
+            sections.push_str(&format!(
+                "<details><summary>{}</summary>",
+                html_escape(&details(m))
+            ));
+            if let Some(line) = m["location"]["start"]["line"].as_u64() {
+                sections.push_str(&format!(
+                    r##"<a href="#source-{n}-{line}">View source line {line}</a>"##
+                ));
+            }
+            for (key, heading) in [("coveredBy", "Covered by"), ("killedBy", "Killed by")] {
+                let Some(ids) = m[key].as_array() else {
+                    continue;
+                };
+                sections.push_str(&format!("<p>{heading} ({})</p>", ids.len()));
+                if ids.is_empty() {
+                    continue;
+                }
+                sections.push_str("<ul>");
+                for id in ids.iter().filter_map(Value::as_str) {
+                    let text = html_escape(id);
+                    if let Some(i) = tests.get(id) {
+                        sections.push_str(&format!(r##"<li><a href="#test-{i}">{text}</a></li>"##));
+                    } else {
+                        sections.push_str(&format!("<li>{text}</li>"));
+                    }
+                }
+                sections.push_str("</ul>");
+            }
+            sections.push_str("</details>");
+        }
+        sections.push_str("<h3>Source</h3><pre>");
+        for (i, line) in file["source"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .enumerate()
+        {
+            let l = i + 1;
+            sections.push_str(&format!(
+                r#"<span id="source-{n}-{l}" tabindex="-1">{l:4}  {}</span>"#,
+                html_escape(line)
+            ));
+        }
+        sections.push_str("</pre></section>");
+    }
+    page.push_str("</tbody></table>");
+    page.push_str(&sections);
+    if !tests.is_empty() {
+        page.push_str("<h2>Tests</h2><ol>");
+        page.push_str(&index);
+        page.push_str("</ol>");
+    }
+    page.push_str(r##"<a href="#scores">Back to scores</a></main></html>"##);
+    page
+}
+
 pub fn finish(o: &Options, report: &Value) -> Result<bool> {
     let files = report["files"]
         .as_object()
@@ -190,75 +295,45 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
     let text = o.reporter("clear-text") && !o.quiet;
     let html = o.reporter("html");
     if text || html {
-        let label = |n: Option<f64>| n.map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}%"));
         let title = format!("Mutation score {} · {count} mutants", label(value));
-        let mut page = format!(
-            r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><style>body{{font:1rem/1.6 system-ui;margin:4% auto;max-width:70rem;padding:1rem;color:#172638}}summary{{cursor:pointer;font-weight:bold}}details{{padding:1rem;border-bottom:1px solid #ccc}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5fa;padding:1em}}</style><h1>{title}</h1>"#
-        );
-        for (path, file) in files {
-            let items = mutants(file);
-            let pct = percentage(items.iter());
-            if text && !(o.skip_full && pct == Some(100.)) {
-                if !o.hide_score_table {
-                    println!(
-                        "{:>7}  {}  {}",
-                        label(pct),
-                        items.len(),
-                        path.escape_default()
-                    );
-                }
-                if !o.hide_mutants {
-                    for m in items {
-                        if !o.verbose
-                            && matches!(
-                                m["status"].as_str(),
-                                Some("Killed" | "Timeout" | "Ignored")
-                            )
-                        {
-                            continue;
-                        }
-                        println!("  {}:{}", path.escape_default(), details(m).escape_debug());
-                        if !o.hide_tests && o.log_tests {
-                            for key in ["coveredBy", "killedBy"] {
-                                if let Some(ids) = m[key].as_array() {
-                                    println!(
-                                        "    {key}: {}",
-                                        json!(&ids[..ids.len().min(o.max_tests_to_log)])
-                                    );
+        if text {
+            for (path, file) in files {
+                let items = mutants(file);
+                let pct = percentage(items.iter());
+                if !(o.skip_full && pct == Some(100.)) {
+                    if !o.hide_score_table {
+                        println!(
+                            "{:>7}  {}  {}",
+                            label(pct),
+                            items.len(),
+                            path.escape_default()
+                        );
+                    }
+                    if !o.hide_mutants {
+                        for m in items {
+                            if !o.verbose
+                                && matches!(
+                                    m["status"].as_str(),
+                                    Some("Killed" | "Timeout" | "Ignored")
+                                )
+                            {
+                                continue;
+                            }
+                            println!("  {}:{}", path.escape_default(), details(m).escape_debug());
+                            if !o.hide_tests && o.log_tests {
+                                for key in ["coveredBy", "killedBy"] {
+                                    if let Some(ids) = m[key].as_array() {
+                                        println!(
+                                            "    {key}: {}",
+                                            json!(&ids[..ids.len().min(o.max_tests_to_log)])
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            if html {
-                page.push_str(&format!(
-                    "<details><summary>{} · {} · {} mutants</summary><ol>",
-                    label(pct),
-                    html_escape(path),
-                    items.len()
-                ));
-                for m in items {
-                    page.push_str(&format!(
-                        "<li><code>{}</code><br>Covered by {} · Killed by {}</li>",
-                        html_escape(&details(m)),
-                        html_escape(&m["coveredBy"].to_string()),
-                        html_escape(&m["killedBy"].to_string())
-                    ));
-                }
-                page.push_str("</ol><pre>");
-                for (line, source) in file["source"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .lines()
-                    .enumerate()
-                {
-                    page.push_str(&format!("{:4}  {}\n", line + 1, html_escape(source)));
-                }
-                page.push_str("</pre></details>");
-            }
-        }
-        if text {
             let color = if value.is_none() {
                 0
             } else if value >= Some(o.high) {
@@ -282,16 +357,22 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
             }
         }
         if html {
-            page.push_str("</html>");
             save(
                 &o.html_file
                     .clone()
                     .unwrap_or_else(|| o.output.join("mutation.html")),
-                page,
+                html_report(report, &title),
             )?;
         }
     }
     if o.reporter("dashboard") {
+        if files
+            .values()
+            .flat_map(mutants)
+            .any(|m| matches!(m["status"].as_str(), Some("RuntimeError" | "Pending")))
+        {
+            return Ok(false);
+        }
         dashboard(o, report, value)?;
     }
     Ok(passed)
@@ -301,6 +382,47 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn html_links_are_generated_from_positions_and_escape_project_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut o = Options::try_parse_from([
+            "rmt",
+            "--reporters",
+            "html",
+            "--quiet",
+            "--threshold",
+            "75",
+        ])?;
+        o.output = temp.path().to_owned();
+        let report = json!({
+            "testFiles":{"test/<example>.rb":{"tests":[{"id":"test<&>","name":"<script>","location":{"start":{"line":8}}}]}},
+            "files":{"<file>.rb":{"source":"<script>\nfoo && bar","mutants":[
+                {"status":"Killed","location":{"start":{"line":2,"column":1}},"killedBy":["test<&>"]},
+                {"status":"Killed"},{"status":"Timeout"},{"status":"Survived"}
+            ]}}
+        });
+        assert!(finish(&o, &report)?);
+        let page = fs::read_to_string(o.output.join("mutation.html"))?;
+        for expected in [
+            "75.00%",
+            "&lt;file&gt;.rb",
+            "foo &amp;&amp; bar",
+            "test/&lt;example&gt;.rb:8",
+            "test&lt;&amp;&gt;",
+            "Survived",
+        ] {
+            assert!(page.contains(expected), "{expected}");
+        }
+        assert!(!page.contains("<script>") && !page.contains("Covered by"));
+        for id in ["file-0", "source-0-2", "test-0"] {
+            assert!(page.contains(&format!("href=\"#{id}\"")));
+            assert!(page.contains(&format!("id=\"{id}\" tabindex=\"-1\"")));
+        }
+        o.threshold = Some(75.01);
+        assert!(!finish(&o, &report)?);
+        Ok(())
+    }
 
     #[test]
     fn threshold_and_reporters_use_the_same_mutants() -> Result<()> {
@@ -342,6 +464,12 @@ mod tests {
                 .join("events/00009-onMutationTestReportReady.json")
                 .exists()
         );
+        o.reporters.push("dashboard".into());
+        for score_only in [false, true] {
+            o.score_only = score_only;
+            assert!(!finish(&o, &report)?);
+        }
+        o.reporters.pop();
         o.threshold = Some(50.01);
         assert!(!finish(&o, &report)?);
         let empty = json!({"files":{"b.rb":{"mutants":[{"status":"Ignored"}]}}});

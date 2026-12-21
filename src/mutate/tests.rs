@@ -306,3 +306,42 @@ fn rails_inheritance_aliases_and_scoped_receivers() {
         "nil",
     );
 }
+
+#[test]
+fn partial_switches_preserve_short_circuit_evidence() -> Result<()> {
+    let source = "def eligible(enabled, age)\n  audit()\n  enabled && age >= 18\nend\n";
+    let edits = generate("age.rb", source, false)?;
+    let list = edits.iter().enumerate().collect::<Vec<_>>();
+    assert!(instrument(source, &list).is_none());
+    let (ruby, placed) = instrument_partial(source, &list).unwrap();
+    let find = |op: &str| edits.iter().position(|m| m.operator == op).unwrap();
+    assert!(!placed.contains(&find("MethodBody")));
+    let comparison = find("EqualityOperator");
+    assert!(placed.contains(&comparison));
+    let marker = format!("::ENV['RMT_ACTIVE'] == '{comparison}'");
+    let col = ruby.lines().nth(2).unwrap().find(&marker).unwrap();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("age.rb");
+    std::fs::write(&file, ruby)?;
+    let out=Command::new("ruby").env_remove("RMT_ACTIVE").args(["-rcoverage","-e",r#"
+        def audit; end
+        file = File.realpath(ARGV[0])
+        Coverage.start(branches: true)
+        load file
+        hits = lambda do
+          branches = Coverage.peek_result.fetch(file).fetch(:branches)
+          key = branches.keys.find { |kind, _, line, col, *| kind == :if && line == 3 && col == ARGV[1].to_i }
+          branches.fetch(key).values.sum
+        end
+        raise if eligible(false, 18) || hits.call != 0
+        raise unless eligible(true, 18) && hits.call == 1
+        ENV["RMT_ACTIVE"] = ARGV[2]
+        raise if eligible(true, 18)
+    "#]).arg(file).arg(col.to_string()).arg(comparison.to_string()).output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}

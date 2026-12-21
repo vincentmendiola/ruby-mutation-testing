@@ -5,13 +5,26 @@ use std::{collections::BTreeMap, fmt::Write};
 /// Only the fallback branch contains nested switches, so nested edits cannot
 /// duplicate one another exponentially.
 pub fn instrument(source: &str, mutations: &[(usize, &Mutation)]) -> Option<String> {
+    let (code, placed) = instrument_partial(source, mutations)?;
+    (placed.len() == mutations.len()).then_some(code)
+}
+
+/// Return only the IDs whose switches are present in the compiled copy.
+/// Sites left out here must always run in a fresh process.
+pub fn instrument_partial(
+    source: &str,
+    mutations: &[(usize, &Mutation)],
+) -> Option<(String, HashSet<usize>)> {
     let parsed = ruby_prism::parse(source.as_bytes());
     if parsed.is_failure() {
         return None;
     }
     let mut sites = Sites::default();
     for &(id, m) in mutations {
-        if m.static_site || m.start >= m.end || source.get(m.start..m.end).is_none() {
+        if m.static_site || m.replacement.contains('\n') || m.replacement == ";" {
+            continue;
+        }
+        if m.start >= m.end || source.get(m.start..m.end).is_none() {
             return None;
         }
         sites.pending.entry(m.start).or_default().push((id, m));
@@ -20,9 +33,10 @@ pub fn instrument(source: &str, mutations: &[(usize, &Mutation)]) -> Option<Stri
     sites
         .groups
         .sort_by_key(|&(a, b, _)| (a, std::cmp::Reverse(b)));
-    if !sites.pending.is_empty() {
+    if sites.groups.is_empty() {
         return None;
     }
+    let mut placed = HashSet::new();
     let mut output = String::new();
     let mut cursor = 0;
     let mut closing = Vec::new();
@@ -42,6 +56,9 @@ pub fn instrument(source: &str, mutations: &[(usize, &Mutation)]) -> Option<Stri
         output.push_str(&source[cursor..start]);
         cursor = start;
         for (id, m) in items {
+            if !placed.insert(id) {
+                return None;
+            }
             let left = &source[start..m.start];
             let right = &source[m.end..end];
             write!(
@@ -60,7 +77,7 @@ pub fn instrument(source: &str, mutations: &[(usize, &Mutation)]) -> Option<Stri
     }
     output.push_str(&source[cursor..]);
     let valid = ruby_prism::parse(output.as_bytes()).is_success();
-    valid.then_some(output)
+    valid.then_some((output, placed))
 }
 
 type Alternatives<'a> = Vec<(usize, &'a Mutation)>;

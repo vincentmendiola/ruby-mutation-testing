@@ -11,7 +11,7 @@ use std::{
 mod instrument;
 mod rails;
 mod rules;
-pub use instrument::instrument;
+pub use instrument::{instrument, instrument_partial};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mutation {

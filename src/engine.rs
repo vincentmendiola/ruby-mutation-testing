@@ -98,6 +98,7 @@ struct Baseline {
     files: Vec<String>,
     timeout_ms: u64,
     switched: HashMap<String, String>,
+    switch_ids: HashSet<usize>,
 }
 
 fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
@@ -185,6 +186,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         }
     }
     let mut switched = HashMap::new();
+    let mut switch_ids = HashSet::new();
     let mut markers = vec![];
     let pattern = regex::Regex::new(r"::ENV\['RMT_ACTIVE'\] == '([0-9]+)'")?;
     for (path, indices) in groups {
@@ -196,15 +198,22 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             .iter()
             .map(|&i| (i, &project.sites[i].edit))
             .collect();
-        let Some(code) = mutate::instrument(source, &edits) else {
+        let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
+        workspace.edit(&path, source, &code)?;
+        // Latest Prism can accept syntax an older target Ruby rejects.
+        let escaped = path.replace('\'', "'\\''");
+        if !worker.shell(&format!("ruby -c './{escaped}'")).await? {
+            workspace.restore(&path, source)?;
+            continue;
+        }
+        switch_ids.extend(placed);
         for (n, line) in code.lines().enumerate() {
             for m in pattern.captures_iter(line) {
                 markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
             }
         }
-        workspace.edit(&path, source, &code)?;
         switched.insert(path, code);
     }
     if !switched.is_empty() {
@@ -239,6 +248,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         tests,
         timeout_ms,
         switched,
+        switch_ids,
     })
 }
 
@@ -328,15 +338,16 @@ async fn execute(
             && o.checker.is_empty()
             && o.plugin.is_empty()
             && !site.edit.static_site
-            && base.switched.contains_key(site.path.as_ref())
+            && base.switch_ids.contains(&site.index)
     };
     jobs.sort_by_key(|s| !eligible(s));
     let mut loaded = false;
+    let mut preload_failed = false;
     let mut uses = 0;
     let mut installed = HashMap::new();
     for mut site in jobs {
         let req = json!({"files":base.files,"tests":site.record["coveredBy"],"active":site.index.to_string(),"mutant":site.record});
-        if eligible(&site) {
+        if !preload_failed && eligible(&site) {
             if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {
                 worker.stop();
                 if installed.is_empty() {
@@ -352,6 +363,7 @@ async fn execute(
                         uses = 0;
                     }
                     Err(e) if o.preload == Preload::Auto => {
+                        preload_failed = true;
                         if !o.no_warnings && !o.quiet {
                             eprintln!("Preload unavailable, using fresh Ruby: {e:#}")
                         }

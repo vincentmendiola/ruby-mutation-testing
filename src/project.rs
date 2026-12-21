@@ -112,7 +112,10 @@ fn selected(ps: &[Pattern], file: &str, a: Point, b: Point) -> bool {
 }
 
 fn git(args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).output()?;
+    let out = Command::new("git")
+        .env_remove("GIT_DIFF_OPTS")
+        .args(args)
+        .output()?;
     ensure!(
         out.status.success(),
         "git {}: {}",

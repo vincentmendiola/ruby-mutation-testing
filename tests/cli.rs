@@ -211,7 +211,11 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
     git(&["commit", "-qm", "test: define age boundary"])?;
     fs::write(root.join(SOURCE), source.replace("18", "19"))?;
     git(&["commit", "-qam", "feat: raise age boundary"])?;
-    let result = run(root, &["discover", "--pr", "HEAD^"])?;
+    let result = cli(root)?
+        .env("GIT_DIFF_OPTS", "--unified=10")
+        .args(["discover", "--pr", "HEAD^"])
+        .output()?;
+    assert!(result.status.success());
     let report: Value = serde_json::from_slice(&result.stdout)?;
     let sites = report["files"][SOURCE]["mutants"]
         .as_array()

@@ -83,7 +83,7 @@ fn fingerprint(
         o.in_place,
         o.concurrency,
         o.max_worker_reuse,
-        o.database_url
+        o.database_urls
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
     for name in [

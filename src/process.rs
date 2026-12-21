@@ -139,11 +139,13 @@ impl Worker {
                 cmd.env("BUNDLE_PATH", path);
             }
         }
-        if let Some(url) = &self.options.database_url {
-            cmd.env(
-                "DATABASE_URL",
-                url.replace("{worker}", &self.worker.to_string()),
-            );
+        for (name, url) in &self.options.database_urls {
+            let key = if name == "primary" {
+                "DATABASE_URL".to_owned()
+            } else {
+                format!("{}_DATABASE_URL", name.to_ascii_uppercase())
+            };
+            cmd.env(key, url.replace("{worker}", &self.worker.to_string()));
         }
         cmd
     }
@@ -159,6 +161,7 @@ impl Worker {
         let output = self.scratch.path().join(format!("{}.json", self.seq));
         request["output"] = json!(output);
         request["worker"] = json!(self.worker);
+        request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
         request["preload"] = json!(preload);
         if !self.options.plugin.is_empty() {
             let plugins = self

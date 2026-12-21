@@ -366,7 +366,7 @@ fn incremental_run_reuses_exact_results_and_invalidates_edited_tests() -> Result
 }
 
 #[test]
-fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
+fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     let source = format!("{CODE}\ndef unrelated = true\n");
     let dir = project(&source, "test/age_test.rb", MINI)?;
     let root = dir.path();
@@ -402,6 +402,18 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         .as_array()
         .context("Expected PR edits")?;
     assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+    let out = run(
+        root,
+        &["discover", "--pr", "HEAD^", "--diff-scope", "files"],
+    )?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(
+        report["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["location"]["start"]["line"] == 5)
+    );
     fs::write(root.join(SOURCE), &source)?;
     rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
     let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
@@ -428,6 +440,12 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         let report: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(report["files"], serde_json::json!({}));
     }
+    let out = run(
+        root,
+        &["discover", "--pr", "HEAD^", "--diff-scope", "files"],
+    )?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(report["files"][moved].is_object());
     fs::write(root.join(moved), source.replace("18", "17"))?;
     fs::write(
         root.join("test/age_test.rb"),
@@ -456,6 +474,33 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
     let out = run(root, &["discover", "--pr", "HEAD^"])?;
     let report: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(report["files"], serde_json::json!({}));
+
+    fs::write(
+        root.join("scope.json"),
+        r#"{"pr":"HEAD^","diff_scope":"files","mutate":["lib/**/*.rb","!lib/excluded.rb"]}"#,
+    )?;
+    fs::write(root.join("lib/new.rb"), CODE)?;
+    fs::write(root.join("lib/excluded.rb"), "def (")?;
+    fs::write(root.join("outside.rb"), CODE)?;
+    git(&["add", "lib", "outside.rb"])?;
+    git(&["commit", "-qm", "feat: add sources"])?;
+    let out = run(root, &["discover", "--config", "scope.json"])?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["files"].as_object().unwrap().len(), 1);
+    assert!(report["files"]["lib/new.rb"].is_object());
+    fs::create_dir(root.join("spec"))?;
+    fs::write(root.join("spec/age_spec.rb"), SPEC)?;
+    rejects(
+        root,
+        &["discover", "--config", "scope.json"],
+        "Both Minitest and RSpec",
+    )?;
+    git(&["rm", "lib/new.rb"])?;
+    git(&["commit", "-qm", "chore: remove source"])?;
+    run(
+        root,
+        &["run", "--config", "scope.json", "--threshold", "100"],
+    )?;
     Ok(())
 }
 
@@ -746,6 +791,130 @@ fn both_runners_match_fresh_verdicts_after_incremental_edits() -> Result<()> {
             assert_eq!(cached["status"], fresh["status"]);
         }
         assert_eq!(log.as_file().metadata()?.len(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn rails_named_worker_databases() -> Result<()> {
+    let dir = project(
+        CODE,
+        "test/age_test.rb",
+        &format!("require_relative '../config/environment'\n{MINI}"),
+    )?;
+    let root = dir.path();
+    fs::create_dir(root.join("config"))?;
+    let yaml = root.join("config/database.yml");
+    fs::write(
+        &yaml,
+        r#"test:
+  primary:
+    adapter: sqlite3
+  catalog:
+    adapter: sqlite3
+  catalog_replica:
+    adapter: sqlite3
+    replica: true
+"#,
+    )?;
+    fs::write(
+        root.join("config/environment.rb"),
+        r##"
+require "rails"
+require "active_record/railtie"
+class Shop < Rails::Application
+  config.root = Dir.pwd
+  config.eager_load = false
+  config.active_record.maintain_test_schema = false
+end
+Shop.initialize!
+class Catalog < ActiveRecord::Base
+  self.abstract_class = true
+  connects_to database: { writing: :catalog, reading: :catalog_replica }
+end
+worker = ENV.fetch("RMT_WORKER")
+def check(model, name, worker)
+  model.connection_pool.with_connection do |db|
+    file = db.select_rows("PRAGMA database_list").first.last
+    raise file unless File.basename(file) == "#{name}_test_#{worker}.sqlite3"
+  end
+end
+check(ActiveRecord::Base, "shop", worker)
+check(Catalog, "catalog", worker)
+Catalog.connected_to(role: :reading) { check(Catalog, "replica", worker) }
+"##,
+    )?;
+    let mut cmd = cli(root)?;
+    cmd.args(["run", "--coverage", "off", "--concurrency", "2"]);
+    for (key, name) in [
+        ("RMT_DATABASE_URL", "shop"),
+        ("RMT_PRIMARY_REPLICA_DATABASE_URL", "shop"),
+        ("RMT_CATALOG_DATABASE_URL", "catalog"),
+        ("RMT_CATALOG_REPLICA_DATABASE_URL", "replica"),
+    ] {
+        cmd.env(
+            key,
+            format!(
+                "sqlite3://{}/{name}_test_{{worker}}.sqlite3",
+                root.display()
+            ),
+        );
+    }
+    let output = cmd.output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for id in 0..=2 {
+        for name in ["shop", "catalog", "replica"] {
+            ensure!(
+                root.join(format!("{name}_test_{id}.sqlite3")).exists(),
+                "missing {name} {id}"
+            );
+        }
+    }
+    fs::write(
+        &yaml,
+        format!(
+            "{}    url: sqlite3://{}/catalog_test_0.sqlite3\n",
+            fs::read_to_string(&yaml)?,
+            root.display()
+        ),
+    )?;
+    let output = cmd.output()?;
+    ensure!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("worker database")
+    );
+    cmd.env("RMT_CATALOG_DATABASE_URL", "sqlite3:///shared_test.sqlite3");
+    let output = cmd.output()?;
+    ensure!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("Invalid RMT_CATALOG_DATABASE_URL")
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_overlapping_worker_databases() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    for first in [0, 1] {
+        let output = cli(dir.path())?
+            .args(["run", "--concurrency", "2"])
+            .env(
+                "RMT_DATABASE_URL",
+                "postgresql://user:secret@host/shop_test_{worker}2?pool=2",
+            )
+            .env(
+                "RMT_CATALOG_DATABASE_URL",
+                format!("postgresql://other@host/shop_test_{first}{{worker}}?pool=3"),
+            )
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !output.status.success() && stderr.contains("overlap") && !stderr.contains("secret")
+        );
     }
     Ok(())
 }

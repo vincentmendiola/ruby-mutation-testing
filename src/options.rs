@@ -298,6 +298,7 @@ impl Options {
         }
         o.rails |= Path::new("config/application.rb").exists()
             || Path::new("config/environment.rb").exists();
+        let mut database_names = Vec::new();
         let named = regex::Regex::new(r"^RMT_([A-Z][A-Z0-9_]*)_DATABASE_URL$")?;
         for (key, value) in std::env::vars_os() {
             let key = key.to_str().unwrap_or_default();
@@ -317,7 +318,9 @@ impl Options {
             let url = value
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{key} must be UTF-8"))?;
-            validate_database(&url, true).with_context(|| format!("Invalid {key} template"))?;
+            let database =
+                validate_database(&url, true).with_context(|| format!("Invalid {key} template"))?;
+            database_names.push(database.to_ascii_lowercase());
             o.database_urls.insert(name.to_ascii_lowercase(), url);
         }
         ensure!(
@@ -371,7 +374,21 @@ impl Options {
             );
         }
         o.plugin.append(&mut o.append_plugin);
-        o.workers()?;
+        let workers = o.workers()?;
+        if database_names.len() > 1 {
+            let mut owners = BTreeMap::new();
+            for worker in 0..=workers {
+                for template in &database_names {
+                    let database = template.replace("{worker}", &worker.to_string());
+                    if let Some(previous) = owners.insert(database, worker) {
+                        ensure!(
+                            previous == worker,
+                            "Database templates overlap for workers {previous} and {worker}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(o)
     }
 
@@ -422,7 +439,7 @@ impl Options {
 }
 
 // Query options and credentials cannot establish database isolation.
-fn validate_database(url: &str, workers: bool) -> Result<()> {
+fn validate_database(url: &str, workers: bool) -> Result<&str> {
     let (scheme, address) = url
         .split_once("://")
         .context("Expected a test database URL")?;
@@ -471,7 +488,7 @@ fn validate_database(url: &str, workers: bool) -> Result<()> {
             "RMT_DATABASE_URL must include {{worker}} in the test database name"
         );
     }
-    Ok(())
+    Ok(name)
 }
 #[test]
 fn database_name_must_establish_isolation() {

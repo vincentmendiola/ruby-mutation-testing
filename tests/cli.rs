@@ -622,6 +622,7 @@ Catalog.connected_to(role: :reading) { check(Catalog, "replica", worker) }
     cmd.args(["run", "--coverage", "off", "--concurrency", "2"]);
     for (key, name) in [
         ("RMT_DATABASE_URL", "shop"),
+        ("RMT_PRIMARY_REPLICA_DATABASE_URL", "shop"),
         ("RMT_CATALOG_DATABASE_URL", "catalog"),
         ("RMT_CATALOG_REPLICA_DATABASE_URL", "replica"),
     ] {
@@ -666,5 +667,28 @@ Catalog.connected_to(role: :reading) { check(Catalog, "replica", worker) }
         !output.status.success()
             && String::from_utf8_lossy(&output.stderr).contains("Invalid RMT_CATALOG_DATABASE_URL")
     );
+    Ok(())
+}
+
+#[test]
+fn rejects_overlapping_worker_databases() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    for first in [0, 1] {
+        let output = cli(dir.path())?
+            .args(["run", "--concurrency", "2"])
+            .env(
+                "RMT_DATABASE_URL",
+                "postgresql://user:secret@host/shop_test_{worker}2?pool=2",
+            )
+            .env(
+                "RMT_CATALOG_DATABASE_URL",
+                format!("postgresql://other@host/shop_test_{first}{{worker}}?pool=3"),
+            )
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !output.status.success() && stderr.contains("overlap") && !stderr.contains("secret")
+        );
+    }
     Ok(())
 }

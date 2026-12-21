@@ -85,8 +85,7 @@ export RMT_CATALOG_DATABASE_URL='postgresql://localhost/catalog_test_{worker}'
 export RMT_CATALOG_REPLICA_DATABASE_URL='postgresql://localhost/catalog_replica_test_{worker}'
 ```
 
-The CLI sets Rails' `DATABASE_URL`, `CATALOG_DATABASE_URL` and `CATALOG_REPLICA_DATABASE_URL` before boot. Provision disjoint databases for worker 0 and each mutation worker. When named templates are present, the runner rejects unrecognized configurations and checks each resolved endpoint against its own template before creating the pool. An explicit `url:` in `database.yml` must resolve to the same endpoint.
-
+The CLI sets Rails' `DATABASE_URL`, `CATALOG_DATABASE_URL` and `CATALOG_REPLICA_DATABASE_URL` before boot. Provision disjoint databases for worker 0 and each mutation worker. Replicas may share their own worker’s database. The CLI rejects overlapping database names (SQLite filenames) across workers, ignoring case, hosts, directories, credentials and query options. When named templates are present, the runner rejects unrecognized configurations and checks each resolved endpoint against its own template before creating the pool. An explicit `url:` in `database.yml` must resolve to the same endpoint.
 
 Prefer the default temporary copy. An explicit `--in-place` run uses one worker and journals source before each edit. After a hard crash run `ruby-mutation-testing recover` from the same project. Concurrent edits stop automatic recovery. Compare the original stored in `.ruby-mutation-recovery.json` with the live file before resolving such a conflict.
 

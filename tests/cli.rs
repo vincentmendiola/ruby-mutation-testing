@@ -2245,3 +2245,77 @@ end
     );
     Ok(())
 }
+
+#[test]
+fn shared_read_only_databases_require_explicit_isolation() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let fixed = "postgresql://reader:secret@host/catalog_test";
+    let mut cmd = cli(dir.path())?;
+    cmd.args(["init", "--concurrency", "2"])
+        .env("RMT_DATABASE_URL", "postgresql://host/shop_test_{worker}")
+        .env("RMT_CATALOG_DATABASE_URL", fixed);
+    let reject = |cmd: &mut Command, expected: &str| -> Result<()> {
+        let output = cmd.output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !output.status.success() && stderr.contains(expected) && !stderr.contains("secret"),
+            "{stderr}"
+        );
+        Ok(())
+    };
+    reject(&mut cmd, "Invalid RMT_CATALOG_DATABASE_URL")?;
+    cmd.args(["--shared-read-only", "catalog"]);
+    reject(&mut cmd, "requires Rails")?;
+    cmd.arg("--rails");
+    for url in [
+        "mysql://reader@host/catalog_test",
+        "postgres://host/catalog_test",
+        "postgres://:secret@host/catalog_test",
+        "postgres://reader@host/catalog_test_{worker}",
+        "postgres://reader@host/live",
+    ] {
+        reject(
+            cmd.env("RMT_CATALOG_DATABASE_URL", url),
+            "RMT_CATALOG_DATABASE_URL",
+        )?;
+    }
+    for worker in [0, 2] {
+        reject(
+            cmd.env(
+                "RMT_CATALOG_DATABASE_URL",
+                format!("postgres://reader:secret@host/shop_test_{worker}"),
+            ),
+            "overlap",
+        )?;
+    }
+    cmd.env("RMT_CATALOG_DATABASE_URL", fixed)
+        .env("RMT_ALIAS_DATABASE_URL", fixed)
+        .env("RMT_OTHER_DATABASE_URL", fixed)
+        .args(["--shared-read-only", "alias,other"]);
+    ensure!(cmd.output()?.status.success());
+    reject(cmd.args(["--shared-read-only", "catalog"]), "Duplicate")?;
+    Ok(())
+}
+
+#[test]
+fn shared_read_only_database_config_checks_names() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let mut cmd = cli(dir.path())?;
+    cmd.args(["init", "--rails", "--config", "db.json"])
+        .env("RMT_DATABASE_URL", "postgresql://host/shop_test_{worker}");
+    for (name, error) in [
+        ("primary", "non-primary"),
+        ("bad-name", "non-primary"),
+        ("unknown", "Missing RMT_UNKNOWN_DATABASE_URL"),
+    ] {
+        fs::write(
+            dir.path().join("db.json"),
+            format!(r#"{{"shared_read_only":["{name}"]}}"#),
+        )?;
+        let output = cmd.output()?;
+        ensure!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(error)
+        );
+    }
+    Ok(())
+}

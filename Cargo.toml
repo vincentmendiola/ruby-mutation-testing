@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Mutation testing for Ruby and Rails with Minitest and RSpec"
 repository = "https://github.com/yknx4/ruby-mutation-testing"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]

@@ -1,0 +1,306 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{CommandFactory, Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverageMode {
+    PerTest,
+    All,
+    Off,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+pub enum Static {
+    Run,
+    Ignore,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+pub enum Preload {
+    Auto,
+    Off,
+    Required,
+}
+
+#[derive(Clone, Debug, Parser, Serialize)]
+#[command(
+    name = "ruby-mutation-testing run",
+    about = "Run isolated Ruby mutations. Use discover to inspect the candidate edits."
+)]
+pub struct Options {
+    /// Ordered include/exclude globs or path:start[:column]-end[:column]
+    #[arg(short = 'm', long, value_delimiter = ',')]
+    pub mutate: Vec<String>,
+    /// Select test files independently of the source selection
+    #[arg(short = 't', long, value_delimiter = ',')]
+    pub tests: Vec<String>,
+    #[arg(long,value_parser=["rspec","minitest"])]
+    pub runner: Option<String>,
+    /// Select edits touching the diff from the merge base of this ref
+    #[arg(long)]
+    pub pr: Option<String>,
+    #[arg(long, value_enum, default_value = "per-test")]
+    pub coverage: CoverageMode,
+    /// Reuse public SimpleCov coverage.json for the exact tested commit
+    #[arg(long)]
+    pub coverage_file: Option<PathBuf>,
+    #[arg(long)]
+    pub coverage_manifest: Option<PathBuf>,
+    /// Required if load-time changes are found
+    #[arg(long = "static", value_enum)]
+    pub static_policy: Option<Static>,
+    #[arg(short = 'c', long, default_value = "100%")]
+    pub concurrency: String,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub preload: Preload,
+    /// Separate test database URL per worker. Must contain {worker}
+    #[arg(skip)]
+    #[serde(skip)]
+    pub database_url: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    pub max_worker_reuse: usize,
+    #[arg(long, default_value_t = 1)]
+    pub retries: usize,
+    #[arg(long, default_value_t = 1.5)]
+    pub timeout_factor: f64,
+    #[arg(long, default_value_t = 5000)]
+    pub timeout_ms: u64,
+    #[arg(long, default_value_t = 300)]
+    pub baseline_timeout: u64,
+    #[arg(long)]
+    pub dry_run_only: bool,
+    #[arg(long)]
+    pub no_bail: bool,
+    #[arg(long)]
+    pub allow_empty: bool,
+    #[arg(long)]
+    pub incremental: bool,
+    #[arg(long, default_value = "reports/mutation/incremental.json")]
+    pub incremental_file: PathBuf,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long, value_delimiter = ',')]
+    pub exclude: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub ignore: Vec<String>,
+    #[arg(long, default_value = "reports/mutation")]
+    pub output: PathBuf,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "clear-text,progress,html"
+    )]
+    pub reporters: Vec<String>,
+    #[arg(long)]
+    pub json_file: Option<PathBuf>,
+    #[arg(long)]
+    pub html_file: Option<PathBuf>,
+    #[arg(long)]
+    pub event_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 80)]
+    pub high: f64,
+    #[arg(long, default_value_t = 60)]
+    pub low: f64,
+    #[arg(short = 'b', long)]
+    pub threshold: Option<f64>,
+    #[arg(long)]
+    pub dashboard_project: Option<String>,
+    #[arg(long)]
+    pub dashboard_version: Option<String>,
+    #[arg(long)]
+    pub dashboard_module: Option<String>,
+    #[arg(
+        long,
+        default_value = "https://dashboard.stryker-mutator.io/api/reports"
+    )]
+    pub dashboard_url: String,
+    #[arg(long)]
+    pub score_only: bool,
+    #[arg(long)]
+    pub in_place: bool,
+    #[arg(long)]
+    pub temp_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub keep_temp: bool,
+    #[arg(long)]
+    pub build_command: Option<String>,
+    /// Run configured validation commands in the sandbox before testing
+    #[arg(long)]
+    pub checker: Vec<String>,
+    /// Ruby files implementing the extension hooks
+    #[arg(long)]
+    pub plugin: Vec<PathBuf>,
+    #[arg(long)]
+    pub append_plugin: Vec<PathBuf>,
+    #[arg(long)]
+    pub ruby_arg: Vec<String>,
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
+    #[arg(long)]
+    pub verbose: bool,
+    #[arg(long)]
+    pub quiet: bool,
+    #[arg(long)]
+    pub no_color: bool,
+    #[arg(long)]
+    pub emojis: bool,
+    #[arg(long)]
+    pub log_tests: bool,
+    #[arg(long, default_value_t = 10)]
+    pub max_tests_to_log: usize,
+    #[arg(long)]
+    pub skip_full: bool,
+    #[arg(long)]
+    pub hide_mutants: bool,
+    #[arg(long)]
+    pub hide_tests: bool,
+    #[arg(long)]
+    pub hide_score_table: bool,
+    #[arg(long)]
+    pub no_warnings: bool,
+    #[arg(long)]
+    pub rails: bool,
+}
+
+pub const CONFIG: &str = ".ruby-mutation.json";
+impl Options {
+    pub fn parse_options(mut args: Vec<String>) -> Result<Self> {
+        let config = if let Some(i) = args.iter().position(|a| a == "--config") {
+            ensure!(i + 1 < args.len(), "--config requires a path");
+            let path = args.remove(i + 1);
+            args.remove(i);
+            Some(path)
+        } else {
+            Path::new(CONFIG).is_file().then(|| CONFIG.to_owned())
+        };
+        let mut defaults = vec!["ruby-mutation-testing".to_string()];
+        if let Some(path) = config {
+            let cfg: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&fs::read(&path).with_context(|| path.clone())?)?;
+            let command = Self::command();
+            for (key, val) in cfg {
+                let name = key.replace('_', "-");
+                let opt = command
+                    .get_arguments()
+                    .find(|o| o.get_long() == Some(&name))
+                    .with_context(|| format!("unknown option {key}"))?;
+                let flag = format!("--{name}");
+                if args.iter().any(|a| {
+                    a == &flag
+                        || a.starts_with(&format!("{flag}="))
+                        || opt.get_short().is_some_and(|c| a == &format!("-{c}"))
+                }) {
+                    continue;
+                }
+                if opt.get_action().takes_values() {
+                    for v in val
+                        .as_array()
+                        .map_or(std::slice::from_ref(&val), Vec::as_slice)
+                    {
+                        ensure!(v.is_string() || v.is_number(), "invalid value for {key}");
+                        defaults.push(format!(
+                            "{flag}={}",
+                            v.as_str()
+                                .map(String::from)
+                                .unwrap_or_else(|| v.to_string())
+                        ))
+                    }
+                } else {
+                    ensure!(val.is_boolean(), "expected true or false for {key}");
+                    if val == true {
+                        defaults.push(flag)
+                    }
+                }
+            }
+        }
+        defaults.extend(args);
+        let mut o = Self::try_parse_from(defaults)?;
+        o.rails |= Path::new("config/application.rb").exists()
+            || Path::new("config/environment.rb").exists();
+        o.database_url = std::env::var("RMT_DATABASE_URL").ok();
+        if let Some(db) = &o.database_url {
+            ensure!(
+                db.contains("{worker}") && db.contains("test"),
+                "RMT_DATABASE_URL must name a test database containing {{worker}}"
+            )
+        }
+        ensure!(
+            o.low >= 0.
+                && o.low <= o.high
+                && o.high <= 100.
+                && o.threshold.is_none_or(|v| (0.0..=100.0).contains(&v)),
+            "thresholds must be ordered percentages"
+        );
+        ensure!(
+            (0.0..=1000.).contains(&o.timeout_factor) && o.timeout_ms > 0 && o.baseline_timeout > 0,
+            "invalid timeout"
+        );
+        ensure!(
+            o.coverage_manifest.is_none() || o.coverage_file.is_some(),
+            "--coverage-manifest requires --coverage-file"
+        );
+        ensure!(
+            o.coverage_file.is_none() || o.coverage != CoverageMode::Off,
+            "--coverage-file conflicts with --coverage off"
+        );
+        ensure!(
+            !o.in_place || o.preload != Preload::Required,
+            "in-place runs need isolated processes"
+        );
+        if o.preload == Preload::Required && !cfg!(target_os = "linux") {
+            bail!("preloading requires Linux")
+        }
+        for name in &o.reporters {
+            ensure!(
+                matches!(
+                    name.as_str(),
+                    "progress"
+                        | "progress-append-only"
+                        | "clear-text"
+                        | "dots"
+                        | "html"
+                        | "json"
+                        | "event-recorder"
+                        | "dashboard"
+                ),
+                "unknown reporter {name}"
+            );
+        }
+        o.plugin.append(&mut o.append_plugin);
+        o.workers()?;
+        Ok(o)
+    }
+
+    pub fn workers(&self) -> Result<usize> {
+        let cpu = std::thread::available_parallelism().map_or(1, usize::from);
+        let count = if let Some(p) = self.concurrency.strip_suffix('%') {
+            let percent: usize = p.parse()?;
+            ensure!(
+                (1..=100).contains(&percent),
+                "concurrency percentage must be 1..100"
+            );
+            (cpu * percent / 100).max(1)
+        } else {
+            self.concurrency.parse()?
+        };
+        ensure!((1..=1024).contains(&count), "invalid worker count");
+        Ok(
+            if self.in_place
+                || self.rails
+                    && self.database_url.is_none()
+                    && (Path::new("config/database.yml").exists()
+                        || std::env::var_os("DATABASE_URL").is_some())
+            {
+                1
+            } else {
+                count
+            },
+        )
+    }
+    pub fn reporter(&self, name: &str) -> bool {
+        self.reporters.iter().any(|s| s == name)
+    }
+}

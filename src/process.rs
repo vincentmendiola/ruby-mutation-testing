@@ -313,6 +313,66 @@ impl Worker {
         Ok(response)
     }
 
+    pub async fn baseline(
+        &mut self,
+        phase: &str,
+        mut request: Value,
+        coverage: Option<&Path>,
+        known: Option<usize>,
+    ) -> Result<Response> {
+        let o = &self.options;
+        let limit = o.baseline_timeout.saturating_mul(1000);
+        if o.quiet || !(o.verbose || o.reporter("progress") || o.reporter("progress-append-only")) {
+            return self.run(request, coverage, limit).await;
+        }
+        let shard = o.shard.as_deref().unwrap_or("1/1");
+        let files = request["files"].as_array().unwrap().len();
+        let label = format!("shard {shard} baseline {phase} files={files}");
+        let initial = known.or_else(|| request["tests"].as_array().map(Vec::len));
+        let path = self.scratch.path().join(format!("progress-{}", self.seq));
+        request["progress"] = json!(path);
+        let start = std::time::Instant::now();
+        let safe = regex::Regex::new(
+            r"\A(?:rspec:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb\[[0-9:]+\]|minitest:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb:[0-9]+)\z",
+        )?;
+        let show = |status: &str, total: Option<usize>| {
+            // A shorter pwrite can leave a partial UTF-8 character after the newline.
+            let bytes = fs::read(&path).unwrap_or_default();
+            let snapshot = String::from_utf8_lossy(&bytes);
+            let mut fields = snapshot.lines().next().unwrap_or_default().split(' ');
+            let completed = total.or_else(|| fields.next()?.parse().ok()).unwrap_or(0);
+            let selected = total.or_else(|| fields.next()?.parse().ok()).or(initial);
+            let count = selected.map_or_else(|| "?".into(), |n| n.to_string());
+            let last = fields
+                .next()
+                .filter(|id| total.is_none() && safe.is_match(id))
+                .map_or_else(String::new, |id| format!(" last={id}"));
+            eprintln!(
+                "{label} {status} elapsed={:.1}s selected={count} completed={completed}{last}",
+                start.elapsed().as_secs_f64()
+            );
+        };
+        show("started", None);
+        let run = self.run(request, coverage, limit);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => {
+                    let response = result?;
+                    if response.timeout {
+                        show("timed out", None);
+                    } else if response.error.is_some() {
+                        show("failed", None);
+                    } else {
+                        show("finished", Some(response.tests.len()));
+                    }
+                    return Ok(response);
+                }
+                _ = sleep(Duration::from_secs(10)) => show("running", None),
+            }
+        }
+    }
+
     pub async fn run(
         &mut self,
         mut request: Value,
@@ -343,6 +403,11 @@ impl Worker {
                 Ok(Err(error)) => {
                     self.stop();
                     if attempt < self.options.retries {
+                        if let Some(path) = request["progress"].as_str()
+                            && Path::new(path).try_exists()?
+                        {
+                            fs::remove_file(path)?;
+                        }
                         self.log("runner failed, retrying in a fresh process")?;
                         continue;
                     }

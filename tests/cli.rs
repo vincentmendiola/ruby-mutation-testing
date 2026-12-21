@@ -766,6 +766,24 @@ end
     let root = dir.path();
     init_project(root)?;
     write_rspec_coverage(root)?;
+    let progress = run(
+        root,
+        &[
+            "run",
+            "--dry-run-only",
+            "--mutate",
+            "lib/age.rb:4",
+            "--exclude",
+            "MethodBody,ArrayDeclaration",
+            "--coverage-file",
+            "coverage/coverage.json",
+        ],
+    )?;
+    let log = String::from_utf8(progress.stderr)?;
+    assert!(
+        log.contains("original full suite (counterless expression)"),
+        "{log}"
+    );
     let cases = mutants(
         root,
         &[
@@ -1420,6 +1438,100 @@ fn runner_log_rejects_aliased_outputs() -> Result<()> {
 }
 
 #[test]
+fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
+    for (file, suite, expected) in [
+        (
+            "spec/age_spec.rb",
+            "RSpec.describe 'secret' do\n it('secret') { puts 'private'; sleep 30 }\nend",
+            "selected=2 completed=1 last=rspec:spec/age_spec.rb[1:1]",
+        ),
+        (
+            "test/age_test.rb",
+            "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
+            "completed=0 last=minitest:test/age_test.rb:3",
+        ),
+    ] {
+        let dir = project(CODE, file, suite)?;
+        let files = if file.starts_with("spec") {
+            // The shorter second snapshot splits the first filename's UTF-8 character.
+            fs::write(
+                dir.path().join("spec/aaaaaaaaaaaaaaaaé_spec.rb"),
+                "RSpec.describe 'first' do\n it('first') {}\nend",
+            )?;
+            2
+        } else {
+            1
+        };
+        let output = cli(dir.path())?
+            .args([
+                "run",
+                "--shard",
+                "1/1",
+                "--baseline-timeout",
+                "2",
+                "--reporters",
+                if file.starts_with("spec") {
+                    "json"
+                } else {
+                    "progress,json"
+                },
+            ])
+            .args(if file.starts_with("spec") {
+                &["--log-level", "trace"][..]
+            } else {
+                &[]
+            })
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "shard 1/1 baseline original full suite files={files} timed out elapsed="
+            )) && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("secret") && !stderr.contains("private"),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn baseline_progress_clears_the_previous_attempt_before_retry() -> Result<()> {
+    let dir = project(
+        CODE,
+        "spec/age_spec.rb",
+        "RSpec.describe 'retry' do\n it('crashes') { File.write('crashed', ''); exit! 1 }\nend",
+    )?;
+    fs::write(
+        dir.path().join("boot.rb"),
+        "sleep 30 if File.exist?('crashed')",
+    )?;
+    let output = cli(dir.path())?
+        .args([
+            "run",
+            "--ruby-arg=-r./boot",
+            "--baseline-timeout",
+            "2",
+            "--verbose",
+        ])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    ensure!(
+        output.status.code() == Some(2)
+            && stderr.contains("retrying")
+            && stderr
+                .lines()
+                .any(|line| line.contains("timed out elapsed=")
+                    && line.ends_with("selected=? completed=0")),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
 fn runner_log_preserves_output_before_timeout() -> Result<()> {
     let dir = project(CODE, "spec/age_spec.rb", "print 'before timeout'; sleep 30")?;
     let logs = tempfile::tempdir()?;
@@ -2057,6 +2169,27 @@ end
         "contexts":["spec/support/shared.rb:3"]
     });
     fs::write(root.join("coverage.json"), coverage.to_string())?;
+    let progress = run(
+        root,
+        &[
+            "run",
+            "--dry-run-only",
+            "--mutate",
+            "lib/age.rb:2",
+            "--coverage-file",
+            "coverage.json",
+        ],
+    )?;
+    let log = String::from_utf8(progress.stderr)?;
+    assert!(
+        log.contains("baseline discovery")
+            && log.contains("baseline original (discovered examples)")
+            && log.lines().any(
+                |line| line.contains("baseline instrumented files=3 started")
+                    && line.contains("selected=2")
+            ),
+        "{log}"
+    );
     let results = mutants(
         root,
         &[

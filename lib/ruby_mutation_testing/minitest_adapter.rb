@@ -38,7 +38,14 @@ module RubyMutationTesting
       end)
     end
 
-    def prerecord(*) = @runner.capture_startup
+    def prerecord(klass, name)
+      @runner.capture_startup
+      # Generated method names can contain arbitrary descriptions and arguments.
+      @runner.progress do
+        file, line = klass.instance_method(name).source_location
+        "minitest:#{file&.delete_prefix("#{Dir.pwd}/")}:#{line}"
+      end
+    end
 
     def record(result)
       status = if result.skipped?

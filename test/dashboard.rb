@@ -4,18 +4,22 @@ require "net/http"
 require "stringio"
 
 # Exercise the real request builder without contacting the dashboard.
-class Net::HTTP
-  def self.start(host, port, **options)
-    raise "Unexpected destination" unless host == "dashboard.stryker-mutator.io" && port == 443 && options[:use_ssl]
-    yield self
-  end
+module Net
+  class HTTP
+    def self.start(host, port, **options)
+      raise "Unexpected destination" unless host == "dashboard.stryker-mutator.io" && port == 443 && options[:use_ssl]
 
-  def self.put(path, body, headers)
-    raise path unless path == "/api/reports/github.com/org/repo/feature%2Fpricing?module=web+app"
-    raise "Missing authentication" unless headers["X-Api-Key"] == "fixture"
-    raise "Missing content type" unless headers["Content-Type"] == "application/json"
-    raise "Unexpected body" unless body == '{"mutationScore":85}'
-    Net::HTTPOK.new("1.1", "200", "OK")
+      yield self
+    end
+
+    def self.put(path, body, headers)
+      raise path unless path == "/api/reports/github.com/org/repo/feature%2Fpricing?module=web+app"
+      raise "Missing authentication" unless headers["X-Api-Key"] == "fixture"
+      raise "Missing content type" unless headers["Content-Type"] == "application/json"
+      raise "Unexpected body" unless body == '{"mutationScore":85}'
+
+      Net::HTTPOK.new("1.1", "200", "OK")
+    end
   end
 end
 
@@ -30,8 +34,8 @@ begin
   $stderr = StringIO.new
   load File.expand_path("../src/dashboard.rb", __dir__)
   raise "Untrusted host accepted"
-rescue SystemExit => error
-  raise if error.success? || !$stderr.string.include?("RMT_DASHBOARD_URL")
+rescue SystemExit => e
+  raise if e.success? || !$stderr.string.include?("RMT_DASHBOARD_URL")
 ensure
   $stderr = STDERR
 end

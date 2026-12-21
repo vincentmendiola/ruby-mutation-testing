@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 Gem::Specification.new do |spec|
   spec.name = "ruby-mutation-testing"
   spec.version = File.read("Cargo.toml").match(/^version = "([^"]+)"/)[1]
@@ -7,12 +9,13 @@ Gem::Specification.new do |spec|
   spec.homepage = "https://github.com/yknx4/ruby-mutation-testing"
   spec.required_ruby_version = ">= 4.0"
   spec.metadata["allowed_push_host"] = "https://rubygems.org"
+  spec.metadata["rubygems_mfa_required"] = "true"
 
   host = Gem::Platform.local
   spec.platform = case [host.cpu, host.os]
-                  when ["arm64", "darwin"] then "arm64-darwin"
-                  when ["x86_64", "linux"], ["aarch64", "linux"]
-                    "#{host.cpu}-linux-#{host.version == 'musl' ? 'musl' : 'gnu'}"
+                  when %w[arm64 darwin] then "arm64-darwin"
+                  when %w[x86_64 linux], %w[aarch64 linux]
+                    "#{host.cpu}-linux-#{host.version == "musl" ? "musl" : "gnu"}"
                   else raise "Unsupported platform #{host}"
                   end
   spec.bindir = "exe"

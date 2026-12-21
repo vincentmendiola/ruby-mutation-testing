@@ -5,7 +5,7 @@ require "json"
 require "tmpdir"
 
 # Twenty methods with a body deletion, two forced conditions and two flipped literals each.
-def fixture(runner, survive)
+def write_application
   FileUtils.mkdir_p(%w[config app/models test spec])
   File.write("Gemfile", <<~CODE)
     source "https://rubygems.org"
@@ -37,7 +37,19 @@ def fixture(runner, survive)
     end
     source.puts "end"
   end
+end
 
+def write_assertion_input(file, index, survive)
+  if index < 30
+    file.puts "values = 20.times.map { |j| Subject.public_send(:\"check_\#{j}\", #{index.even?}) }"
+    survive ? "values.size == 20" : "values == [#{index.even?}] * 20"
+  else
+    "#{index}.succ == #{index + 1}"
+  end
+end
+
+def fixture(runner, survive)
+  write_application
   # Keep the 30 selected tests in their own file, so unrelated tests need only load at discovery.
   [0...30, *(30...50_000).each_slice(500)].map.with_index do |indices, n|
     minitest = runner == "minitest"
@@ -47,12 +59,7 @@ def fixture(runner, survive)
       file.puts minitest ? "class Group#{n}Test < Minitest::Test" : "RSpec.describe 'group #{n}' do"
       indices.each do |i|
         file.puts minitest ? "def test_case_#{i}" : "it('case #{i}') do"
-        if i < 30
-          file.puts "values = 20.times.map { |j| Subject.public_send(:\"check_\#{j}\", #{i.even?}) }"
-          condition = survive ? "values.size == 20" : "values == [#{i.even?}] * 20"
-        else
-          condition = "#{i}.succ == #{i + 1}"
-        end
+        condition = write_assertion_input(file, i, survive)
         file.puts minitest ? "assert(#{condition})" : "expect(#{condition}).to be(true)"
         file.puts "end"
       end
@@ -62,20 +69,29 @@ def fixture(runner, survive)
   end
 end
 
-def measure(runner, survive)
+def generate_coverage(runner, survive)
   files = fixture(runner, survive)
   system("bundle", "install", "--local", exception: true)
   system("git", "init", "-q", exception: true)
   system("git", "add", ".", exception: true)
   system("git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
-         "-c", "commit.gpgsign=false", "commit", "-qm", "test: generate benchmark", exception: true)
+         "-c", "commit.gpgsign=false", "commit", "-qm", "test: generate benchmark", exception: true,)
   adapter = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
   request = { runner:, files:, rails: true, branches: true, coverage_dir: "coverage", output: "baseline.json" }
   File.write("request.json", JSON.generate(request))
   system("bundle", "exec", "ruby", adapter, "request.json", out: File::NULL, exception: true)
   tests = JSON.parse(File.read("baseline.json")).fetch("tests")
   abort "Invalid baseline" unless tests.size == 50_000 && tests.all? { it["status"] == "passed" }
+end
 
+def verify_outcomes(mutants, expected)
+  abort "Unexpected mutations" unless mutants.map { it.fetch("id") }.uniq.size == 100 &&
+                                      mutants.size == 100 && mutants.all? { it.fetch("status") == expected }
+  abort "Incorrect test union" unless mutants.flat_map { it.fetch("coveredBy") }.uniq.size == 30
+end
+
+def measure(runner, survive)
+  generate_coverage(runner, survive)
   cli = "ruby-mutation-testing"
   source = "app/models/subject.rb"
   glob = runner == "minitest" ? "test/**/*_test.rb" : "spec/**/*_spec.rb"
@@ -85,14 +101,11 @@ def measure(runner, survive)
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     system(cli, "run", "--runner", runner, "--coverage-file", File.realpath("coverage/coverage.json"),
            "--tests", glob, "--mutate", source, "--static", "ignore", "--concurrency", "4",
-           "--reporters", "json", "--preload", "auto", exception: true)
+           "--reporters", "json", "--preload", "auto", exception: true,)
     elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
     mutants = JSON.parse(File.read(report)).fetch("files").fetch(source).fetch("mutants")
-    expected = survive ? "Survived" : "Killed"
-    abort "Unexpected mutations" unless mutants.map { it.fetch("id") }.uniq.size == 100 &&
-                                        mutants.size == 100 && mutants.all? { it.fetch("status") == expected }
-    abort "Incorrect test union" unless mutants.flat_map { it.fetch("coveredBy") }.uniq.size == 30
-    puts "#{runner} #{expected} #{elapsed.round(3)}s"
+    verify_outcomes(mutants, survive ? "Survived" : "Killed")
+    puts "#{runner} #{elapsed.round(3)}s"
     elapsed
   end
 end

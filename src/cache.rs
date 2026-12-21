@@ -47,7 +47,7 @@ impl Drop for State {
 }
 pub struct Cache(Option<State>);
 
-fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
+pub(crate) fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
     h.update((name.len() as u64).to_le_bytes());
     h.update(name.as_bytes());
     h.update(Sha256::digest(bytes));
@@ -249,8 +249,10 @@ impl Cache {
             line.clear();
         }
 
-        let scoped =
-            o.pr.is_some() || !o.mutate.is_empty() || std::env::var_os("RMT_EDITOR_IDS").is_some();
+        let scoped = o.partition.is_some()
+            || o.pr.is_some()
+            || !o.mutate.is_empty()
+            || std::env::var_os("RMT_EDITOR_IDS").is_some();
         let project_report = scoped.then(|| o.output.join("project.json"));
         if let Some(output) = &project_report {
             ensure!(

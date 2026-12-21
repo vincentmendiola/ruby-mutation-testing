@@ -15,6 +15,31 @@ Choose one or more reporters with `--reporters clear-text,progress,html,json`. T
 
 Override the output directory with `--output` or choose individual paths with `--html-file` and `--json-file`. Use `--quiet` to suppress terminal reporters. Treat artifacts as source code. HTML, JSON and full dashboard reports include the project's source.
 
+## Split one run across CI jobs
+
+Use the same checkout, configuration, test suite and SimpleCov artifact in every job. In a matrix with `INDEX` from 1 through 8, run the following command once per job. Provision a different database and cache namespace for each job, including the baseline. Worker numbers start over in each process.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+  --coverage-file coverage/coverage.json --shard "$INDEX/8" \
+  --reporters json --output "reports/shard-$INDEX"
+```
+
+Upload each job's `mutation.json`, including empty shards. Keep the directories separate when downloading the artifacts into a final job. Run the merge only after every shard succeeds.
+
+```sh
+bundle exec ruby-mutation-testing merge reports/shard-*/mutation.json \
+  --reporters clear-text,json,html --output reports/combined --threshold 80
+```
+
+The CLI interprets each 24-digit hexadecimal mutation ID as an integer. Its remainder modulo the number of shards, plus one, assigns the job. The assignment is stable for a fixed shard count, regardless of ordering. Shards automatically write JSON and defer dashboard uploads and score enforcement to `merge`. A shard that fails its original tests or encounters a runner error still fails the job.
+
+For uneven workloads, run `discover` once with the same source selection, extract `files.*.mutants[].id` and distribute the IDs across UTF-8 files, one ID per line. Replace `--shard "$INDEX/8"` with `--ids-file "reports/ids-$INDEX.txt"`. An empty file selects no mutations. Unknown and duplicate IDs fail. Each job must discover the same full selection before applying its list. Merge needs every selected ID exactly once.
+
+Merge checks the commit (when present), Ruby and test inputs, selection, runtime options, coverage artifact and shard assignments. GitHub Actions run and attempt IDs are included when available. Elsewhere, set the same unique `RMT_RUN_ID` in all jobs of a run to keep retries separate. Use only trusted artifacts from successful jobs. The checks detect inconsistent inputs and incomplete results. They do not authenticate reports.
+
+The combined score counts individual mutations across all jobs. A score below the configured minimum exits 1. Incomplete, incompatible, overlapping, pending or failed inputs exit 2.
+
 ## Reading the HTML report
 
 Open the file in a browser. Select a file in the score table and use Tab to reach individual mutations. Press Enter or Space on a status to see its source link and available test IDs. Follow a source link to highlight the original line or a test link to see the test name and location. Browser Back returns to the mutation. The report omits coverage counts when the runner did not measure them. An explicit count of zero means no tests covered the mutation.

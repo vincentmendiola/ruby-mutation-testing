@@ -12,7 +12,7 @@ Add [ruby-mutation-testing](https://rubygems.org/gems/ruby-mutation-testing) to 
 
 ```ruby
 group :test do
-  gem "ruby-mutation-testing", "0.1.0", require: false
+  gem "ruby-mutation-testing", "0.2.0", require: false
   gem "simplecov", "~> 1.3", require: false
 end
 ```
@@ -120,7 +120,7 @@ Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If eith
 
 For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
 
-Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
+Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.2.0`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
 
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 

@@ -86,7 +86,7 @@ impl Workspace {
         Ok(Self {
             root,
             _temp: if keep {
-                temp.keep();
+                let _ = temp.keep();
                 None
             } else {
                 Some(temp)

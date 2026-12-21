@@ -1,0 +1,506 @@
+use crate::{
+    document,
+    options::{CoverageMode, Options, Preload, Static},
+    plugins,
+    process::{Response, Worker},
+    project::{Project, Site},
+    report,
+    workspace::Workspace,
+};
+use anyhow::{Context, Result, bail, ensure};
+use ruby_mutation_testing::{Test, coverage::Coverage, mutate};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    io::Write,
+    sync::Arc,
+    time::Instant,
+};
+use tokio::{sync::mpsc, task::JoinSet};
+
+fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
+    let mut keys = BTreeSet::new();
+    let mut any = false;
+    for line in site.line..=site.end_line {
+        if let Some(contexts) = c.candidates(&site.path, line)? {
+            any = true;
+            keys.extend(contexts);
+        }
+    }
+    ensure!(
+        any,
+        "No executable coverage for {}:{} (check SimpleCov filters or explicitly use --coverage off)",
+        site.path,
+        site.line
+    );
+    Ok(keys.into_iter().collect())
+}
+
+fn narrow(project: &Project, coverage: &Coverage) -> Result<(Vec<String>, Vec<String>)> {
+    let mut locations = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let known: HashSet<_> = project.tests.iter().map(String::as_str).collect();
+    for site in project.sites.iter().filter(|s| s.pending()) {
+        if site.edit.static_site {
+            return Ok((project.tests.clone(), vec![]));
+        }
+        for key in keys(coverage, site)? {
+            let Some((file, line)) = key.rsplit_once(':') else {
+                return Ok((project.tests.clone(), vec![]));
+            };
+            if !known.contains(file) || line.parse::<usize>().is_err() {
+                return Ok((project.tests.clone(), vec![]));
+            }
+            files.insert(file.to_owned());
+            locations.insert(key);
+        }
+    }
+    if files.is_empty() {
+        return Ok((project.tests.clone(), vec![]));
+    }
+    Ok((files.into_iter().collect(), locations.into_iter().collect()))
+}
+
+fn original(response: Response) -> Result<Vec<Test>> {
+    ensure!(!response.timeout, "Original tests timed out");
+    if let Some(e) = response.error {
+        bail!("Original suite failed: {e}")
+    }
+    if let Some(test) = response.tests.iter().find(|t| t.status == "failed") {
+        bail!(
+            "Original test {} failed: {}",
+            test.id,
+            test.message.as_deref().unwrap_or_default()
+        )
+    }
+    ensure!(
+        response.tests.iter().any(|t| t.status == "passed"),
+        "No passing tests were executed"
+    );
+    Ok(response.tests)
+}
+
+async fn prepare(o: &Options, worker: &mut Worker) -> Result<()> {
+    if let Some(cmd) = &o.build_command {
+        ensure!(worker.shell(cmd).await?, "Build command failed: {cmd}");
+    }
+    for cmd in &o.checker {
+        ensure!(
+            worker.shell(cmd).await?,
+            "Checker failed on the unmodified project: {cmd}"
+        )
+    }
+    Ok(())
+}
+
+struct Baseline {
+    tests: Vec<Test>,
+    files: Vec<String>,
+    timeout_ms: u64,
+    switched: HashMap<String, String>,
+}
+
+fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
+    site.record["static"] = json!(true);
+    site.edit.static_site = true;
+    match o.static_policy {
+        None => bail!(
+            "Load-time mutation at {}:{}. Choose --static run or --static ignore",
+            site.path,
+            site.line
+        ),
+        Some(Static::Ignore) => site.status("Ignored", "Static mutation excluded by policy"),
+        Some(Static::Run) => {}
+    }
+    Ok(())
+}
+
+async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
+    let per_test = o.coverage == CoverageMode::PerTest;
+    let imported = o
+        .coverage_file
+        .as_ref()
+        .map(|path| Coverage::load(path, per_test, true, o.coverage_manifest.as_deref()))
+        .transpose()?;
+    let (files, locations) = if let Some(c) = &imported {
+        c.verify_runner(o.runner.as_deref().unwrap())?;
+        narrow(project, c)?
+    } else {
+        (project.tests.clone(), vec![])
+    };
+    let workspace = Workspace::new(o, &project.files)?;
+    let mut worker = Worker::new(o, &workspace.root, 0)?;
+    prepare(o, &mut worker).await?;
+    let dir = tempfile::tempdir()?;
+    let request = json!({"files":files,"locations":locations,"bail":false});
+    let capture = imported.is_none() && o.coverage != CoverageMode::Off;
+    let start = Instant::now();
+    let limit = o.baseline_timeout.saturating_mul(1000);
+    let tests = original(
+        worker
+            .run(request.clone(), capture.then_some(dir.path()), limit)
+            .await?,
+    )?;
+    let timeout_ms = o
+        .timeout_ms
+        .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64);
+    let coverage = if capture {
+        Some(Coverage::load(dir.path(), per_test, false, None)?)
+    } else {
+        imported
+    };
+    let mut all = tests.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+    all.sort();
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for site in project.sites.iter_mut().filter(|s| s.pending()) {
+        let mut ids = all.clone();
+        if let Some(c) = &coverage
+            && !site.edit.static_site
+        {
+            let contexts = keys(c, site)?;
+            if contexts.iter().any(|s| s == "<static>") {
+                static_policy(o, site)?;
+            } else {
+                ids = c.matching(&contexts, &tests)?;
+                ids.sort();
+            }
+        }
+        if !site.pending() {
+            continue;
+        }
+        if ids.is_empty() {
+            site.status("NoCoverage", "No tests reached this line");
+        }
+        site.record["coveredBy"] = json!(ids);
+        if site.pending()
+            && !site.edit.static_site
+            && !o.in_place
+            && site.path.ends_with(".rb")
+            && o.coverage != CoverageMode::Off
+        {
+            groups
+                .entry(site.path.to_string())
+                .or_default()
+                .push(site.index);
+        }
+    }
+    let mut switched = HashMap::new();
+    let mut markers = vec![];
+    let pattern = regex::Regex::new(r"::ENV\['RMT_ACTIVE'\] == '([0-9]+)'")?;
+    for (path, indices) in groups {
+        let source = &project.sites[indices[0]].source;
+        if source.contains("RMT_ACTIVE") {
+            continue;
+        }
+        let edits: Vec<_> = indices
+            .iter()
+            .map(|&i| (i, &project.sites[i].edit))
+            .collect();
+        let Some(code) = mutate::instrument(source, &edits) else {
+            continue;
+        };
+        for (n, line) in code.lines().enumerate() {
+            for m in pattern.captures_iter(line) {
+                markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
+            }
+        }
+        workspace.edit(&path, source, &code)?;
+        switched.insert(path, code);
+    }
+    if !switched.is_empty() {
+        let branch_dir = tempfile::tempdir()?;
+        let probe = original(worker.run(request, Some(branch_dir.path()), limit).await?)
+            .context("Disabled mutation switches changed behavior")?;
+        let outcomes = |suite: &[Test]| {
+            suite
+                .iter()
+                .map(|t| (t.id.clone(), t.status.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        ensure!(
+            outcomes(&tests) == outcomes(&probe),
+            "Instrumented baseline ran different tests"
+        );
+        let branches = Coverage::load(branch_dir.path(), per_test, false, None)?;
+        for (i, line, col) in markers {
+            let site = &mut project.sites[i];
+            if branches.branch_hits(&site.path, line, col) == Some(0) {
+                site.status(
+                    "NoCoverage",
+                    "Unreached expression in instrumented baseline",
+                );
+                site.record["coveredBy"] = json!([]);
+            }
+        }
+    }
+    report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
+    Ok(Baseline {
+        files,
+        tests,
+        timeout_ms,
+        switched,
+    })
+}
+
+fn classify(site: &mut Site, r: Response) {
+    site.record["testsCompleted"] = json!(r.tests.len());
+    site.record["duration"] = json!(r.tests.iter().map(|t| t.duration_ms).sum::<u64>());
+    if r.timeout {
+        site.status("Timeout", "Mutation exceeded time limit")
+    } else if r.compile_error {
+        site.status("CompileError", r.error.unwrap_or_default())
+    } else if let Some(e) = r.error {
+        site.status("RuntimeError", e)
+    } else if r.tests.is_empty() {
+        site.status("RuntimeError", "No tests executed")
+    } else {
+        let failed: Vec<_> = r.tests.iter().filter(|t| t.status == "failed").collect();
+        site.record["killedBy"] = json!(failed.iter().map(|t| &t.id).collect::<Vec<_>>());
+        if failed.is_empty() {
+            site.status("Survived", "")
+        } else {
+            site.status(
+                "Killed",
+                failed
+                    .iter()
+                    .filter_map(|t| t.message.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+    }
+}
+
+async fn fresh(
+    o: &Options,
+    worker: &mut Worker,
+    ws: &Workspace,
+    site: &mut Site,
+    request: Value,
+    timeout: u64,
+) -> Result<()> {
+    let changed = site.changed();
+    if site.path.ends_with(".erb")
+        && let Err(e) = mutate::validate_erb(&changed)
+    {
+        site.status("CompileError", e.to_string());
+        return Ok(());
+    }
+    ws.edit(&site.path, &site.source, &changed)?;
+    let result: Result<()> = async {
+        if site.path.ends_with(".rb") {
+            let escaped = site.path.replace('\'', "'\\''");
+            if !worker.shell(&format!("ruby -c './{escaped}'")).await? {
+                site.status("CompileError", "Ruby syntax check failed");
+                return Ok(());
+            }
+        }
+        for cmd in &o.checker {
+            if !worker.shell(cmd).await? {
+                site.status("CompileError", format!("Checker rejected mutation: {cmd}"));
+                return Ok(());
+            }
+        }
+        classify(site, worker.run(request, None, timeout).await?);
+        Ok(())
+    }
+    .await;
+    ws.restore(&site.path, &site.source)?;
+    result
+}
+
+async fn execute(
+    o: Arc<Options>,
+    base: Arc<Baseline>,
+    files: Arc<Vec<String>>,
+    id: usize,
+    mut jobs: Vec<Site>,
+    tx: mpsc::Sender<Site>,
+) -> Result<()> {
+    let ws = Workspace::new(&o, &files)?;
+    let mut worker = Worker::new(&o, &ws.root, id)?;
+    if let Some(cmd) = &o.build_command {
+        ensure!(worker.shell(cmd).await?, "Worker build failed")
+    }
+    let eligible = |site: &Site| {
+        cfg!(target_os = "linux")
+            && o.preload != Preload::Off
+            && o.checker.is_empty()
+            && o.plugin.is_empty()
+            && !site.edit.static_site
+            && base.switched.contains_key(site.path.as_ref())
+    };
+    jobs.sort_by_key(|s| !eligible(s));
+    let mut loaded = false;
+    let mut uses = 0;
+    let mut installed = HashMap::new();
+    for mut site in jobs {
+        let req = json!({"files":base.files,"tests":site.record["coveredBy"],"active":site.index.to_string(),"mutant":site.record});
+        if eligible(&site) {
+            if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {
+                worker.stop();
+                if installed.is_empty() {
+                    for (path, code) in &base.switched {
+                        let original = std::fs::read_to_string(ws.root.join(path))?;
+                        ws.edit(path, &original, code)?;
+                        installed.insert(path, original);
+                    }
+                }
+                match worker.preload(json!({"files":base.files})).await {
+                    Ok(()) => {
+                        loaded = true;
+                        uses = 0;
+                    }
+                    Err(e) if o.preload == Preload::Auto => {
+                        if !o.no_warnings && !o.quiet {
+                            eprintln!("Preload unavailable, using fresh Ruby: {e:#}")
+                        }
+                        loaded = false;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if loaded {
+                let r = worker.run(req.clone(), None, base.timeout_ms).await?;
+                if r.timeout || r.error.is_some() {
+                    loaded = false;
+                    worker.stop();
+                }
+                classify(&mut site, r);
+                uses += 1;
+                tx.send(site).await?;
+                continue;
+            }
+        } else if o.preload == Preload::Required && !site.edit.static_site {
+            bail!("No safe preload for {}:{}", site.path, site.line)
+        }
+        worker.stop();
+        loaded = false;
+        for (path, original) in installed.drain() {
+            ws.restore(path, &original)?
+        }
+        fresh(&o, &mut worker, &ws, &mut site, req, base.timeout_ms).await?;
+        tx.send(site).await?;
+    }
+    Ok(())
+}
+
+fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
+    report::progress(o, &site.path, &site.record, done, total)?;
+    if std::env::var("RMT_EDITOR_PROGRESS").as_deref() == Ok("1") {
+        println!(
+            "{}",
+            json!({"file":site.path.as_ref(),"mutant":site.record})
+        );
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+pub async fn run(o: Options, mut project: Project) -> Result<bool> {
+    ensure!(
+        o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
+        "No matching mutations. Check --mutate or use --allow-empty"
+    );
+    for site in project
+        .sites
+        .iter_mut()
+        .filter(|s| s.pending() && s.edit.static_site)
+    {
+        static_policy(&o, site)?
+    }
+    if project.sites.is_empty() && !o.dry_run_only {
+        return report::finish(&o, &document(&o, &[], &[]));
+    }
+    ensure!(
+        o.runner.is_some() && !project.tests.is_empty(),
+        "No matching test files. Set --runner and --tests"
+    );
+    if o.verbose && !o.quiet {
+        eprintln!(
+            "Ruby {} with {:?}, {} files selected",
+            project.runtime,
+            o.runner,
+            project.tests.len()
+        )
+    }
+    let base = Arc::new(baseline(&o, &mut project).await?);
+    if o.dry_run_only {
+        if !o.quiet {
+            eprintln!(
+                "Original suite passed ({} tests). No mutations executed.",
+                base.tests.len()
+            );
+        }
+        return Ok(true);
+    }
+    let mut cache = crate::cache::Cache::open(&o, &project)?;
+    let o = Arc::new(o);
+    let total = project.sites.len();
+    let mut done = 0;
+    let mut jobs = Vec::new();
+    for site in &mut project.sites {
+        if site.pending() && !cache.reuse(site)? {
+            jobs.push(site.clone());
+        }
+    }
+    if o.reporter("event-recorder") {
+        report::event(
+            &o,
+            1,
+            "onMutationTestingPlanReady",
+            &document(&o, &project.sites, &base.tests),
+        )?;
+    }
+    for site in project.sites.iter().filter(|s| !s.pending()) {
+        done += 1;
+        progress(&o, site, done, total)?;
+    }
+    let count = o.workers()?.min(jobs.len());
+    let mut buckets = vec![Vec::new(); count];
+    for (i, site) in jobs.into_iter().enumerate() {
+        buckets[i % count].push(site);
+    }
+    let files = Arc::new(project.files);
+    let (tx, mut rx) = mpsc::channel(count.max(1));
+    let mut workers = JoinSet::new();
+    for (n, bucket) in buckets.into_iter().enumerate() {
+        workers.spawn(execute(
+            o.clone(),
+            base.clone(),
+            files.clone(),
+            n + 1,
+            bucket,
+            tx.clone(),
+        ));
+    }
+    drop(tx);
+    while let Some(site) = rx.recv().await {
+        done += 1;
+        cache.record(&site)?;
+        progress(&o, &site, done, total)?;
+        let i = site.index;
+        project.sites[i] = site;
+    }
+    while let Some(result) = workers.join_next().await {
+        result??;
+    }
+    ensure!(done == total, "Missing results");
+    let doc = document(&o, &project.sites, &base.tests);
+    cache.finish(&doc)?;
+    plugins::report(&o, &doc)?;
+    let pass = report::finish(&o, &doc)?;
+    if let Some(s) = project
+        .sites
+        .iter()
+        .find(|s| s.record["status"] == "RuntimeError")
+    {
+        bail!(
+            "Mutation at {}:{} had a runner error: {}",
+            s.path,
+            s.line,
+            s.record["statusReason"]
+        )
+    }
+    Ok(pass)
+}

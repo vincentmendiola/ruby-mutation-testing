@@ -637,6 +637,7 @@ fn runner_log_rejects_aliased_outputs() -> Result<()> {
         ("--json-file", "alias/new/../runner.log"),
         ("--event-dir", "alias/new/.."),
         ("--output", "alias/runner.log"),
+        ("--temp-dir", "alias/runner.log"),
         ("--html-file", "alias/runner.log/sub/report.html"),
     ] {
         rejects(
@@ -769,6 +770,11 @@ RSpec.configure do |config|
     puts "private stdout"
     raise ArgumentError, {message}
   end
+end
+if ENV["RMT_ACTIVE"]
+  formatter = Object.new
+  def formatter.message(*) = raise("private formatter error")
+  RSpec.configuration.reporter.register_listener(formatter, :message)
 end
 "#
         ),

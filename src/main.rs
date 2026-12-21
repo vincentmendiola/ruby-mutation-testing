@@ -89,6 +89,7 @@ fn conflicts_with_output(o: &Options, log: &Path) -> bool {
         same(file.as_deref().unwrap_or(&o.output.join(default)))
     };
     o.log_file.as_deref().is_some_and(same)
+        || !o.in_place && o.temp_dir.as_deref().is_some_and(same)
         || o.reporter("json") && report(&o.json_file, "mutation.json")
         || o.reporter("html") && report(&o.html_file, "mutation.html")
         || o.reporter("event-recorder")

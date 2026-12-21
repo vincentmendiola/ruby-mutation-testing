@@ -1,0 +1,368 @@
+use crate::Test;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    process::Command,
+};
+
+#[derive(Deserialize)]
+struct Metadata {
+    schema_version: String,
+    line_coverage: bool,
+    command_name: String,
+    #[serde(default)]
+    command_names: Vec<String>,
+    commit: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FileCoverage {
+    lines: Vec<serde_json::Value>,
+    #[serde(default)]
+    contexts: HashMap<usize, String>,
+}
+
+#[derive(Deserialize)]
+struct Branch {
+    line: usize,
+    column: usize,
+    hits: u64,
+}
+
+#[derive(Deserialize)]
+pub struct Coverage {
+    meta: Metadata,
+    coverage: HashMap<String, FileCoverage>,
+    #[serde(default)]
+    errors: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    contexts: Vec<String>,
+    #[serde(skip)]
+    branches: HashMap<String, Vec<Branch>>,
+    #[serde(skip)]
+    runner: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    sha256: String,
+    run_id: String,
+    runner: String,
+    expected: Vec<String>,
+    shards: Vec<Shard>,
+}
+
+#[derive(Deserialize)]
+struct Shard {
+    command_name: String,
+    status: String,
+    commit: String,
+    run_id: String,
+    runner: String,
+}
+
+impl Manifest {
+    fn verify(&self, commands: &[String], head: &str, data: &[u8]) -> Result<()> {
+        ensure!(
+            self.sha256 == format!("{:x}", Sha256::digest(data)),
+            "Coverage manifest checksum mismatch"
+        );
+        let expected: HashSet<_> = self.expected.iter().collect();
+        ensure!(
+            !self.run_id.is_empty()
+                && !expected.is_empty()
+                && expected.len() == self.expected.len()
+                && expected.len() == commands.len()
+                && expected == commands.iter().collect()
+                && expected.len() == self.shards.len()
+                && expected == self.shards.iter().map(|s| &s.command_name).collect(),
+            "Missing, duplicate or unexpected coverage shards"
+        );
+        for shard in &self.shards {
+            ensure!(
+                !shard.command_name.is_empty()
+                    && shard.status == "passed"
+                    && shard.commit == head
+                    && shard.run_id == self.run_id
+                    && shard.runner == self.runner,
+                "Failed, stale or incompatible coverage shard: {}",
+                shard.command_name
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Coverage {
+    pub fn load(
+        dir_or_file: &Path,
+        per_test: bool,
+        external: bool,
+        manifest: Option<&Path>,
+    ) -> Result<Self> {
+        let path = if dir_or_file.is_dir() {
+            dir_or_file.join("coverage.json")
+        } else {
+            dir_or_file.to_owned()
+        };
+        let data = fs::read(&path)
+            .with_context(|| format!("Reading SimpleCov report {}", path.display()))?;
+        let mut report: Self =
+            serde_json::from_slice(&data).context("Invalid SimpleCov coverage.json")?;
+        ensure!(
+            report.meta.schema_version.starts_with("1.") && report.meta.line_coverage,
+            "Expected SimpleCov JSON schema 1.x with line coverage"
+        );
+        ensure!(
+            report.errors.is_empty() && !report.coverage.is_empty(),
+            "Empty or errored SimpleCov report"
+        );
+        if external {
+            let git = Command::new("git")
+                .args(["rev-parse", "--verify", "HEAD"])
+                .output()?;
+            ensure!(
+                git.status.success(),
+                "Cannot establish HEAD for external coverage"
+            );
+            let head = std::str::from_utf8(&git.stdout)?.trim();
+            ensure!(
+                report.meta.commit.as_deref() == Some(head),
+                "External coverage commit missing or different from HEAD"
+            );
+            let meta = &mut report.meta;
+            if meta.command_names.is_empty() {
+                meta.command_names = meta.command_name.split(", ").map(str::to_owned).collect();
+            }
+            if let Some(path) = manifest {
+                let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)
+                    .context("Invalid coverage manifest")?;
+                manifest.verify(&meta.command_names, head, &data)?;
+                report.runner = Some(manifest.runner);
+            } else {
+                ensure!(
+                    meta.command_names.len() == 1,
+                    "Collated coverage requires --coverage-manifest"
+                );
+            }
+        } else {
+            let branches = path.with_file_name("branches.json");
+            if branches.try_exists()? {
+                report.branches = serde_json::from_slice(&fs::read(branches)?)?;
+            }
+        }
+        if per_test {
+            ensure!(
+                !report.contexts.is_empty() && report.contexts.iter().all(|s| !s.is_empty()),
+                "Missing per-test contexts: enable SimpleCov track_tests or select aggregate coverage explicitly"
+            );
+            for (path, file) in &report.coverage {
+                for (&index, bitmap) in &file.contexts {
+                    ensure!(
+                        index < report.contexts.len()
+                            && !bitmap.is_empty()
+                            && bitmap.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "Invalid context bitmap in {path}"
+                    );
+                }
+            }
+        } else {
+            report.contexts.clear();
+        }
+        Ok(report)
+    }
+
+    pub fn verify_runner(&self, runner: &str) -> Result<()> {
+        if let Some(expected) = &self.runner {
+            ensure!(
+                runner == expected,
+                "Coverage manifest is for {expected}, requested {runner}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn candidates(&self, path: &str, line: usize) -> Result<Option<Vec<String>>> {
+        let bit = line
+            .checked_sub(1)
+            .context("Coverage line numbers start at 1")?;
+        let Some(file) = self.coverage.get(path) else {
+            return Ok(None);
+        };
+        let Some(count) = file.lines.get(bit) else {
+            return Ok(None);
+        };
+        if count.is_null() || count == "ignored" {
+            return Ok(None);
+        }
+        let hits = count
+            .as_u64()
+            .with_context(|| format!("Invalid hit count at {path}:{line}"))?;
+        if self.contexts.is_empty() {
+            return Ok(Some(if hits == 0 { vec![] } else { vec!["*".into()] }));
+        }
+
+        // SimpleCov's hex bitmap is an arbitrary-width integer with line 1 in its low bit.
+        let mut tests = Vec::new();
+        for (&index, bitmap) in &file.contexts {
+            let Some(offset) = bitmap.len().checked_sub(1 + bit / 4) else {
+                continue;
+            };
+            let nibble = (bitmap.as_bytes()[offset] as char)
+                .to_digit(16)
+                .context("Invalid bitmap")?;
+            if nibble & (1 << (bit % 4)) != 0 {
+                tests.push(self.contexts[index].clone());
+            }
+        }
+        ensure!(
+            hits > 0 || tests.is_empty(),
+            "Conflicting coverage at {path}:{line}"
+        );
+        if hits > 0 && tests.is_empty() {
+            tests.push("<static>".into());
+        }
+        tests.sort_unstable();
+        tests.dedup();
+        Ok(Some(tests))
+    }
+
+    pub fn matching(&self, keys: &[String], tests: &[Test]) -> Result<Vec<String>> {
+        let mut wanted: HashSet<_> = keys.iter().map(String::as_str).collect();
+        let all = wanted.contains("*") || wanted.contains("<static>");
+        let mut matched = HashSet::new();
+        let mut ids = vec![];
+        for test in tests {
+            let location = format!("{}:{}", test.file, test.line);
+            let runner_id = test
+                .id
+                .split_once(':')
+                .map_or(test.id.as_str(), |(_, id)| id);
+            let mut found = all;
+            for key in [location.as_str(), &test.file, &test.id, runner_id] {
+                if let Some(&actual) = wanted.get(key) {
+                    matched.insert(actual);
+                    found = true;
+                }
+            }
+            if found {
+                ids.push(test.id.clone());
+            }
+        }
+        wanted.retain(|key| !matched.contains(key) && !matches!(*key, "*" | "<static>"));
+        ensure!(
+            wanted.is_empty(),
+            "Coverage contexts absent from baseline: {wanted:?}"
+        );
+        Ok(ids)
+    }
+
+    pub fn branch_hits(&self, path: &str, line: usize, column: usize) -> Option<u64> {
+        let mut matching = self
+            .branches
+            .get(path)?
+            .iter()
+            .filter(|b| b.line == line && b.column == column);
+        let hits = matching.next()?.hits;
+        matching.next().is_none().then_some(hits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_simplecov_bitmaps_and_preserves_duplicate_definitions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("coverage.json");
+        let mut lines = vec![json!(0); 131];
+        lines[..4].clone_from_slice(&[json!(1), json!(null), json!("ignored"), json!(3)]);
+        lines[130] = json!(1);
+        let mut report = json!({
+            "meta":{"schema_version":"1.3","line_coverage":true,"command_name":"RSpec"},
+            "coverage":{"app.rb":{"lines":lines, "contexts":{"0":format!("4{:032x}",8)}}},
+            "contexts":["spec/a_spec.rb:9"]
+        });
+        fs::write(&file, report.to_string())?;
+        fs::write(
+            dir.path().join("branches.json"),
+            r#"{"app.rb":[{"line":4,"column":6,"hits":0}]}"#,
+        )?;
+        let coverage = Coverage::load(dir.path(), true, false, None)?;
+        assert_eq!(coverage.candidates("app.rb", 1)?.unwrap(), ["<static>"]);
+        for line in [2, 3, 132] {
+            assert!(coverage.candidates("app.rb", line)?.is_none());
+        }
+        assert_eq!(coverage.candidates("app.rb", 5)?, Some(vec![]));
+        let keys = coverage.candidates("app.rb", 131)?.unwrap();
+        assert_eq!(keys, ["spec/a_spec.rb:9"]);
+        assert_eq!(coverage.candidates("app.rb", 4)?, Some(keys.clone()));
+        let examples: Vec<_> = (1..=2)
+            .map(|n| Test {
+                id: format!("rspec:spec/a_spec.rb[1:{n}]"),
+                file: "spec/a_spec.rb".into(),
+                line: 9,
+                name: "generated".into(),
+                status: "passed".into(),
+                duration_ms: 1,
+                message: None,
+            })
+            .collect();
+        assert_eq!(coverage.matching(&keys, &examples)?.len(), 2);
+        assert!(coverage.matching(&keys, &[]).is_err());
+        assert_eq!(coverage.branch_hits("app.rb", 4, 6), Some(0));
+        assert_eq!(coverage.branch_hits("app.rb", 4, 7), None);
+        for invalid in [json!([]), json!(null)] {
+            report["contexts"] = invalid;
+            fs::write(&file, report.to_string())?;
+            assert!(Coverage::load(&file, true, false, None).is_err());
+        }
+        report.as_object_mut().unwrap().remove("contexts");
+        fs::write(&file, report.to_string())?;
+        assert!(Coverage::load(&file, true, false, None).is_err());
+        assert_eq!(
+            Coverage::load(&file, false, false, None)?
+                .candidates("app.rb", 4)?
+                .unwrap(),
+            ["*"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checks_every_expected_shard_and_report_identity() -> Result<()> {
+        let data = b"collated";
+        let commands = vec![String::from("A"), String::from("B")];
+        let fixture = json!({
+            "sha256":format!("{:x}",Sha256::digest(data)), "run_id":"ci-2","runner":"rspec",
+            "expected":commands,"shards":commands.iter().map(|name|json!({
+                "command_name":name,"status":"passed","commit":"abc","run_id":"ci-2","runner":"rspec"
+            })).collect::<Vec<_>>()
+        });
+        let mut manifest: Manifest = serde_json::from_value(fixture.clone())?;
+        manifest.verify(&commands, "abc", data)?;
+        assert!(manifest.verify(&commands, "abc", b"other").is_err());
+        assert!(manifest.verify(&commands[..1], "abc", data).is_err());
+        for (field, value) in [
+            ("status", "failed"),
+            ("commit", "def"),
+            ("run_id", "ci-1"),
+            ("runner", "minitest"),
+            ("command_name", "A"),
+        ] {
+            let mut changed = fixture.clone();
+            changed["shards"][1][field] = json!(value);
+            let invalid: Manifest = serde_json::from_value(changed)?;
+            assert!(invalid.verify(&commands, "abc", data).is_err());
+        }
+        manifest.shards.pop();
+        assert!(manifest.verify(&commands, "abc", data).is_err());
+        Ok(())
+    }
+}

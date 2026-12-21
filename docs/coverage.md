@@ -1,0 +1,30 @@
+# Reuse a SimpleCov baseline
+
+Start SimpleCov 1.3.2 in the normal CI job before loading application code. With RSpec, load RSpec Core first so SimpleCov can install its example hook. Configure the existing SimpleCov block with `track_tests` and `formats :json` (or `formats :html, :json`). Include `cover_views` for Rails templates. Use separate processes for parallel tests. Threaded suites share counters and cannot attribute hits to individual tests.
+
+Pass the [public JSON report](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Formatters.md#json-schema-for-coveragejson) with `--coverage-file coverage/coverage.json`. Use a clean checkout of the exact tested commit, including the synthetic merge if CI used one. The command checks the report's Git commit against HEAD. A report alone cannot establish whether a single test job ran every intended test or had uncommitted changes. Publish artifacts only from successful jobs on clean checkouts.
+
+## Parallel CI
+
+Give every shard a unique SimpleCov command name and an empty output directory. Collect each shard's `.resultset.json`, run `SimpleCov.collate` with JSON formatting on the same revision and keep the [test contexts](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Configuration.md#tracking-which-test-covers-each-line) enabled everywhere. Collating tracked and untracked results drops the map.
+
+Supply `--coverage-manifest manifest.json` for merged reports. Derive `expected` from the CI matrix before tests run. Record each shard's actual command name, status, Git HEAD, runner and workflow run including retry attempt in its own job. Have the collector assemble those records and compute the lowercase SHA-256 of the final coverage.json bytes. For example, replace the placeholders in this two-shard manifest with your CI values.
+
+```json
+{
+  "sha256": "<64 hex digits>",
+  "run_id": "7219-1",
+  "runner": "rspec",
+  "expected": ["spec-1", "spec-2"],
+  "shards": [
+    {"command_name":"spec-1","status":"passed","commit":"<full SHA>","run_id":"7219-1","runner":"rspec"},
+    {"command_name":"spec-2","status":"passed","commit":"<full SHA>","run_id":"7219-1","runner":"rspec"}
+  ]
+}
+```
+
+Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists multiple command names. Always pass it for sharded jobs, including when a missing shard could leave only one command in the report. A single remaining command is indistinguishable from a single-job run.
+
+## Selection semantics
+
+The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.

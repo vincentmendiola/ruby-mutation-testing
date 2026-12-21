@@ -70,7 +70,7 @@ Dir.mktmpdir("rmt-consumer") do |dir|
           Store.initialize!
         CODE
         %w[test/test_subject.rb spec/subject_spec.rb].each do |path|
-          source = File.read(path).sub("Price.double(5)", 'ActionView::Base.with_empty_template_cache.empty.render(inline: File.read("app/views/price.html.erb")).to_i')
+          source = File.read(path).sub("Price.double(5)", 'ActionController::Base.render(template: "price").to_i')
           File.write(path, %(require_relative "../config/environment"\n) + source)
         end
       end

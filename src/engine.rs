@@ -143,6 +143,7 @@ async fn prepare(o: &Options, worker: &mut Worker) -> Result<Vec<BTreeMap<String
     Ok(checks)
 }
 
+#[derive(Default)]
 struct Baseline {
     checks: Vec<BTreeMap<String, usize>>,
     tests: Vec<Test>,
@@ -631,7 +632,13 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
             project.tests.len()
         ),
     )?;
-    let base = Arc::new(baseline(&o, &mut project).await?);
+    let base = Arc::new(
+        if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
+            Baseline::default()
+        } else {
+            baseline(&o, &mut project).await?
+        },
+    );
     if o.dry_run_only {
         if !o.quiet {
             eprintln!(

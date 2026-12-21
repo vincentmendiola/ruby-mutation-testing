@@ -80,20 +80,19 @@ fn original(response: Response) -> Result<Vec<Test>> {
     Ok(response.tests)
 }
 
-async fn prepare(o: &Options, worker: &mut Worker) -> Result<()> {
+async fn prepare(o: &Options, worker: &mut Worker) -> Result<Vec<BTreeMap<String, usize>>> {
     if let Some(cmd) = &o.build_command {
         ensure!(worker.shell(cmd).await?, "Build command failed: {cmd}");
     }
+    let mut checks = Vec::new();
     for cmd in &o.checker {
-        ensure!(
-            worker.shell(cmd).await?,
-            "Checker failed on the unmodified project: {cmd}"
-        )
+        checks.push(worker.diagnostics(cmd).await?);
     }
-    Ok(())
+    Ok(checks)
 }
 
 struct Baseline {
+    checks: Vec<BTreeMap<String, usize>>,
     tests: Vec<Test>,
     files: Vec<String>,
     timeout_ms: u64,
@@ -131,7 +130,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     };
     let workspace = Workspace::new(o, &project.files)?;
     let mut worker = Worker::new(o, &workspace.root, 0)?;
-    prepare(o, &mut worker).await?;
+    let checks = prepare(o, &mut worker).await?;
     let dir = tempfile::tempdir()?;
     let request = json!({"files":files,"locations":locations,"bail":false});
     let capture = imported.is_none() && o.coverage != CoverageMode::Off;
@@ -258,6 +257,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     }
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
     Ok(Baseline {
+        checks,
         files,
         tests,
         timeout_ms,
@@ -301,7 +301,7 @@ async fn fresh(
     ws: &Workspace,
     site: &mut Site,
     request: Value,
-    timeout: u64,
+    base: &Baseline,
 ) -> Result<()> {
     let changed = site.changed();
     if site.path.ends_with(".erb")
@@ -319,13 +319,17 @@ async fn fresh(
                 return Ok(());
             }
         }
-        for cmd in &o.checker {
-            if !worker.shell(cmd).await? {
-                site.status("CompileError", format!("Checker rejected mutation: {cmd}"));
+        for (cmd, original) in o.checker.iter().zip(&base.checks) {
+            let diagnostics = worker.diagnostics(cmd).await?;
+            if let Some((diagnostic, _)) = diagnostics
+                .iter()
+                .find(|(line, n)| **n > original.get(*line).copied().unwrap_or_default())
+            {
+                site.status("CompileError", diagnostic.clone());
                 return Ok(());
             }
         }
-        classify(site, worker.run(request, None, timeout).await?);
+        classify(site, worker.run(request, None, base.timeout_ms).await?);
         Ok(())
     }
     .await;
@@ -407,7 +411,7 @@ async fn execute(
         for (path, original) in installed.drain() {
             ws.restore(path, &original)?
         }
-        fresh(&o, &mut worker, &ws, &mut site, req, base.timeout_ms).await?;
+        fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
         tx.send(site).await?;
     }
     Ok(())

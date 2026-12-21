@@ -349,3 +349,23 @@ fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
     rejects(root, &["discover"], "configuration version")?;
     Ok(())
 }
+
+#[test]
+fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let check = "echo existing; if grep -q 'age > 18' lib/age.rb; then echo new; fi; exit 1";
+    let results = mutants(dir.path(), &["--checker", check, "--coverage", "off"])?;
+    let changed = results
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(changed["status"], "CompileError");
+    assert_eq!(changed["statusReason"], "new");
+    assert!(results.iter().any(|m| m["status"] == "Killed"));
+    rejects(
+        dir.path(),
+        &["run", "--checker", "exit 2"],
+        "Project checker failed",
+    )?;
+    Ok(())
+}

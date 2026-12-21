@@ -294,6 +294,52 @@ impl Worker {
         unreachable!()
     }
 
+    /// Checkers use exit 1 for diagnostics and other failures for broken tooling.
+    pub async fn diagnostics(
+        &self,
+        cmd: &str,
+    ) -> Result<std::collections::BTreeMap<String, usize>> {
+        let output = self.scratch.path().join("checker.log");
+        let file = fs::File::create(&output)?;
+        let mut group = Group::spawn(
+            self.command("sh")
+                .args(["-c", cmd])
+                .stderr(file.try_clone()?)
+                .stdout(file),
+        )?;
+        let status = timeout(
+            Duration::from_secs(self.options.baseline_timeout),
+            group.child.wait(),
+        )
+        .await
+        .context("Project checker timed out")??;
+        let mut counts = std::collections::BTreeMap::new();
+        if status.success() {
+            return Ok(counts);
+        }
+        ensure!(
+            status.code() == Some(1),
+            "Project checker failed ({status}). Verify the command and dependencies"
+        );
+        ensure!(
+            fs::metadata(&output)?.len() <= 16 * 1024 * 1024,
+            "Checker output exceeds 16 MiB"
+        );
+        for line in fs::read_to_string(&output)?
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let diagnostic = line.replace(self.root.to_string_lossy().as_ref(), ".");
+            *counts.entry(diagnostic).or_default() += 1;
+        }
+        ensure!(
+            !counts.is_empty(),
+            "Project checker returned 1 without diagnostics"
+        );
+        Ok(counts)
+    }
+
     pub async fn shell(&mut self, cmd: &str) -> Result<bool> {
         let mut group = Group::spawn(self.command("sh").args(["-c", cmd]))?;
         let status = timeout(

@@ -247,7 +247,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     // A method definition and its body can occupy one line. A
                     // load-time line hit alone cannot tell which expression ran.
                     uncertain.insert(site.index);
-                } else if !counterless {
+                } else if counterless {
+                    // Array entry locations can narrow an import. Validate them
+                    // even though only the switch can prove which tests reached it.
+                    if !contexts.iter().any(|key| key == "*") {
+                        c.matching(&contexts, &tests)?;
+                    }
+                } else {
                     let mut matched = c.matching(&contexts, &tests)?;
                     matched.sort();
                     ids = Some(matched);

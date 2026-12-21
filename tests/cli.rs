@@ -757,6 +757,17 @@ end
     rejects(root, &verify, "lib/untracked.rb")?;
     fs::remove_file(root.join("lib/untracked.rb"))?;
 
+    // A valid candidate must not hide a stale imported array entry context.
+    let mut stale = data.clone();
+    stale["contexts"] = serde_json::json!(["spec/price_spec.rb:3", "spec/price_spec.rb:999"]);
+    stale["coverage"][SOURCE]["contexts"] = serde_json::json!({"0":"4", "1":"4"});
+    fs::write(root.join(file), stale.to_string())?;
+    rejects(
+        root,
+        &[&verify[..], &["--exclude", "MethodBody,ArrayDeclaration"]].concat(),
+        "Coverage contexts absent from baseline",
+    )?;
+
     // No usable enclosing counter must widen selection, never borrow a nearby test.
     let mut wide = data.clone();
     wide["coverage"][SOURCE]["lines"][2] = Value::Null;

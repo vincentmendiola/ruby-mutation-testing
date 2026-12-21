@@ -12,7 +12,7 @@ fn mutants(file: &Value) -> &[Value] {
     file["mutants"].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn percentage<'a>(items: impl Iterator<Item = &'a Value>) -> f64 {
+fn percentage<'a>(items: impl Iterator<Item = &'a Value>) -> Option<f64> {
     let mut detected = 0;
     let mut missed = 0;
     for item in items {
@@ -23,12 +23,12 @@ fn percentage<'a>(items: impl Iterator<Item = &'a Value>) -> f64 {
         }
     }
     if detected + missed == 0 {
-        return 100.0;
+        return None;
     }
-    100.0 * detected as f64 / (detected + missed) as f64
+    Some(100.0 * detected as f64 / (detected + missed) as f64)
 }
 
-pub fn score(report: &Value) -> f64 {
+pub fn score(report: &Value) -> Option<f64> {
     percentage(
         report["files"]
             .as_object()
@@ -102,7 +102,11 @@ pub fn progress(
     Ok(())
 }
 
-fn dashboard(o: &Options, report: &Value, value: f64) -> Result<()> {
+fn dashboard(o: &Options, report: &Value, value: Option<f64>) -> Result<()> {
+    ensure!(
+        !o.score_only || value.is_some(),
+        "Cannot upload a score without valid mutations"
+    );
     let project = o
         .dashboard_project
         .clone()
@@ -167,7 +171,9 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
         .as_object()
         .context("Missing report files")?;
     let value = score(report);
-    let passed = o.threshold.is_none_or(|threshold| value >= threshold);
+    let passed = o
+        .threshold
+        .is_none_or(|threshold| value.is_some_and(|v| v >= threshold));
     if !o.quiet && (o.reporter("dots") || o.reporter("progress") && io::stderr().is_terminal()) {
         eprintln!();
     }
@@ -184,16 +190,22 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
     let text = o.reporter("clear-text") && !o.quiet;
     let html = o.reporter("html");
     if text || html {
-        let title = format!("Mutation score {value:.2}% · {count} mutants");
+        let label = |n: Option<f64>| n.map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}%"));
+        let title = format!("Mutation score {} · {count} mutants", label(value));
         let mut page = format!(
             r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><style>body{{font:1rem/1.6 system-ui;margin:4% auto;max-width:70rem;padding:1rem;color:#172638}}summary{{cursor:pointer;font-weight:bold}}details{{padding:1rem;border-bottom:1px solid #ccc}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5fa;padding:1em}}</style><h1>{title}</h1>"#
         );
         for (path, file) in files {
             let items = mutants(file);
             let pct = percentage(items.iter());
-            if text && !(o.skip_full && pct == 100.) {
+            if text && !(o.skip_full && pct == Some(100.)) {
                 if !o.hide_score_table {
-                    println!("{pct:6.2}%  {}  {}", items.len(), path.escape_default());
+                    println!(
+                        "{:>7}  {}  {}",
+                        label(pct),
+                        items.len(),
+                        path.escape_default()
+                    );
                 }
                 if !o.hide_mutants {
                     for m in items {
@@ -221,7 +233,8 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
             }
             if html {
                 page.push_str(&format!(
-                    "<details><summary>{pct:.2}% · {} · {} mutants</summary><ol>",
+                    "<details><summary>{} · {} · {} mutants</summary><ol>",
+                    label(pct),
                     html_escape(path),
                     items.len()
                 ));
@@ -246,14 +259,16 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
             }
         }
         if text {
-            let color = if value >= o.high {
+            let color = if value.is_none() {
+                0
+            } else if value >= Some(o.high) {
                 32
-            } else if value >= o.low {
+            } else if value >= Some(o.low) {
                 33
             } else {
                 31
             };
-            let icon = if !o.emojis {
+            let icon = if !o.emojis || value.is_none() {
                 ""
             } else if passed {
                 "✅ "
@@ -314,7 +329,7 @@ mod tests {
         let report = json!({"files":{"a.rb":{"source":"<script>","mutants":items}}});
         progress(&o, "a.rb", &items[0], 1, items.len())?;
         assert!(finish(&o, &report)?);
-        assert_eq!(score(&report), 50.);
+        assert_eq!(score(&report), Some(50.));
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(o.output.join("mutation.json"))?)?,
             report
@@ -329,6 +344,12 @@ mod tests {
         );
         o.threshold = Some(50.01);
         assert!(!finish(&o, &report)?);
+        let empty = json!({"files":{"b.rb":{"mutants":[{"status":"Ignored"}]}}});
+        assert_eq!(score(&empty), None);
+        assert!(!finish(&o, &empty)?);
+        assert!(fs::read_to_string(o.output.join("mutation.html"))?.contains("Mutation score N/A"));
+        o.threshold = None;
+        assert!(finish(&o, &empty)?);
         Ok(())
     }
 }

@@ -141,6 +141,7 @@ module RubyMutationTesting
 
     def initialize(request)
       @request = request
+      $stdout.sync = true if request["runner_log"]
       @results = []
       @output = request.fetch("output")
       @root = Pathname.pwd

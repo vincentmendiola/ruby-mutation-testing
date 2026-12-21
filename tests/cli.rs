@@ -395,6 +395,26 @@ fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
 }
 
 #[test]
+fn runner_log_preserves_output_before_timeout() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", "print 'before timeout'; sleep 30")?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("timeout.log");
+    rejects(
+        dir.path(),
+        &[
+            "run",
+            "--baseline-timeout",
+            "2",
+            "--runner-log",
+            path.to_str().unwrap(),
+        ],
+        "timed out",
+    )?;
+    assert!(fs::read_to_string(path)?.contains("before timeout"));
+    Ok(())
+}
+
+#[test]
 fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = project(CODE, "spec/age_spec.rb", SPEC)?;

@@ -161,6 +161,7 @@ impl Worker {
         request["output"] = json!(output);
         request["worker"] = json!(self.worker);
         request["preload"] = json!(preload);
+        request["runner_log"] = json!(self.options.runner_output.is_some());
         if !self.options.plugin.is_empty() {
             let plugins = self
                 .options

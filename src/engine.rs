@@ -51,29 +51,60 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
     Ok(vec!["*".into()])
 }
 
-fn narrow(project: &Project, coverage: &Coverage) -> Result<(Vec<String>, Vec<String>)> {
+async fn narrow(
+    project: &Project,
+    coverage: &Coverage,
+    worker: &mut Worker,
+    o: &Options,
+    request: &mut Value,
+    limit: u64,
+) -> Result<Vec<String>> {
     let mut locations = BTreeSet::new();
     let mut files = BTreeSet::new();
+    let mut discover = false;
     let known: HashSet<_> = project.tests.iter().map(String::as_str).collect();
     for site in project.sites.iter().filter(|s| s.pending()) {
         if site.edit.static_site {
-            return Ok((project.tests.clone(), vec![]));
+            return Ok(project.tests.clone());
         }
         for key in keys(coverage, site)? {
             let Some((file, line)) = key.rsplit_once(':') else {
-                return Ok((project.tests.clone(), vec![]));
+                return Ok(project.tests.clone());
             };
-            if !known.contains(file) || line.parse::<usize>().is_err() {
-                return Ok((project.tests.clone(), vec![]));
+            if line.parse::<usize>().is_err()
+                || (o.runner.as_deref() != Some("rspec") && !known.contains(file))
+            {
+                return Ok(project.tests.clone());
             }
+            discover |= !known.contains(file);
             files.insert(file.to_owned());
             locations.insert(key);
         }
     }
     if files.is_empty() {
-        return Ok((project.tests.clone(), vec![]));
+        return Ok(project.tests.clone());
     }
-    Ok((files.into_iter().collect(), locations.into_iter().collect()))
+    let locations: Vec<_> = locations.into_iter().collect();
+    if !discover {
+        request["locations"] = json!(locations);
+        return Ok(files.into_iter().collect());
+    }
+
+    // Shared definitions can belong to several rerun files. Let RSpec enumerate
+    // every instance, then require those exact IDs in the real baseline.
+    let discovery = json!({"files":project.tests,"dry_run":true,"bail":false});
+    if let Ok(response) = worker.run(discovery, None, limit).await
+        && let Ok(examples) = original(response)
+        && let Ok(ids) = coverage.matching(&locations, &examples)
+        && ids.iter().all(|id| {
+            id.strip_prefix("rspec:")
+                .and_then(|id| id.rsplit_once('['))
+                .is_some_and(|(path, scope)| known.contains(path) && scope.ends_with(']'))
+        })
+    {
+        request["tests"] = json!(ids);
+    }
+    Ok(project.tests.clone())
 }
 
 fn original(response: Response) -> Result<Vec<Test>> {
@@ -137,20 +168,24 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         .as_ref()
         .map(|path| Coverage::load(path, per_test, true, o.coverage_manifest.as_deref()))
         .transpose()?;
-    let (mut files, locations) = if let Some(c) = &imported {
+    if let Some(c) = &imported {
         c.verify_runner(o.runner.as_deref().unwrap())?;
-        narrow(project, c)?
-    } else {
-        (project.tests.clone(), vec![])
-    };
+    }
     let workspace = Workspace::new(o, &project.files)?;
     let mut worker = Worker::new(o, &workspace.root, 0)?;
     let checks = prepare(o, &mut worker).await?;
+    let limit = o.baseline_timeout.saturating_mul(1000);
+    let mut request = json!({"bail":false});
+    let mut files = if let Some(c) = &imported {
+        narrow(project, c, &mut worker, o, &mut request, limit).await?
+    } else {
+        project.tests.clone()
+    };
+    let narrowed = request.get("tests").is_some() || request.get("locations").is_some();
+    request["files"] = json!(files);
     let dir = tempfile::tempdir()?;
-    let request = json!({"files":files,"locations":locations,"bail":false});
     let capture = o.coverage != CoverageMode::Off;
     let start = Instant::now();
-    let limit = o.baseline_timeout.saturating_mul(1000);
     let mut tests = original(
         worker
             .run(request.clone(), capture.then_some(dir.path()), limit)
@@ -316,7 +351,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     }
     // A boot-time value can be observed by tests which never call its
     // initializer. Recheck all selected tests against the original sources.
-    if !locations.is_empty()
+    if narrowed
         && project
             .sites
             .iter()

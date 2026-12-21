@@ -38,3 +38,7 @@ The CLI starts each preloader in a private process group as a Linux child subrea
 ## Boot-time coverage
 
 Immediately before the first Minitest test or RSpec example, the runner snapshots SimpleCov's active counters without resetting them. The local `startup.json` records positive line numbers and entered branches by source path. This lets the engine distinguish a method called during boot and again by tests from one called only by tests. Imported CI reports still need a local baseline because the public per-test maps alone cannot distinguish those cases.
+
+## Shared RSpec examples
+
+When an imported definition location falls outside the configured spec files, the runner uses RSpec dry-run discovery to find every matching scoped example ID. Discovery loads all configured spec files, including their top-level code, but skips example bodies. The baseline runs the matching IDs from each consuming file. If discovery fails, a location is missing or a rerun file is outside the configured set, the runner uses the full baseline. The usual coverage checks still reject unresolved contexts.

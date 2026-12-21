@@ -299,3 +299,16 @@ fn a_definition_hit_does_not_cover_an_unexecuted_method_body() -> Result<()> {
     assert_eq!(rhs["status"], "NoCoverage", "{rhs}");
     Ok(())
 }
+
+#[test]
+fn explicit_full_suite_mode_never_invents_test_coverage() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let results = mutants(dir.path(), &["--coverage", "off"])?;
+    assert!(
+        results
+            .iter()
+            .all(|m| m.get("coveredBy").is_none() && m["testsCompleted"] == 1)
+    );
+    assert!(results.iter().any(|m| m["status"] == "Killed"));
+    Ok(())
+}

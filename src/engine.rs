@@ -150,12 +150,11 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     } else {
         imported
     };
-    let mut all = tests.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
-    all.sort();
+
     let mut uncertain = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for site in project.sites.iter_mut().filter(|s| s.pending()) {
-        let mut ids = all.clone();
+        let mut ids = None;
         if let Some(c) = &coverage
             && !site.edit.static_site
         {
@@ -165,17 +164,22 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 // load-time line hit alone cannot tell which expression ran.
                 uncertain.insert(site.index);
             } else {
-                ids = c.matching(&contexts, &tests)?;
-                ids.sort();
+                let mut matched = c.matching(&contexts, &tests)?;
+                matched.sort();
+                ids = Some(matched);
             }
         }
         if !site.pending() {
             continue;
         }
-        if ids.is_empty() {
-            site.status("NoCoverage", "No tests reached this line");
+        if let Some(ids) = ids {
+            if ids.is_empty() {
+                site.status("NoCoverage", "No tests reached this line");
+            }
+            if per_test || ids.is_empty() {
+                site.record["coveredBy"] = json!(ids);
+            }
         }
-        site.record["coveredBy"] = json!(ids);
         if site.pending()
             && !site.edit.static_site
             && !o.in_place
@@ -355,8 +359,9 @@ async fn execute(
     let mut preload_failed = false;
     let mut uses = 0;
     let mut installed = HashMap::new();
+    let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
     for mut site in jobs {
-        let req = json!({"files":base.files,"tests":site.record["coveredBy"],"active":site.index.to_string(),"mutant":site.record});
+        let req = json!({"files":base.files,"tests":site.record.get("coveredBy").unwrap_or(&all_tests),"active":site.index.to_string(),"mutant":site.record});
         if !preload_failed && eligible(&site) {
             if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {
                 worker.stop();

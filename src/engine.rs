@@ -482,7 +482,7 @@ async fn execute(
     id: usize,
     mut jobs: Vec<Site>,
     tx: mpsc::Sender<Site>,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
     let ws = Workspace::new(&o, &files)?;
     let mut worker = Worker::new(&o, &ws.root, id)?;
     if let Some(cmd) = &o.build_command {
@@ -557,7 +557,7 @@ async fn execute(
         fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
         tx.send(site).await?;
     }
-    Ok(())
+    Ok((worker.preloaded, worker.fresh))
 }
 
 fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
@@ -665,10 +665,19 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
         let i = site.index;
         project.sites[i] = site;
     }
+    let (mut preloaded, mut fresh) = (0, 0);
     while let Some(result) = workers.join_next().await {
-        result??;
+        let (p, f) = result??;
+        preloaded += p;
+        fresh += f;
     }
     ensure!(done == total, "Missing results");
+    if o.verbose {
+        o.log(
+            Level::Info,
+            &format!("Mutations executed: {preloaded} preloaded, {fresh} fresh"),
+        )?;
+    }
     let doc = document(&o, &project.sites, &base.tests);
     cache.finish(&doc)?;
     plugins::report(&o, &doc)?;

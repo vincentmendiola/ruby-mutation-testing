@@ -366,7 +366,7 @@ fn incremental_run_reuses_exact_results_and_invalidates_edited_tests() -> Result
 }
 
 #[test]
-fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
+fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     let source = format!("{CODE}\ndef unrelated = true\n");
     let dir = project(&source, "test/age_test.rb", MINI)?;
     let root = dir.path();
@@ -402,6 +402,18 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         .as_array()
         .context("Expected PR edits")?;
     assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+    let out = run(
+        root,
+        &["discover", "--pr", "HEAD^", "--diff-scope", "files"],
+    )?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(
+        report["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["location"]["start"]["line"] == 5)
+    );
     fs::write(root.join(SOURCE), &source)?;
     rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
     let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
@@ -428,6 +440,12 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         let report: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(report["files"], serde_json::json!({}));
     }
+    let out = run(
+        root,
+        &["discover", "--pr", "HEAD^", "--diff-scope", "files"],
+    )?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(report["files"][moved].is_object());
     fs::write(root.join(moved), source.replace("18", "17"))?;
     fs::write(
         root.join("test/age_test.rb"),
@@ -456,6 +474,33 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
     let out = run(root, &["discover", "--pr", "HEAD^"])?;
     let report: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(report["files"], serde_json::json!({}));
+
+    fs::write(
+        root.join("scope.json"),
+        r#"{"pr":"HEAD^","diff_scope":"files","mutate":["lib/**/*.rb","!lib/excluded.rb"]}"#,
+    )?;
+    fs::write(root.join("lib/new.rb"), CODE)?;
+    fs::write(root.join("lib/excluded.rb"), "def (")?;
+    fs::write(root.join("outside.rb"), CODE)?;
+    git(&["add", "lib", "outside.rb"])?;
+    git(&["commit", "-qm", "feat: add sources"])?;
+    let out = run(root, &["discover", "--config", "scope.json"])?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["files"].as_object().unwrap().len(), 1);
+    assert!(report["files"]["lib/new.rb"].is_object());
+    fs::create_dir(root.join("spec"))?;
+    fs::write(root.join("spec/age_spec.rb"), SPEC)?;
+    rejects(
+        root,
+        &["discover", "--config", "scope.json"],
+        "Both Minitest and RSpec",
+    )?;
+    git(&["rm", "lib/new.rb"])?;
+    git(&["commit", "-qm", "chore: remove source"])?;
+    run(
+        root,
+        &["run", "--config", "scope.json", "--threshold", "100"],
+    )?;
     Ok(())
 }
 
@@ -638,6 +683,73 @@ fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache()
     }
     rejects(root, &["discover", "--high", "80.5"], "invalid value")?;
     run(root, &["discover", "--threshold", "92.5"])?;
+    Ok(())
+}
+
+#[test]
+fn verbose_counts_mutations_by_execution_mode() -> Result<()> {
+    let dir = project(
+        "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",
+        "test/age_test.rb",
+        MINI,
+    )?;
+    for mode in ["off", "auto"] {
+        let output = run(
+            dir.path(),
+            &[
+                "run",
+                "--verbose",
+                "--preload",
+                mode,
+                "--reporters",
+                "json",
+                "--mutate",
+                "lib/age.rb:3",
+                "--exclude",
+                "MethodBody,ConditionalExpression",
+            ],
+        )?;
+        let expected = if cfg!(target_os = "linux") && mode == "auto" {
+            "Mutations executed: 2 preloaded, 0 fresh"
+        } else {
+            "Mutations executed: 0 preloaded, 2 fresh"
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn verbose_preload_fallback_identifies_the_blocker_and_counts_fresh_runs() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    fs::create_dir(dir.path().join("config"))?;
+    fs::write(
+        dir.path().join("config/environment.rb"),
+        "thread = Thread.new { sleep }\nthread.name = 'SL Appenders'\n",
+    )?;
+    let out = run(
+        dir.path(),
+        &[
+            "run",
+            "--verbose",
+            "--concurrency",
+            "1",
+            "--reporters",
+            "json",
+            "--mutate",
+            "lib/age.rb:2:17-2:17",
+            "--exclude",
+            "MethodBody,LogicalOperator,ConditionalExpression",
+        ],
+    )?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SL Appenders"), "{stderr}");
+    assert!(
+        stderr.contains("Mutations executed: 0 preloaded, 2 fresh"),
+        "{stderr}"
+    );
     Ok(())
 }
 

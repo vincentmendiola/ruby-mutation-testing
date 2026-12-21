@@ -1,6 +1,6 @@
 # Mutation reports
 
-Choose one or more reporters with `--reporters clear-text,progress,html,json`. The default is `clear-text,progress,html`. The score is the number killed or timed out divided by that count plus survivors and uncovered mutations. Ignored mutations and compile or runtime errors are excluded. With no valid mutations the score is N/A. A configured threshold fails and score-only uploads are rejected. If every attempted edit fails to compile, the CLI writes diagnostics and exits with status 2 even in report-only mode. Check the mutant count and error dispositions alongside the score. Use `--threshold 80` to fail below 80% before rounding. The high and low settings control terminal colors independently.
+Choose one or more reporters with `--reporters clear-text,progress,html,json`. The default is `clear-text,progress,html`. The score is the number killed or timed out divided by that count plus survivors and uncovered mutations. Ignored mutations and compile or runtime errors are excluded. With no valid mutations the score is N/A. A configured threshold fails and score-only uploads are rejected. An empty `--diff-scope files` selection skips both the threshold and dashboard upload. If every attempted edit fails to compile, the CLI writes diagnostics and exits with status 2 even in report-only mode. Check the mutant count and error dispositions alongside the score. Use `--threshold 80` to fail below 80% before rounding. The high and low settings control terminal colors independently.
 
 | Reporter | Output |
 | --- | --- |

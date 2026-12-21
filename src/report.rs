@@ -1,4 +1,4 @@
-use crate::options::Options;
+use crate::options::{DiffScope, Options};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -375,6 +375,9 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
                 .any(|m| m["status"] == "CompileError"),
         "No valid mutations. Check compilation errors in the report."
     );
+    if o.diff_scope == DiffScope::Files && files.is_empty() {
+        return Ok(true);
+    }
     if o.reporter("dashboard") {
         if files
             .values()

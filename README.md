@@ -54,7 +54,8 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
   --incremental --reporters clear-text,json,html
 ```
 
-- Fetch the comparison base and sufficient history for a merge base. The CLI checks tracked changes between the merge base and HEAD. It rejects dirty tracked files. Empty and deletion-only diffs select zero edits.
+- Fetch the comparison base and sufficient history for a merge base. The CLI checks tracked changes between the merge base and HEAD. It rejects dirty tracked files. For a push, use the previous commit SHA as the base, for example `--pr "$BEFORE_SHA"`.
+- By default, `--diff-scope lines` selects mutations overlapping changed lines. Add `--diff-scope files` to `--pr BASE` (or set `"diff_scope": "files"` in JSON) to include untouched methods in changed files. Added files and rename destinations count, including pure renames. Deleted files do not. Source globs, exclusions and ranges still apply. If file mode selects no mutations, a normal run writes local reports and exits successfully without running tests, enforcing a threshold or uploading to the dashboard.
 - Imported coverage narrows the unmodified baseline to relevant test definitions when possible. A missing report, stale commit, unresolved test map or inconsistent shard evidence stops the run. Without an import the tool captures SimpleCov itself. Avoid a second unconditional `SimpleCov.start` in your test helper.
 - The default is **report only**. Add `--threshold 80` to require 80% on the selected mutations. An unmet threshold returns 1. Invalid input, failing original tests and broken workers return 2. A normal report returns 0.
 - `--incremental` journals completed results under `reports/mutation`. Persist the snapshot and journal across jobs in a trusted cache. A repeat still checks the baseline. Edits to code, helpers, test dependencies or run settings invalidate affected evidence conservatively. Scoped runs write a separate partial `project.json`. Only the selected mutations count toward the threshold. Use `--force` to rerun the selection.
@@ -74,6 +75,8 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
 | Debug | Use `--verbose`, `--log-file FILE --file-log-level trace`, `--keep-temp`, or `--preload off`. See `run --help` for the full list. |
 | Check code | `--build-command` prepares the copy. Repeat `--checker` with project commands. Exit 0 is clean, 1 emits stable line diagnostics, other failures abort. New diagnostics become CompileError. |
 | Extend | [Ruby plugins](docs/plugins.md) support ignore, checker, runner and reporter hooks. |
+
+Use `--verbose` to see up to eight blocking thread names or Ruby source basenames for unnamed threads. The execution summary counts each mutation once by its final attempt, including fresh retries. Baseline runs, cached results and mutations rejected before the runner starts are excluded.
 
 The Linux fast path verifies disabled switches in the original suite before activating one in each fork. Static edits, unsupported expressions, macOS and unsafe preload conditions use fresh processes. Use `--max-worker-reuse` to recycle the preloader. The baseline uses worker 0. Each mutation worker has its own `RMT_WORKER`. With a database configuration the default is serial. To enable parallel databases, provision disposable test databases and set a URL such as `RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'`. Isolate queues, caches and other external resources in the test setup too.
 
@@ -109,11 +112,13 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
-The workflow builds and installs each native gem, exercises both frameworks, validates reports, tests the gem against its own Ruby code and times the [Rails PR workload](script/benchmark.rb). It runs strict RuboCop, rustfmt and Clippy.
+PRs run Rust and Ruby tests on Linux and Apple Silicon, plus strict RuboCop, rustfmt and Clippy. Linux reuses the test executable to mutation-test the project’s Ruby code. CI caches Cargo dependencies and installed gems.
+
+Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If either runner’s median reaches 120 seconds, CI opens a [benchmark issue](https://github.com/yknx4/ruby-mutation-testing/labels/benchmark) or adds the measurements to the open one. Close the issue after verifying the fix. Open issues labeled `benchmark` block RubyGems publication. Tags and release dispatches skip the benchmark.
 
 For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
 
-Pushing a tag only stages artifacts. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow verifies all five gems before requesting credentials.
+Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
 
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 

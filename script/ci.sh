@@ -5,6 +5,7 @@ if [ -f /etc/alpine-release ]; then
   apk add --no-cache build-base cargo git yaml-dev tzdata
 fi
 gem install --no-document minitest:6.1.0 rspec-core:3.13.7 rspec-expectations:3.13.6 simplecov:1.3.2 railties:8.1.4.1
+gem install --no-document activerecord:8.1.4.1 sqlite3:2.10.2
 if [ "$1" = benchmark ]; then
   gem install --local --no-document pkg/*.gem
   exec ruby script/benchmark.rb
@@ -16,7 +17,6 @@ if [ -f /etc/debian_version ] && ! command -v cargo >/dev/null; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-gem install --no-document activerecord:8.1.4.1 sqlite3:2.10.2
 cargo test --locked
 for file in test/runner*.rb; do ruby "$file"; done
 cargo build --locked --release

@@ -132,6 +132,150 @@ fn both_runners_distinguish_kills_survivors_and_short_circuits() -> Result<()> {
     Ok(())
 }
 
+fn git(root: &Path, args: &[&str]) -> Result<()> {
+    let out = command(root, "git")?
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+fn init_project(root: &Path) -> Result<()> {
+    git(root, &["init", "-q"])?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "test: define age boundary"])?;
+    Ok(())
+}
+fn write_coverage(root: &Path) -> Result<()> {
+    let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
+    let coverage = serde_json::json!({
+        "meta":{"schema_version":"1.3","command_name":"Minitest","commit":String::from_utf8(rev.stdout)?.trim(),"line_coverage":true},
+        "coverage":{"lib/age.rb":{"lines":[1,1,null],"contexts":{"0":"2"}}},
+        "contexts":["test/age_test.rb:4"]
+    });
+    fs::write(root.join("coverage.json"), coverage.to_string())?;
+    Ok(())
+}
+#[test]
+fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    init_project(root)?;
+    write_coverage(root)?;
+    let ids_of = |doc: &Value| {
+        let mut ids = doc["files"][SOURCE]["mutants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    let discover = |args: &[&str]| -> Result<Vec<String>> {
+        let doc: Value =
+            serde_json::from_slice(&run(root, &[&["discover"][..], args].concat())?.stdout)?;
+        Ok(ids_of(&doc))
+    };
+    let all = discover(&[])?;
+    assert!(all.len() > 1);
+    let first = discover(&["--shard", "1/2"])?;
+    assert_eq!(first, discover(&["--shard", "1/2"])?);
+    let mut both = [first, discover(&["--shard", "2/2"])?].concat();
+    both.sort();
+    assert_eq!(both, all);
+    rejects(root, &["discover", "--shard", "0/2"], "")?;
+    for invalid in ["unknown".to_owned(), vec![all[0].clone(); 2].join("\n")] {
+        fs::write(root.join("ids"), invalid)?;
+        rejects(root, &["discover", "--ids-file", "ids"], "")?;
+    }
+    for (name, ids) in [
+        ("one", &all[..1]),
+        ("rest", &all[1..]),
+        ("empty", &all[..0]),
+    ] {
+        fs::write(root.join("ids"), ids.join("\n"))?;
+        run(
+            root,
+            &[
+                "run",
+                "--ids-file",
+                "ids",
+                "--output",
+                name,
+                "--coverage-file",
+                "coverage.json",
+                "--threshold",
+                "100",
+            ],
+        )?;
+        let report: Value =
+            serde_json::from_slice(&fs::read(root.join(name).join("mutation.json"))?)?;
+        assert_eq!(ids_of(&report), ids);
+    }
+    let one = "one/mutation.json";
+    let rest = "rest/mutation.json";
+    let empty = "empty/mutation.json";
+    rejects(root, &["merge", one, empty], "")?;
+    rejects(root, &["merge", one, rest, one], "")?;
+    // The last ID list is empty. A different coverage mode must still be rejected.
+    run(
+        root,
+        &[
+            "run",
+            "--ids-file",
+            "ids",
+            "--coverage",
+            "off",
+            "--output",
+            "other",
+        ],
+    )?;
+    rejects(root, &["merge", one, rest, "other/mutation.json"], "")?;
+    let merge = |threshold: &str| {
+        cli(root)?
+            .args([
+                "merge",
+                rest,
+                empty,
+                one,
+                "--reporters",
+                "json",
+                "--output",
+                "merged",
+                "--threshold",
+                threshold,
+            ])
+            .output()
+            .map_err(anyhow::Error::from)
+    };
+    assert_eq!(merge("100")?.status.code(), Some(1));
+    let path = root.join("merged/mutation.json");
+    let report: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let records = report["files"][SOURCE]["mutants"].as_array().unwrap();
+    assert_eq!(ids_of(&report), all);
+    for status in ["Killed", "Survived"] {
+        assert!(records.iter().any(|m| m["status"] == status));
+    }
+    assert!(merge("0")?.status.success());
+    let mut shard: Value = serde_json::from_slice(&fs::read(root.join(one))?)?;
+    for status in ["Pending", "RuntimeError"] {
+        shard["files"][SOURCE]["mutants"][0]["status"] = status.into();
+        fs::write(root.join(one), shard.to_string())?;
+        assert_eq!(merge("0")?.status.code(), Some(2));
+    }
+    Ok(())
+}
+
 #[test]
 fn static_policy_and_invalid_input_are_explicit() -> Result<()> {
     let dir = project(
@@ -189,26 +333,8 @@ fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     let source = format!("{CODE}\ndef unrelated = true\n");
     let dir = project(&source, "test/age_test.rb", MINI)?;
     let root = dir.path();
-    let git = |args: &[&str]| -> Result<()> {
-        let out = command(root, "git")?
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(args)
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    };
-    git(&["init", "-q"])?;
-    git(&["add", "."])?;
-    git(&["commit", "-qm", "test: define age boundary"])?;
+    init_project(root)?;
+    let git = |args: &[&str]| git(root, args);
     fs::write(root.join(SOURCE), source.replace("18", "19"))?;
     git(&["commit", "-qam", "feat: raise age boundary"])?;
     let result = cli(root)?
@@ -235,13 +361,7 @@ fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     );
     fs::write(root.join(SOURCE), &source)?;
     rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
-    let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
-    let coverage = serde_json::json!({
-        "meta":{"schema_version":"1.3","command_name":"Minitest","commit":String::from_utf8(rev.stdout)?.trim(),"line_coverage":true},
-        "coverage":{"lib/age.rb":{"lines":[1,1,null],"contexts":{"0":"2"}}},
-        "contexts":["test/age_test.rb:4"]
-    });
-    fs::write(root.join("coverage.json"), coverage.to_string())?;
+    write_coverage(root)?;
     rejects(
         root,
         &["run", "--coverage-file", "coverage.json"],

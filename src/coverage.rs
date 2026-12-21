@@ -33,6 +33,31 @@ struct Branch {
     hits: u64,
 }
 
+#[derive(Default, Deserialize)]
+pub struct Startup {
+    lines: HashMap<String, HashSet<usize>>,
+    branches: HashMap<String, Vec<Branch>>,
+}
+impl Startup {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let data = fs::read(dir.join("startup.json"))
+            .context("Missing startup coverage before the first test")?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+    pub fn reached(&self, path: &str, line: usize) -> bool {
+        self.lines
+            .get(path)
+            .is_some_and(|lines| lines.contains(&line))
+    }
+    pub fn entered(&self, path: &str, line: usize, column: usize) -> bool {
+        self.branches.get(path).is_some_and(|branches| {
+            branches
+                .iter()
+                .any(|b| b.line == line && b.column == column && b.hits > 0)
+        })
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Coverage {
     meta: Metadata,

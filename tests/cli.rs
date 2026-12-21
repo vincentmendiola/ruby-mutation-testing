@@ -405,3 +405,38 @@ fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache()
     run(root, &["discover", "--threshold", "92.5"])?;
     Ok(())
 }
+
+#[test]
+fn boot_and_runtime_calls_use_fresh_processes_and_all_tests() -> Result<()> {
+    let source = "def adult?(age)\n  age >= 18\nend\nAT_BOOT = adult?(18)\n";
+    let mini = r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_call = assert adult?(19)
+  def test_boot = assert AT_BOOT
+end
+"#;
+    let spec = r#"require "age"
+RSpec.describe "age" do
+  it("calls") { expect(adult?(19)).to be(true) }
+  it("boot") { expect(AT_BOOT).to be(true) }
+end
+"#;
+    for (file, tests, killer) in [
+        ("test/age_test.rb", mini, "minitest:AgeTest#test_boot"),
+        ("spec/age_spec.rb", spec, "rspec:spec/age_spec.rb[1:2]"),
+    ] {
+        let dir = project(source, file, tests)?;
+        let root = dir.path();
+        rejects(root, &["run", "--mutate", "lib/age.rb:2"], "--static")?;
+        let results = mutants(root, &["--mutate", "lib/age.rb:2", "--static", "run"])?;
+        let boundary = results
+            .iter()
+            .find(|m| m["replacement"] == ">")
+            .context("comparison")?;
+        assert_eq!(boundary["static"], true, "{file} {boundary}");
+        assert_eq!(boundary["status"], "Killed", "{file} {boundary}");
+        assert_eq!(boundary["killedBy"], serde_json::json!([killer]));
+    }
+    Ok(())
+}

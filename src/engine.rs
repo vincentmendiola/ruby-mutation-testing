@@ -8,7 +8,11 @@ use crate::{
     workspace::Workspace,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ruby_mutation_testing::{Test, coverage::Coverage, mutate};
+use ruby_mutation_testing::{
+    Test,
+    coverage::{Coverage, Startup},
+    mutate,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -122,7 +126,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         .as_ref()
         .map(|path| Coverage::load(path, per_test, true, o.coverage_manifest.as_deref()))
         .transpose()?;
-    let (files, locations) = if let Some(c) = &imported {
+    let (mut files, locations) = if let Some(c) = &imported {
         c.verify_runner(o.runner.as_deref().unwrap())?;
         narrow(project, c)?
     } else {
@@ -133,18 +137,23 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let checks = prepare(o, &mut worker).await?;
     let dir = tempfile::tempdir()?;
     let request = json!({"files":files,"locations":locations,"bail":false});
-    let capture = imported.is_none() && o.coverage != CoverageMode::Off;
+    let capture = o.coverage != CoverageMode::Off;
     let start = Instant::now();
     let limit = o.baseline_timeout.saturating_mul(1000);
-    let tests = original(
+    let mut tests = original(
         worker
             .run(request.clone(), capture.then_some(dir.path()), limit)
             .await?,
     )?;
-    let timeout_ms = o
+    let mut timeout_ms = o
         .timeout_ms
         .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64);
-    let coverage = if capture {
+    let startup = if capture {
+        Startup::load(dir.path())?
+    } else {
+        Startup::default()
+    };
+    let coverage = if capture && imported.is_none() {
         Some(Coverage::load(dir.path(), per_test, false, None)?)
     } else {
         imported
@@ -158,6 +167,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             && !site.edit.static_site
         {
             let contexts = keys(c, site)?;
+            if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
+                uncertain.insert(site.index);
+            }
             if contexts.iter().any(|s| s == "<static>") {
                 // A method definition and its body can occupy one line. A
                 // load-time line hit alone cannot tell which expression ran.
@@ -243,6 +255,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             "Instrumented baseline ran different tests"
         );
         let branches = Coverage::load(branch_dir.path(), per_test, false, None)?;
+        let boot = Startup::load(branch_dir.path())?;
         for (i, line, col) in markers {
             let site = &mut project.sites[i];
             let hits = branches.branch_hits(&site.path, line, col);
@@ -252,6 +265,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 site.path,
                 site.line
             );
+            // A ternary condition is an expression-level probe. Prefer its
+            // boot evidence to declaration hits elsewhere on the same line.
+            if boot.entered(&site.path, line, col) {
+                uncertain.insert(i);
+            } else if hits.is_some() {
+                uncertain.remove(&i);
+            }
             if hits == Some(0) {
                 site.status(
                     "NoCoverage",
@@ -267,6 +287,28 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             static_policy(o, site)?;
             switch_ids.remove(&index);
         }
+    }
+    // A boot-time value can be observed by tests which never call its
+    // initializer. Recheck all selected tests against the original sources.
+    if !locations.is_empty()
+        && project
+            .sites
+            .iter()
+            .any(|s| s.pending() && s.edit.static_site)
+    {
+        let ws = Workspace::new(o, &project.files)?;
+        let mut full = Worker::new(o, &ws.root, 0)?;
+        prepare(o, &mut full).await?;
+        files = project.tests.clone();
+        let start = Instant::now();
+        tests = original(
+            full.run(json!({"files":files,"bail":false}), None, limit)
+                .await?,
+        )?;
+        timeout_ms = timeout_ms.max(
+            o.timeout_ms
+                .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64),
+        );
     }
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
     Ok(Baseline {
@@ -378,7 +420,12 @@ async fn execute(
     let mut installed = HashMap::new();
     let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
     for mut site in jobs {
-        let req = json!({"files":base.files,"tests":site.record.get("coveredBy").unwrap_or(&all_tests),"active":site.index.to_string(),"mutant":site.record});
+        let tests = if site.edit.static_site {
+            &all_tests
+        } else {
+            site.record.get("coveredBy").unwrap_or(&all_tests)
+        };
+        let req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
         if !preload_failed && eligible(&site) {
             if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {
                 worker.stop();

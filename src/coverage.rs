@@ -123,17 +123,21 @@ impl Manifest {
 }
 
 impl Coverage {
+    pub fn report_path(dir_or_file: &Path) -> std::path::PathBuf {
+        if dir_or_file.is_dir() {
+            dir_or_file.join("coverage.json")
+        } else {
+            dir_or_file.to_owned()
+        }
+    }
+
     pub fn load(
         dir_or_file: &Path,
         per_test: bool,
         external: bool,
         manifest: Option<&Path>,
     ) -> Result<Self> {
-        let path = if dir_or_file.is_dir() {
-            dir_or_file.join("coverage.json")
-        } else {
-            dir_or_file.to_owned()
-        };
+        let path = Self::report_path(dir_or_file);
         let data = fs::read(&path)
             .with_context(|| format!("Reading SimpleCov report {}", path.display()))?;
         let mut report: Self =

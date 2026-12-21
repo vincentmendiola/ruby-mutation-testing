@@ -68,11 +68,22 @@ module RubyMutationTesting
       ENV.delete("RMT_ACTIVE")
       require File.expand_path("config/environment") if @request["rails"]
       ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
-      raise "Unsafe preload: background threads present" unless fork_safe?
+      wait_for_safe_threads
       raise "Unsafe preload: application spawned children" unless child_pids.empty?
 
       File.write("#{@output}.ready", "")
       $stdin.each_line { |line| run_child(JSON.parse(line)) }
+    end
+
+    # Active Record marks its reaper inside the new thread. Allow it to
+    # initialize before rejecting the worker, without relaxing the check.
+    def wait_for_safe_threads
+      10.times do
+        return if fork_safe?
+
+        sleep 0.01
+      end
+      raise "Unsafe preload: background threads present" unless fork_safe?
     end
 
     # Rails discards pools after fork and marks its own reaper safe.

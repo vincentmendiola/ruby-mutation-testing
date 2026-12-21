@@ -86,6 +86,31 @@ def events(file)
   SQLite3::Database.open(file) { it.execute("SELECT event FROM events").flatten }
 end
 
+# Delay the reaper's initialization until the first check has observed it.
+def check_thread_guard
+  worker = Object.new.extend(RubyMutationTesting::Preloader)
+  thread = Thread.new { sleep }
+  worker.define_singleton_method(:sleep) do |_duration|
+    thread.name = "AR Pool Reaper"
+    thread.thread_variable_set(:fork_safe, true)
+  end
+  worker.send(:wait_for_safe_threads)
+  raise unless thread.thread_variable_get(:fork_safe)
+
+  thread.name = "application worker"
+  worker.define_singleton_method(:sleep) { |_duration| nil }
+  begin
+    worker.send(:wait_for_safe_threads)
+    abort "Unexpected thread accepted"
+  rescue RuntimeError => e
+    raise unless e.message.include?("background threads present")
+  end
+ensure
+  thread&.kill&.join
+end
+
+check_thread_guard
+
 # Verify endpoint identity using only connection configuration, before a network client is created.
 guard = RubyMutationTesting::WorkerDatabase.new("postgresql://localhost:5432/shop_test_2")
 config = { adapter: "postgresql", database: "shop_test_2", host: "localhost", port: 5432 }

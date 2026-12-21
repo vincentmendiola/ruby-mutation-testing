@@ -440,6 +440,10 @@ impl Options {
 
 // Query options and credentials cannot establish database isolation.
 fn validate_database(url: &str, workers: bool) -> Result<&str> {
+    ensure!(
+        !url.contains('#'),
+        "DATABASE_URL must not contain a URI fragment"
+    );
     let (scheme, address) = url
         .split_once("://")
         .context("Expected a test database URL")?;
@@ -497,9 +501,12 @@ fn database_name_must_establish_isolation() {
         "postgresql://host/test?application_name={worker}",
         "mysql2://host/contest{worker}",
         "postgresql://host/test_{worker}?dbname=shared",
+        "sqlite3:///tmp/shared.sqlite3#/shop_test_{worker}.sqlite3",
     ] {
         assert!(validate_database(url, true).is_err());
     }
+    assert!(validate_database("sqlite3:///tmp/shared#/shop_test.sqlite3", false).is_err());
+    assert!(validate_database("postgresql://user:p%23ss@host/shop_test_{worker}", true).is_ok());
     assert!(validate_database("postgresql://host/production", false).is_err());
     assert!(validate_database("postgresql://host/shop_test_{worker}?pool=5", true).is_ok());
     assert!(validate_database("sqlite3:///tmp/shop_test.sqlite3", false).is_ok());

@@ -299,7 +299,7 @@ fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
         r#"{"pr":"HEAD^","diff_scope":"files","mutate":["lib/**/*.rb","!lib/excluded.rb"]}"#,
     )?;
     fs::write(root.join("lib/new.rb"), CODE)?;
-    fs::write(root.join("lib/excluded.rb"), CODE)?;
+    fs::write(root.join("lib/excluded.rb"), "def (")?;
     fs::write(root.join("outside.rb"), CODE)?;
     git(&["add", "lib", "outside.rb"])?;
     git(&["commit", "-qm", "feat: add sources"])?;
@@ -307,19 +307,18 @@ fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     let report: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(report["files"].as_object().unwrap().len(), 1);
     assert!(report["files"]["lib/new.rb"].is_object());
+    fs::create_dir(root.join("spec"))?;
+    fs::write(root.join("spec/age_spec.rb"), SPEC)?;
+    rejects(
+        root,
+        &["discover", "--config", "scope.json"],
+        "Both Minitest and RSpec",
+    )?;
     git(&["rm", "lib/new.rb"])?;
     git(&["commit", "-qm", "chore: remove source"])?;
     run(
         root,
-        &[
-            "run",
-            "--config",
-            "scope.json",
-            "--threshold",
-            "100",
-            "--tests",
-            "missing.rb",
-        ],
+        &["run", "--config", "scope.json", "--threshold", "100"],
     )?;
     Ok(())
 }

@@ -2,13 +2,13 @@
 
 Would your tests notice if `age >= 18` became `age > 18`? Ruby Mutation Testing finds expressions with [Prism](https://docs.rs/ruby-prism/), changes one at a time, then runs your Minitest tests or RSpec examples. Rust and [Tokio](https://docs.rs/tokio/) manage the workers. The tool runs Ruby code in real Ruby processes.
 
-**Release candidate.** Targets MRI 4.0+, Rails 8.1+ and ERB. Native gems cover Linux x86-64 and arm64 with glibc or musl, plus Apple Silicon macOS. No JavaScript runtime is required.
+Targets MRI 4.0+, Rails 8.1+ and ERB. Native gems cover Linux x86-64 and arm64 with glibc or musl, plus Apple Silicon macOS. No JavaScript runtime is required.
 
-[Builds and gem artifacts](https://github.com/yknx4/ruby-mutation-testing/actions/workflows/release.yml) · [Tracked work](https://github.com/yknx4/ruby-mutation-testing/milestones) · [Feature map](docs/parity.md)
+[Builds and gem artifacts](https://github.com/yknx4/ruby-mutation-testing/actions/workflows/publish.yml) · [Tracked work](https://github.com/yknx4/ruby-mutation-testing/milestones) · [Feature map](docs/parity.md)
 
 ## Get started
 
-Until publication, download the gem artifact for your platform from a successful build. Unpack it, verify the included checksum with `shasum -a 256 -c *.sha256`, and put the gem in your project's `vendor/cache`. In the app's Gemfile use the local candidate and your existing test framework.
+Add [ruby-mutation-testing](https://rubygems.org/gems/ruby-mutation-testing) to the test group in your Gemfile alongside your existing test framework.
 
 ```ruby
 group :test do
@@ -17,7 +17,7 @@ group :test do
 end
 ```
 
-Run `bundle install` from the project root. For fully offline installation, first cache the rest of the bundle and use `bundle install --local`. Use a disposable test database and test-only credentials. Tests, Rails initializers, plugins, build commands and checkers execute project code with the caller's permissions. The working copy isolates source edits, not network or service access.
+Run `bundle install` from the project root. For an offline install, unpack the matching platform artifact from a successful build, verify it with `shasum -a 256 -c *.sha256` and put the gem in `vendor/cache` alongside the rest of the bundle. Run `bundle install --local`. Use a disposable test database and test-only credentials. Tests, Rails initializers, plugins, build commands and checkers execute project code with the caller's permissions. The working copy isolates source edits, not network or service access.
 
 ```sh
 bundle exec ruby-mutation-testing init --runner minitest
@@ -99,7 +99,13 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
-The workflow builds and installs each native gem, exercises both frameworks, validates reports, tests the gem against its own Ruby code and times the [Rails PR workload](script/benchmark.rb). It runs strict RuboCop, rustfmt and Clippy. A tag alone does not publish. Publishing requires a configured RubyGems trusted publisher, a matching release tag and a manual release workflow invocation. To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
+The workflow builds and installs each native gem, exercises both frameworks, validates reports, tests the gem against its own Ruby code and times the [Rails PR workload](script/benchmark.rb). It runs strict RuboCop, rustfmt and Clippy.
+
+For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
+
+Pushing a tag only stages artifacts. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.1.0`) in `publish`. The workflow verifies all five gems before requesting credentials.
+
+To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 
 ## License
 

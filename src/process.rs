@@ -1,0 +1,376 @@
+use crate::options::Options;
+use anyhow::{Context, Result, bail, ensure};
+use ruby_mutation_testing::Test;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+pub fn lib_dir() -> PathBuf {
+    env::var_os("RMT_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/ruby_mutation_testing"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Response {
+    pub tests: Vec<Test>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub compile_error: bool,
+    #[serde(skip)]
+    pub timeout: bool,
+}
+
+// Guard the whole group, including when the waiting future is cancelled.
+struct Group {
+    child: Child,
+    pgid: libc::pid_t,
+}
+
+impl Group {
+    fn spawn(cmd: &mut Command) -> Result<Self> {
+        let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+        let pgid = child.id().context("Missing worker PID")?.try_into()?;
+        Ok(Self { child, pgid })
+    }
+
+    async fn marker(&mut self, marker: &Path) -> Result<()> {
+        while !marker.try_exists()? {
+            if let Some(status) = self.child.try_wait()? {
+                bail!("Ruby preloader exited ({status})");
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    fn kill(&self) {
+        // SAFETY: process_group(0) assigned our child a private group with this PID.
+        unsafe {
+            libc::killpg(self.pgid, libc::SIGKILL);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = self.child.try_wait();
+    }
+}
+
+pub struct Worker {
+    options: Options,
+    root: PathBuf,
+    worker: usize,
+    scratch: TempDir,
+    parent: Option<Group>,
+    seq: u64,
+}
+
+impl Worker {
+    pub fn new(o: &Options, root: &Path, worker: usize) -> Result<Self> {
+        Ok(Self {
+            options: o.clone(),
+            root: root.canonicalize()?,
+            worker,
+            scratch: tempfile::tempdir()?,
+            parent: None,
+            seq: 0,
+        })
+    }
+
+    fn log(&self, event: &str) -> Result<()> {
+        if let Some(path) = &self.options.log_file {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            file.write_all(format!("worker {}: {event}\n", self.worker).as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("RAILS_ENV", "test")
+            .env("RACK_ENV", "test")
+            .env("RMT_WORKER", self.worker.to_string())
+            .env("PARALLEL_WORKERS", "1")
+            .env("DISABLE_SPRING", "1")
+            .env_remove("RMT_ACTIVE")
+            .env_remove("STRYKER_DASHBOARD_API_KEY");
+        if self.root.join("Gemfile").exists() {
+            cmd.env("BUNDLE_GEMFILE", self.root.join("Gemfile"));
+        }
+        if let Some(url) = &self.options.database_url {
+            cmd.env(
+                "DATABASE_URL",
+                url.replace("{worker}", &self.worker.to_string()),
+            );
+        }
+        cmd
+    }
+
+    fn prepare(
+        &mut self,
+        request: &mut Value,
+        coverage: Option<&Path>,
+        preload: bool,
+    ) -> Result<PathBuf> {
+        ensure!(request.is_object(), "Expected a Ruby runner request");
+        self.seq += 1;
+        let output = self.scratch.path().join(format!("{}.json", self.seq));
+        request["output"] = json!(output);
+        request["worker"] = json!(self.worker);
+        request["preload"] = json!(preload);
+        if !self.options.plugin.is_empty() {
+            let plugins = self
+                .options
+                .plugin
+                .iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            request["plugins"] = json!(plugins);
+        }
+        if request["runner"].is_null() {
+            request["runner"] = json!(self.options.runner);
+        }
+        if request["rails"].is_null() {
+            request["rails"] =
+                json!(self.options.rails || self.root.join("config/environment.rb").is_file());
+        }
+        if request["bail"].is_null() {
+            request["bail"] = json!(
+                !self.options.no_bail && request["active"].as_str().is_some_and(|s| !s.is_empty())
+            );
+        }
+        if let Some(dir) = coverage {
+            request["coverage_dir"] = json!(std::path::absolute(dir)?);
+            request["branches"] = json!(true);
+        }
+        Ok(output)
+    }
+
+    fn spawn(&self, request: &Value) -> Result<Group> {
+        let path = self.scratch.path().join("request.json");
+        fs::write(&path, serde_json::to_vec(request)?)?;
+        let mut cmd = if self.root.join("Gemfile").is_file() {
+            let mut cmd = self.command("bundle");
+            cmd.args(["exec", "ruby"]);
+            cmd
+        } else {
+            self.command("ruby")
+        };
+        cmd.args(&self.options.ruby_arg)
+            .arg(lib_dir().join("runner.rb"))
+            .arg(path);
+        if request["preload"] == true {
+            cmd.stdin(Stdio::piped());
+        } else if let Some(active) = request["active"].as_str().filter(|s| !s.is_empty()) {
+            cmd.env("RMT_ACTIVE", active);
+        }
+        Group::spawn(&mut cmd).context("Could not start Ruby runner")
+    }
+
+    pub async fn preload(&mut self, mut request: Value) -> Result<()> {
+        self.stop();
+        let output = self.prepare(&mut request, None, true)?;
+        let mut parent = self.spawn(&request)?;
+        let ready = output.with_extension("json.ready");
+        let started = timeout(
+            Duration::from_secs(self.options.baseline_timeout),
+            parent.marker(&ready),
+        )
+        .await;
+        if let Ok(Err(e)) = started {
+            if let Ok(data) = fs::read(output)
+                && let Ok(response) = serde_json::from_slice::<Response>(&data)
+                && let Some(message) = response.error
+            {
+                bail!("Ruby preloader: {message}");
+            }
+            return Err(e);
+        }
+        started.context("Ruby preloader startup timed out")??;
+        self.log("preloader ready")?;
+        self.parent = Some(parent);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.parent = None;
+    }
+
+    async fn execute(&mut self, request: &Value, output: &Path) -> Result<Response> {
+        let status = if let Some(parent) = &mut self.parent {
+            let mut line = serde_json::to_vec(request)?;
+            line.push(b'\n');
+            parent
+                .child
+                .stdin
+                .as_mut()
+                .context("Preloader closed")?
+                .write_all(&line)
+                .await?;
+            parent.marker(&output.with_extension("json.done")).await?;
+            None
+        } else {
+            let mut group = self.spawn(request)?;
+            Some(group.child.wait().await?)
+        };
+        let data = fs::read(output).with_context(|| match status {
+            Some(s) => {
+                format!("Ruby runner exited without results ({s}). Check bundle and Ruby arguments")
+            }
+            None => "Ruby child exited without results".to_owned(),
+        })?;
+        let response: Response =
+            serde_json::from_slice(&data).context("Invalid runner response")?;
+        if let Some(error) = &response.error {
+            ensure!(!error.starts_with("Worker child failed:"), "{error}");
+        } else if let Some(s) = status {
+            ensure!(
+                s.success(),
+                "Ruby runner failed after reporting results ({s})"
+            );
+        }
+        Ok(response)
+    }
+
+    pub async fn run(
+        &mut self,
+        mut request: Value,
+        coverage: Option<&Path>,
+        timeout_ms: u64,
+    ) -> Result<Response> {
+        if coverage.is_some() {
+            self.stop();
+        }
+        for attempt in 0..=self.options.retries {
+            let output = self.prepare(&mut request, coverage, false)?;
+            match timeout(
+                Duration::from_millis(timeout_ms),
+                self.execute(&request, &output),
+            )
+            .await
+            {
+                Ok(Ok(response)) => return Ok(response),
+                Err(_) => {
+                    self.stop();
+                    self.log("runner timed out")?;
+                    return Ok(Response {
+                        timeout: true,
+                        ..Response::default()
+                    });
+                }
+                Ok(Err(error)) => {
+                    self.stop();
+                    if attempt == self.options.retries {
+                        self.log("runner failed, retries exhausted")?;
+                        return Ok(Response {
+                            error: Some(format!("{error:#}")),
+                            ..Response::default()
+                        });
+                    }
+                    self.log("runner failed, retrying in a fresh process")?;
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    pub async fn shell(&mut self, cmd: &str) -> Result<bool> {
+        let mut group = Group::spawn(self.command("sh").args(["-c", cmd]))?;
+        let status = timeout(
+            Duration::from_secs(self.options.baseline_timeout),
+            group.child.wait(),
+        )
+        .await;
+        match status {
+            Ok(status) => {
+                let status: ExitStatus = status?;
+                if !status.success() {
+                    self.log(&format!("shell command failed ({status})"))?;
+                }
+                Ok(status.success())
+            }
+            Err(_) => {
+                self.log("shell command timed out")?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn retries_a_crash_but_not_an_application_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join(".tool-versions"),
+            include_str!("../.tool-versions"),
+        )?;
+        fs::write(
+            dir.path().join("sample_test.rb"),
+            r#"
+            require "minitest/autorun"
+            count = File.exist?("runs") ? File.read("runs").to_i : 0
+            File.write("runs", count + 1)
+            exit! 43 if count.zero?
+            class RetryTest < Minitest::Test
+              def test_value = assert_equal "clean", ENV["RMT_ACTIVE"]
+            end
+        "#,
+        )?;
+        let options = Options::try_parse_from(["run", "--runner", "minitest"])?;
+        let mut worker = Worker::new(&options, dir.path(), 1)?;
+        let response = worker
+            .run(
+                json!({"active":"bad","files":["sample_test.rb"]}),
+                None,
+                15000,
+            )
+            .await?;
+        assert!(response.error.is_none(), "{response:?}");
+        assert_eq!(response.tests[0].status, "failed");
+        assert_eq!(fs::read_to_string(dir.path().join("runs"))?, "2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn times_out_and_stops_the_whole_process_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = Options::try_parse_from(["run", "--baseline-timeout", "1"])?;
+        let mut worker = Worker::new(&options, dir.path(), 1)?;
+        assert!(
+            !worker
+                .shell("(sleep 1.25; echo survived > leaked) & echo started > started; wait")
+                .await?
+        );
+        assert!(dir.path().join("started").exists());
+        sleep(Duration::from_millis(500)).await;
+        assert!(!dir.path().join("leaked").exists());
+        Ok(())
+    }
+}

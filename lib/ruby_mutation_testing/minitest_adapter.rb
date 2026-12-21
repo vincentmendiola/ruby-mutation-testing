@@ -37,10 +37,11 @@ module RubyMutationTesting
         end
         raise "No Minitest tests match the selected locations" if names.empty?
       end
+      hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
       Minitest.singleton_class.prepend(Module.new do
-        define_method(:run_all_suites) do |composite, options|
+        define_method(hook) do |composite, options|
           composite << reporter
-          options[:include] = /\A#{Regexp.union(names)}\z/ unless names.empty?
+          options[filter] = /\A#{Regexp.union(names)}\z/ unless names.empty?
           catch(:rmt_bail) { super(composite, options) }
         end
       end)

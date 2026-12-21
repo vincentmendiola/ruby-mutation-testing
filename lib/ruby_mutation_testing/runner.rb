@@ -64,6 +64,15 @@ module RubyMutationTesting
     end
 
     def execute
+      unless @request.fetch("plugins", []).empty?
+        require_relative "plugins"
+        @plugins = Plugins.new(@request["plugins"])
+        if (reason = @plugins.check(@request))
+          write(error: reason, compile_error: true)
+          return
+        end
+        @plugins.before_run(@request)
+      end
       files = @request.fetch("files")
       raise "No test files" if files.empty?
       tests = @request.fetch("tests", [])
@@ -96,6 +105,7 @@ module RubyMutationTesting
           raise "Missing tests: #{expected - ids}"
         end
       end
+      @plugins&.after_run(@request, @results)
       write
     end
 
@@ -106,6 +116,7 @@ module RubyMutationTesting
     def output_written? = @written
 
     def write(**extra)
+      @plugins&.close
       File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
       File.rename("#{@output}.tmp", @output)
       @written = true
@@ -134,8 +145,8 @@ module RubyMutationTesting
           exit 1
         end
         _, status = Process.wait2(pid)
-        unless status.success? && File.file?(output)
-          File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}")) unless File.file?(output)
+        if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
+          File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
         end
         File.write("#{output}.done", "")
       end

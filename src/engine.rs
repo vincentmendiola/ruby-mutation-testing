@@ -182,7 +182,6 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if site.pending()
             && !site.edit.static_site
             && !o.in_place
-            && site.path.ends_with(".rb")
             && o.coverage != CoverageMode::Off
         {
             groups
@@ -204,6 +203,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             .iter()
             .map(|&i| (i, &project.sites[i].edit))
             .collect();
+        if path.ends_with(".erb") {
+            if let Some((template, probes)) = mutate::instrument_erb(source, &edits)? {
+                workspace.edit(&path, source, &template)?;
+                markers.extend(probes);
+            }
+            continue;
+        }
         let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
@@ -222,7 +228,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         }
         switched.insert(path, code);
     }
-    if !switched.is_empty() {
+    if !markers.is_empty() {
         let branch_dir = tempfile::tempdir()?;
         let probe = original(worker.run(request, Some(branch_dir.path()), limit).await?)
             .context("Disabled mutation switches changed behavior")?;
@@ -239,7 +245,14 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         let branches = Coverage::load(branch_dir.path(), per_test, false, None)?;
         for (i, line, col) in markers {
             let site = &mut project.sites[i];
-            if branches.branch_hits(&site.path, line, col) == Some(0) {
+            let hits = branches.branch_hits(&site.path, line, col);
+            ensure!(
+                hits.is_some() || !site.path.ends_with(".erb"),
+                "Unresolved ERB expression coverage in {} at line {}. Check cover_views and branch coverage.",
+                site.path,
+                site.line
+            );
+            if hits == Some(0) {
                 site.status(
                     "NoCoverage",
                     "Unreached expression in instrumented baseline",

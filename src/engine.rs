@@ -1,6 +1,6 @@
 use crate::{
     document,
-    options::{CoverageMode, Level, Options, Preload, Static},
+    options::{CoverageMode, IgnoredCoverage, Level, Options, Preload, Static},
     plugins,
     process::{Response, Worker},
     project::{Project, Site},
@@ -21,6 +21,11 @@ use std::{
     time::Instant,
 };
 use tokio::{sync::mpsc, task::JoinSet};
+
+fn ignored_fallback(o: &Options, c: &Coverage, site: &Site) -> bool {
+    o.ignored_coverage == IgnoredCoverage::Fallback
+        && c.ignored(&site.path, site.line, site.end_line)
+}
 
 fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
     let mut keys = BTreeSet::new();
@@ -64,7 +69,8 @@ async fn narrow(
     let mut discover = false;
     let known: HashSet<_> = project.tests.iter().map(String::as_str).collect();
     for site in project.sites.iter().filter(|s| s.pending()) {
-        if site.edit.static_site {
+        // Verify file identities against an unfiltered baseline before expanding contexts.
+        if site.edit.static_site || ignored_fallback(o, coverage, site) {
             return Ok(project.tests.clone());
         }
         for key in keys(coverage, site)? {
@@ -205,6 +211,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         imported
     };
 
+    let mut fallbacks = 0;
+    let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -213,21 +221,29 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if let Some(c) = &coverage
             && !site.edit.static_site
         {
-            let contexts = keys(c, site)?;
             if c.counterless(&site.path, site.line, site.end_line) {
                 needs_probe.insert(site.index);
             }
             if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
                 uncertain.insert(site.index);
             }
-            if contexts.iter().any(|s| s == "<static>") {
-                // A method definition and its body can occupy one line. A
-                // load-time line hit alone cannot tell which expression ran.
-                uncertain.insert(site.index);
+            if ignored_fallback(o, c, site) {
+                fallbacks += 1;
+                ids = file_tests
+                    .entry(site.path.clone())
+                    .or_insert_with(|| c.covering_files(&site.path, &tests, &project.tests))
+                    .clone();
             } else {
-                let mut matched = c.matching(&contexts, &tests)?;
-                matched.sort();
-                ids = Some(matched);
+                let contexts = keys(c, site)?;
+                if contexts.iter().any(|s| s == "<static>") {
+                    // A method definition and its body can occupy one line. A
+                    // load-time line hit alone cannot tell which expression ran.
+                    uncertain.insert(site.index);
+                } else {
+                    let mut matched = c.matching(&contexts, &tests)?;
+                    matched.sort();
+                    ids = Some(matched);
+                }
             }
         }
         if !site.pending() {
@@ -251,6 +267,12 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 .or_default()
                 .push(site.index);
         }
+    }
+    if fallbacks > 0 {
+        o.log(
+            Level::Info,
+            &format!("Ignored coverage fallback used for {fallbacks} mutation sites"),
+        )?;
     }
     let mut switched = HashMap::new();
     let mut switch_ids = HashSet::new();

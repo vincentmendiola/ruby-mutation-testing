@@ -70,6 +70,7 @@ fn fingerprint(
         o.runner,
         o.rails,
         o.coverage,
+        o.ignored_coverage,
         o.static_policy,
         o.preload,
         o.no_bail,

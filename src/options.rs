@@ -15,6 +15,12 @@ pub enum CoverageMode {
     Off,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IgnoredCoverage {
+    Strict,
+    Fallback,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
 pub enum Static {
     Run,
     Ignore,
@@ -56,6 +62,9 @@ pub struct Options {
     pub pr: Option<String>,
     #[arg(long, value_enum, default_value = "per-test")]
     pub coverage: CoverageMode,
+    /// Select tests conservatively for explicitly ignored SimpleCov lines
+    #[arg(long, value_enum, default_value = "strict")]
+    pub ignored_coverage: IgnoredCoverage,
     /// Reuse public SimpleCov coverage.json for the exact tested commit
     #[arg(long)]
     pub coverage_file: Option<PathBuf>,

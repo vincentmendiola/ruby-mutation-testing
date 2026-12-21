@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -70,7 +71,7 @@ pub struct Options {
     /// Separate test database URL per worker. Must contain {worker}
     #[arg(skip)]
     #[serde(skip)]
-    pub database_url: Option<String>,
+    pub database_urls: BTreeMap<String, String>,
     #[arg(long, default_value_t = 0)]
     pub max_worker_reuse: usize,
     #[arg(long, default_value_t = 1)]
@@ -297,10 +298,35 @@ impl Options {
         }
         o.rails |= Path::new("config/application.rb").exists()
             || Path::new("config/environment.rb").exists();
-        o.database_url = std::env::var("RMT_DATABASE_URL").ok();
-        if let Some(db) = &o.database_url {
-            validate_database(db, true)?;
-        } else if let Some(db) = std::env::var_os("DATABASE_URL") {
+        let named = regex::Regex::new(r"^RMT_([A-Z][A-Z0-9_]*)_DATABASE_URL$")?;
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_str().unwrap_or_default();
+            let name = if key == "RMT_DATABASE_URL" {
+                "primary"
+            } else if let Some(groups) = named.captures(key) {
+                let name = groups.get(1).unwrap().as_str();
+                ensure!(name != "PRIMARY", "Use RMT_DATABASE_URL for primary");
+                ensure!(
+                    name != "RMT" && !name.starts_with("RMT_"),
+                    "{key} conflicts with the RMT environment"
+                );
+                name
+            } else {
+                continue;
+            };
+            let url = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{key} must be UTF-8"))?;
+            validate_database(&url, true).with_context(|| format!("Invalid {key} template"))?;
+            o.database_urls.insert(name.to_ascii_lowercase(), url);
+        }
+        ensure!(
+            o.database_urls.is_empty() || o.database_urls.contains_key("primary"),
+            "Named databases require RMT_DATABASE_URL"
+        );
+        if o.database_urls.is_empty()
+            && let Some(db) = std::env::var_os("DATABASE_URL")
+        {
             validate_database(db.to_str().context("DATABASE_URL must be UTF-8")?, false)?;
         }
         ensure!(
@@ -364,7 +390,7 @@ impl Options {
         ensure!((1..=1024).contains(&count), "invalid worker count");
         Ok(
             if self.in_place
-                || self.database_url.is_none()
+                || self.database_urls.is_empty()
                     && (Path::new("config/database.yml").exists()
                         || std::env::var_os("DATABASE_URL").is_some())
             {

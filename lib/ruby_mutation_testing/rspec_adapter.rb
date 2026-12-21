@@ -6,10 +6,11 @@ module RubyMutationTesting
     # RSpec's public :message event mixes arbitrary user messages with formatted
     # failures (including source). Capture only the exception before formatting.
     module SuiteFailure
-      attr_reader :suite_failure
+      attr_reader :suite_failure, :suite_exit
 
       def notify_non_example_exception(exception, *)
         @suite_failure ||= exception
+        @suite_exit = exception if exception.is_a?(SystemExit)
         super
       end
     end
@@ -47,7 +48,7 @@ module RubyMutationTesting
     def run_specs(reporter, args)
       RSpec::Core::Runner.run(args)
     rescue SystemExit => e
-      raise unless reporter.suite_failure.equal?(e)
+      raise unless reporter.suite_exit.equal?(e)
 
       e.status
     end

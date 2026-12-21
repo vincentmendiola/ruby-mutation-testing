@@ -715,6 +715,10 @@ fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
             &["run", "--in-place"][..],
         ),
         (
+            "RSpec.configure { |c| c.before(:suite) { raise ArgumentError, 'missing setup' }; c.after(:suite) { abort 'cleanup' } }",
+            &["run"][..],
+        ),
+        (
             "RSpec.configure { |c| c.before(:suite) { raise ArgumentError, 'missing setup' } }",
             &args[..],
         ),

@@ -60,6 +60,9 @@ async fn editor_discovers_one_range_then_runs_only_the_selected_mutant() -> Resu
             "stdio",
             "--",
             "--incremental",
+            "--in-place",
+            "--timeout-ms",
+            "30000",
             "--coverage",
             "off",
             "--threshold",
@@ -145,12 +148,50 @@ async fn editor_discovers_one_range_then_runs_only_the_selected_mutant() -> Resu
     );
     let failure = receive(&mut input).await?;
     assert_eq!(failure["error"]["code"], -32603, "{failure}");
+    // Disconnect while a Ruby worker has an in-place mutation on disk.
+    let source = path.join("lib/age.rb");
+    let before = fs::read(&source)?;
+    let pid_file = path.join("worker.pid");
+    fs::write(
+        &tests,
+        format!(
+            "if ENV['RMT_ACTIVE']; File.write('worker.pid',Process.pid); sleep 30; end\n{original}"
+        ),
+    )?;
+    send(
+        &mut out,
+        "mutationTest",
+        json!({"mutants":{"lib/age.rb":{"mutants":[item]}}}),
+    )
+    .await?;
+    let pid = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pid) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    assert_ne!(fs::read(&source)?, before);
     drop(out);
     assert!(
         timeout(Duration::from_secs(5), child.wait())
             .await??
             .success()
     );
+    assert_eq!(fs::read(&source)?, before);
+    assert!(!path.join(".ruby-mutation-recovery.json").exists());
+    timeout(Duration::from_secs(2), async {
+        // SAFETY: signal zero checks liveness without sending a signal.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 

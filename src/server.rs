@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{net::IpAddr, path::Path, process::Stdio};
+use std::{net::IpAddr, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{self, AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -209,7 +209,16 @@ async fn session(
                 match targets(params, run) {
                     Err(e) => error(id, -32602, &e.to_string()),
                     Ok(targets) => {
-                        match execute(run, targets, options, config.as_deref(), &mut out).await {
+                        match execute(
+                            run,
+                            targets,
+                            options,
+                            config.as_deref(),
+                            &mut input,
+                            &mut out,
+                        )
+                        .await
+                        {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             Err(e) => error(id, -32603, &format!("{e:#}")),
                         }
@@ -280,11 +289,74 @@ async fn progress(out: &mut (impl AsyncWrite + Unpin), path: &str, mutant: &Valu
     send(out,&json!({"jsonrpc":"2.0","method":"reportMutationTestProgress","params":{"files":{(path):{"mutants":[mutant]}}}})).await
 }
 
+#[cfg(target_os = "macos")]
+fn worker_pids(pid: i32) -> Vec<i32> {
+    // The CLI caps concurrency at 1024, plus helpers for setup and teardown.
+    let mut children = vec![0i32; 2048];
+    // SAFETY: the buffer is writable for exactly the supplied byte count.
+    let count = unsafe {
+        libc::proc_listchildpids(
+            pid,
+            children.as_mut_ptr().cast(),
+            std::mem::size_of_val(children.as_slice()) as i32,
+        )
+    };
+    children.truncate(count.max(0) as usize);
+    children
+}
+
+#[cfg(not(target_os = "macos"))]
+fn worker_pids(pid: i32) -> Vec<i32> {
+    // Linux lists children separately for each Tokio runtime thread.
+    let mut children = Vec::new();
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for task in tasks.flatten() {
+            if let Ok(ids) = std::fs::read_to_string(task.path().join("children")) {
+                children.extend(
+                    ids.split_whitespace()
+                        .filter_map(|id| id.parse::<i32>().ok()),
+                );
+            }
+        }
+    }
+    children
+}
+
+async fn stop_run(process: &mut tokio::process::Child) -> Result<()> {
+    let Some(pid) = process.id().map(|pid| pid as i32) else {
+        return Ok(());
+    };
+    // SAFETY: the unreaped CLI belongs to this request. Its TERM handler
+    // drops the workspace (restoring in-place sources) and worker guards.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    if let Ok(status) = tokio::time::timeout(Duration::from_secs(3), process.wait()).await {
+        status?;
+        return Ok(());
+    }
+    // Freeze a stuck CLI before enumerating independent Ruby worker groups.
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    for child in worker_pids(pid) {
+        // SAFETY: only signal direct children leading private groups.
+        unsafe {
+            if child > 1 && libc::getpgid(child) == child {
+                libc::killpg(child, libc::SIGKILL);
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(2), process.kill()).await??;
+    Ok(())
+}
+
 async fn execute(
     run: bool,
     selection: Selection,
     options: &[String],
     config: Option<&str>,
+    input: &mut (impl AsyncBufRead + Unpin),
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<Value> {
     if selection.patterns.as_ref().is_some_and(Vec::is_empty) {
@@ -318,19 +390,39 @@ async fn execute(
     let mut emitted = std::collections::HashSet::new();
     let mut files;
     if run {
-        let mut lines = stdout.lines();
-        while let Some(line) = lines.next_line().await? {
-            if let Ok(event) = serde_json::from_str::<Value>(&line)
-                && let Some(path) = event["file"].as_str()
-                && let Some(id) = event["mutant"]["id"].as_str()
-            {
-                emitted.insert((path.to_string(), id.to_string()));
-                progress(out, path, &event["mutant"]).await?;
-            } else {
-                eprintln!("{line}")
+        let monitor = async {
+            let mut lines = stdout.lines();
+            while let Some(line) = lines.next_line().await? {
+                if let Ok(event) = serde_json::from_str::<Value>(&line)
+                    && let Some(path) = event["file"].as_str()
+                    && let Some(id) = event["mutant"]["id"].as_str()
+                {
+                    emitted.insert((path.to_string(), id.to_string()));
+                    progress(out, path, &event["mutant"]).await?;
+                } else {
+                    eprintln!("{line}")
+                }
             }
-        }
-        let status = process.wait().await?;
+            let status = process.wait().await?;
+            Ok::<_, anyhow::Error>(status)
+        };
+        let disconnect = async {
+            if !input.fill_buf().await?.is_empty() {
+                // Leave pipelined requests in the buffer for the next frame.
+                std::future::pending::<()>().await;
+            }
+            anyhow::bail!("editor disconnected")
+        };
+        let status = match tokio::select! {
+            result = monitor => result,
+            result = disconnect => result,
+        } {
+            Ok(status) => status,
+            Err(err) => {
+                stop_run(&mut process).await?;
+                return Err(err);
+            }
+        };
         ensure!(
             matches!(status.code(), Some(0 | 1)) && report.is_file(),
             "mutation testing stopped ({status}), see stderr"
@@ -366,6 +458,38 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stuck_run_loses_its_private_worker_group() -> Result<()> {
+        let mut child = Command::new("ruby")
+            .args([
+                "-e",
+                r#"
+            trap("TERM", "IGNORE")
+            STDOUT.sync = true
+            puts Process.spawn("sleep", "15", pgroup: true)
+            sleep 15
+        "#,
+            ])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await?;
+        let worker = line.trim().parse::<i32>()?;
+        assert!(worker_pids(child.id().unwrap() as i32).contains(&worker));
+        stop_run(&mut child).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // SAFETY: signal zero only checks liveness.
+            while unsafe { libc::kill(worker, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn framed_session_is_reusable() {
         let mut requests = vec![];

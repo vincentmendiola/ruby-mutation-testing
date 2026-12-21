@@ -56,15 +56,23 @@ def run_standalone
   File.rename("Gemfile.saved", "Gemfile")
 end
 
+def cache_dependency(name)
+  spec = Gem::Specification.find_by_name(name)
+  return FileUtils.cp(spec.cache_file, "vendor/cache") if File.file?(spec.cache_file)
+
+  # Docker's Ruby includes default gems but prunes their cached archives.
+  Dir.chdir("vendor/cache") do
+    system("gem", "fetch", name, "--version", spec.version.to_s, exception: true)
+  end
+end
+
 def run_vendored
   File.write("Gemfile", <<~GEMFILE)
     source "https://rubygems.org"
     gem "ruby-mutation-testing"
     gem "minitest"
   GEMFILE
-  %w[minitest drb prism simplecov].each do |name|
-    FileUtils.cp(Gem::Specification.find_by_name(name).cache_file, "vendor/cache")
-  end
+  %w[minitest drb prism simplecov].each { cache_dependency(it) }
   FileUtils.rm_f("config/environment.rb")
   File.write("test/test_subject.rb", <<~CODE)
     require "minitest/autorun"

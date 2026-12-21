@@ -1,0 +1,9 @@
+/target/
+/.bundle/
+/vendor/bundle/
+/coverage/
+/reports/
+/pkg/
+/.ruby-mutation-*/
+*.gem
+.DS_Store

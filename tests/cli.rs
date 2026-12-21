@@ -568,3 +568,86 @@ fn both_runners_match_fresh_verdicts_after_incremental_edits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn imported_shared_definition_runs_each_consumer_only() -> Result<()> {
+    let spec = r#"require_relative "support/shared"
+RSpec.describe "age" do
+  include_examples "boundary"
+end
+"#;
+    let dir = project(CODE, "spec/a_spec.rb", spec)?;
+    let root = dir.path();
+    fs::write(root.join("spec/b_spec.rb"), spec)?;
+    fs::create_dir(root.join("spec/support"))?;
+    fs::write(
+        root.join("spec/support/shared.rb"),
+        SPEC.replace(
+            "RSpec.describe \"adult?\"",
+            "RSpec.shared_examples \"boundary\"",
+        ),
+    )?;
+    fs::write(
+        root.join("spec/unrelated_spec.rb"),
+        r#"RSpec.describe("unrelated") { it("must skip") { raise "unexpected execution" } }"#,
+    )?;
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "test: add consumers",
+        ],
+    ] {
+        ensure!(command(root, "git")?.args(args).status()?.success());
+    }
+    let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
+    let coverage = serde_json::json!({
+        "meta":{"schema_version":"1.3","command_name":"RSpec","commit":String::from_utf8(rev.stdout)?.trim(),"line_coverage":true},
+        "coverage":{"lib/age.rb":{"lines":[1,2,null],"contexts":{"0":"2"}}},
+        "contexts":["spec/support/shared.rb:3"]
+    });
+    fs::write(root.join("coverage.json"), coverage.to_string())?;
+    let results = mutants(
+        root,
+        &[
+            "--mutate",
+            "lib/age.rb:2",
+            "--coverage-file",
+            "coverage.json",
+        ],
+    )?;
+    let boundary = results
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(
+        boundary["coveredBy"],
+        serde_json::json!(["rspec:spec/a_spec.rb[1:1]", "rspec:spec/b_spec.rb[1:1]"])
+    );
+    assert_eq!(boundary["status"], "Killed");
+    assert!(results.iter().any(|m| m["testsCompleted"] == 2));
+
+    // The unrelated example fails if a missing context forces a full baseline.
+    fs::write(
+        root.join("coverage.json"),
+        coverage.to_string().replace("shared.rb:3", "shared.rb:99"),
+    )?;
+    rejects(
+        root,
+        &[
+            "run",
+            "--mutate",
+            "lib/age.rb:2",
+            "--coverage-file",
+            "coverage.json",
+        ],
+        "unexpected execution",
+    )?;
+    Ok(())
+}

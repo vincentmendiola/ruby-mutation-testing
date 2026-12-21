@@ -587,6 +587,210 @@ end
     Ok(())
 }
 
+const RECEIPT: &str =
+    "def receipt(price)\n  {\n    subtotal: price,\n    total: price + 2,\n  }\nend\n";
+
+#[test]
+fn counterless_hash_selects_only_the_charging_example_locally_and_on_import() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "spec/receipt_spec.rb",
+        r#"require "age"
+RSpec.describe "receipt" do
+  it("charges the fee") { expect(receipt(3)).to eq(subtotal: 3, total: 5) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/other_spec.rb"),
+        r#"RSpec.describe "other" do
+  10.times { |i| it("unrelated " + i.to_s) { expect(i).to be >= 0 } }
+end
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let args = ["--static", "ignore", "--no-bail"];
+    for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
+        let cases = mutants(root, &[&args[..], extra].concat())?;
+        for operator in ["ArithmeticOperator", "NumericLiteral"] {
+            let edit = cases
+                .iter()
+                .find(|m| m["mutatorName"] == operator)
+                .context(operator)?;
+            assert_eq!(edit["status"], "Killed", "{edit}");
+            assert_eq!(edit["testsCompleted"], 1, "{edit}");
+            assert_eq!(
+                edit["coveredBy"],
+                serde_json::json!(["rspec:spec/receipt_spec.rb[1:1]"])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counterless_hash_preserves_child_process_kills_with_or_without_parent_hits() -> Result<()> {
+    for child in [
+        "Process.wait2(fork { exit! receipt(3)[:total] == 5 }).last.success?",
+        "system(RbConfig.ruby, '-Ilib', '-rage', '-e', 'exit receipt(3)[:total] == 5')",
+    ] {
+        for (parent, coverage) in [
+            ("expect(receipt(3)[:subtotal]).to eq(3)", "per-test"),
+            ("expect(true).to be(true)", "per-test"),
+            ("expect(true).to be(true)", "all"),
+        ] {
+            let dir = project(
+                RECEIPT,
+                "spec/receipt_spec.rb",
+                &format!(
+                    r#"require "age"
+RSpec.describe "receipt" do
+  it("runs in the parent") {{ {parent} }}
+  it("charges in a child") {{ expect({child}).to be(true) }}
+end
+"#
+                ),
+            )?;
+            let cases = mutants(
+                dir.path(),
+                &[
+                    "--mutate",
+                    "lib/age.rb:4",
+                    "--no-bail",
+                    "--coverage",
+                    coverage,
+                ],
+            )?;
+            let edit = cases
+                .iter()
+                .find(|m| m["mutatorName"] == "ArithmeticOperator")
+                .context("addition")?;
+            assert_eq!(edit["status"], "Killed", "{child} / {parent}: {edit}");
+            assert_eq!(
+                edit["killedBy"],
+                serde_json::json!(["rspec:spec/receipt_spec.rb[1:2]"])
+            );
+            assert_eq!(edit["testsCompleted"], 2, "{edit}");
+            assert!(edit.get("coveredBy").is_none(), "{edit}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counterless_hash_counts_repeated_hits_by_test_id_and_widens_for_threads() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "test/receipt_test.rb",
+        r#"require "minitest/autorun"
+require "age"
+class ReceiptTest < Minitest::Test
+  def test_charge = 2.times { assert_equal 5, receipt(3)[:total] }
+  def test_unrelated = assert true
+end
+"#,
+    )?;
+    let root = dir.path();
+    let check = || -> Result<Value> {
+        let cases = mutants(root, &["--mutate", "lib/age.rb:4", "--no-bail"])?;
+        cases
+            .into_iter()
+            .find(|m| m["mutatorName"] == "ArithmeticOperator")
+            .context("addition")
+    };
+    let exact = check()?;
+    assert_eq!(
+        exact["coveredBy"],
+        serde_json::json!(["minitest:ReceiptTest#test_charge"])
+    );
+    assert_eq!(exact["testsCompleted"], 1);
+    let file = root.join("test/receipt_test.rb");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)?.replace(
+            "assert true",
+            "assert_equal 5, Thread.new { receipt(3) }.value[:total]",
+        ),
+    )?;
+    let mixed = check()?;
+    assert_eq!(mixed["testsCompleted"], 2, "{mixed}");
+    assert_eq!(mixed["killedBy"].as_array().unwrap().len(), 2);
+    assert!(mixed.get("coveredBy").is_none());
+    Ok(())
+}
+
+#[test]
+fn counterless_hash_reached_between_examples_keeps_the_full_suite() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "spec/receipt_spec.rb",
+        r#"require "age"
+RSpec.describe "receipt" do
+  it("charges the fee") { expect(receipt(3)[:total]).to eq(5) }
+  context "shared receipt" do
+    before(:context) { @receipt = receipt(3) }
+    it("includes the fee") { expect(@receipt[:total]).to eq(5) }
+  end
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore", "--no-bail"])?;
+    for operator in ["ArithmeticOperator", "NumericLiteral"] {
+        let edit = cases
+            .iter()
+            .find(|m| m["mutatorName"] == operator)
+            .context(operator)?;
+        assert_eq!(edit["testsCompleted"], 2, "{edit}");
+        assert!(edit.get("coveredBy").is_none(), "{edit}");
+    }
+    Ok(())
+}
+
+#[test]
+fn counterless_array_import_does_not_filter_out_a_group_hook() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  [\n    v + 1,\n    v + 2,\n  ]\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("reads the first price") { expect(prices(3).first).to eq(4) }
+  context "shared prices" do
+    before(:context) { @last = prices(3).last }
+    it("reads the last price") { expect(@last).to eq(5) }
+  end
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let cases = mutants(
+        root,
+        &[
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--mutate",
+            "lib/age.rb:4",
+            "--exclude",
+            "MethodBody,ArrayDeclaration",
+            "--no-bail",
+        ],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("second price")?;
+    assert_eq!(edit["testsCompleted"], 2, "{edit}");
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/price_spec.rb[1:2:1]"])
+    );
+    assert!(edit.get("coveredBy").is_none());
+    Ok(())
+}
+
 #[test]
 fn counterless_array_elements_use_the_expression_in_local_and_imported_coverage() -> Result<()> {
     let dir = project(
@@ -644,6 +848,17 @@ end
     fs::write(root.join("lib/untracked.rb"), "# application code")?;
     rejects(root, &verify, "lib/untracked.rb")?;
     fs::remove_file(root.join("lib/untracked.rb"))?;
+
+    // A valid candidate must not hide a stale imported array entry context.
+    let mut stale = data.clone();
+    stale["contexts"] = serde_json::json!(["spec/price_spec.rb:3", "spec/price_spec.rb:999"]);
+    stale["coverage"][SOURCE]["contexts"] = serde_json::json!({"0":"4", "1":"4"});
+    fs::write(root.join(file), stale.to_string())?;
+    rejects(
+        root,
+        &[&verify[..], &["--exclude", "MethodBody,ArrayDeclaration"]].concat(),
+        "Coverage contexts absent from baseline",
+    )?;
 
     // No usable enclosing counter must widen selection, never borrow a nearby test.
     let mut wide = data.clone();
@@ -755,7 +970,7 @@ end
 }
 
 #[test]
-fn unprobeable_nested_call_widens_an_imported_array_entry_selection() -> Result<()> {
+fn unprobeable_nested_call_keeps_the_full_imported_selection() -> Result<()> {
     let dir = project(
         "def prices(v)\n  [\n    v + 0,\n    [\n      v + 1,\n      v + 2,\n    ].min,\n  ]\nend\n",
         "spec/price_spec.rb",

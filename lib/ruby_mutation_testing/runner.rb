@@ -2,7 +2,19 @@
 
 require "json"
 
+# Runs test requests and records coverage for the mutation engine.
 module RubyMutationTesting
+  RUNNER_PID = Process.pid
+
+  # Forked children inherit the active test's counters but cannot update them.
+  def self.record_probe?(id)
+    return false unless Process.pid == RUNNER_PID
+
+    counters = Thread.current[:rmt_probe_hits]
+    counters[id] += 1 if counters
+    true
+  end
+
   # SimpleCov JSON omits the byte columns needed to distinguish inline branches.
   class BranchFormatter
     def format(result)
@@ -175,6 +187,7 @@ module RubyMutationTesting
       @request = request
       $stdout.sync = true if request["runner_log"]
       @results = []
+      @probes = Hash.new { |hash, id| hash[id] = {} } if request["track_probes"]
       @output = request.fetch("output")
       @root = Pathname.pwd
     end
@@ -235,6 +248,7 @@ module RubyMutationTesting
     end
 
     def capture_startup
+      Thread.current[:rmt_probe_hits] = Hash.new(0) if @probes
       return if @captured_startup || !@request["coverage_dir"]
 
       BranchFormatter.new.startup
@@ -242,6 +256,11 @@ module RubyMutationTesting
     end
 
     def record(source, seconds, **test)
+      if @probes
+        counters = Thread.current[:rmt_probe_hits]
+        Thread.current[:rmt_probe_hits] = nil
+        counters&.each { |id, count| @probes[id][test.fetch(:id)] = count }
+      end
       file, line = source
       path = Pathname(file).expand_path.relative_path_from(@root).to_s
       test[:message] = test[:message]&.scrub
@@ -266,6 +285,7 @@ module RubyMutationTesting
 
     def write(**extra)
       @plugins&.close
+      extra[:probes] = @probes if @probes
       File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
       File.rename("#{@output}.tmp", @output)
       @written = true

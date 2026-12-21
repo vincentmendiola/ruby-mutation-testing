@@ -69,8 +69,12 @@ async fn narrow(
     let mut discover = false;
     let known: HashSet<_> = project.tests.iter().map(String::as_str).collect();
     for site in project.sites.iter().filter(|s| s.pending()) {
-        // Verify file identities against an unfiltered baseline before expanding contexts.
-        if site.edit.static_site || ignored_fallback(o, coverage, site) {
+        // An array entry hit in a group hook can be credited to the preceding
+        // example. Measure counterless switches before filtering out any tests.
+        if site.edit.static_site
+            || ignored_fallback(o, coverage, site)
+            || coverage.counterless(&site.path, site.line, site.end_line)
+        {
             return Ok(project.tests.clone());
         }
         for key in keys(coverage, site)? {
@@ -226,7 +230,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if let Some(c) = &coverage
             && !site.edit.static_site
         {
-            if c.counterless(&site.path, site.line, site.end_line) {
+            let counterless = c.counterless(&site.path, site.line, site.end_line);
+            if counterless {
                 needs_probe.insert(site.index);
             }
             if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
@@ -246,6 +251,12 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     // A method definition and its body can occupy one line. A
                     // load-time line hit alone cannot tell which expression ran.
                     uncertain.insert(site.index);
+                } else if counterless {
+                    // Validate imported array entry locations even though only
+                    // the switch can prove which tests reached this expression.
+                    if !contexts.iter().any(|key| key == "*") {
+                        c.matching(&contexts, &tests)?;
+                    }
                 } else {
                     let mut matched = c.matching(&contexts, &tests)?;
                     matched.sort();
@@ -287,6 +298,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let mut switched = HashMap::new();
     let mut switch_ids = HashSet::new();
     let mut markers = vec![];
+    let branch_dir = tempfile::tempdir()?;
+    // Quote the absolute path for Ruby, including interpolation characters.
+    let probe_dir =
+        serde_json::to_string(&std::path::absolute(branch_dir.path())?)?.replace('#', r"\#");
     let pattern = regex::Regex::new(r"::ENV\['RMT_ACTIVE'\] == '([0-9]+)'")?;
     for (path, indices) in groups {
         let source = &project.sites[indices[0]].source;
@@ -307,7 +322,28 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
-        workspace.edit(&path, source, &code)?;
+        // Count only switches with no line counter, and only in the disabled
+        // baseline. Keep the actual preloader source free of tracing calls.
+        let disabled = if placed.iter().any(|id| needs_probe.contains(id)) {
+            request["track_probes"] = json!(per_test);
+            pattern.replace_all(&code, |m: &regex::Captures| {
+                if let Ok(id) = m[1].parse::<usize>()
+                    && needs_probe.contains(&id)
+                {
+                    // A fork can exit! before Ruby flushes coverage. An exec
+                    // may not load the runner at all. Persist the visit inline.
+                    format!(
+                        "(defined?(::RubyMutationTesting.record_probe?) && ::RubyMutationTesting.record_probe?({id})) || ::File.binwrite({probe_dir} + '/outside-{id}', ''); {}",
+                        &m[0]
+                    )
+                } else {
+                    m[0].to_owned()
+                }
+            })
+        } else {
+            std::borrow::Cow::Borrowed(code.as_str())
+        };
+        workspace.edit(&path, source, &disabled)?;
         // Latest Prism can accept syntax an older target Ruby rejects.
         let escaped = path.replace('\'', "'\\''");
         if !worker.shell(&format!("ruby -c './{escaped}'")).await? {
@@ -315,7 +351,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             continue;
         }
         switch_ids.extend(placed);
-        for (n, line) in code.lines().enumerate() {
+        for (n, line) in disabled.lines().enumerate() {
             for m in pattern.captures_iter(line) {
                 markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
             }
@@ -323,17 +359,18 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         switched.insert(path, code);
     }
     if !markers.is_empty() {
-        let branch_dir = tempfile::tempdir()?;
-        let probe = original(worker.run(request, Some(branch_dir.path()), limit).await?)
-            .context("Disabled mutation switches changed behavior")?;
+        let mut response = worker.run(request, Some(branch_dir.path()), limit).await?;
+        let probes = std::mem::take(&mut response.probes);
+        let probe = original(response).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
             suite
                 .iter()
                 .map(|t| (t.id.clone(), t.status.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
+        let observed = outcomes(&probe);
         ensure!(
-            outcomes(&tests) == outcomes(&probe),
+            outcomes(&tests) == observed,
             "Instrumented baseline ran different tests"
         );
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
@@ -347,15 +384,36 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 site.path,
                 site.line
             );
-            // A ternary condition is an expression-level probe. Prefer its
-            // boot evidence to declaration hits elsewhere on the same line.
-            if hits.is_some() {
-                needs_probe.remove(&i);
-            }
+            // Prefer expression-level boot evidence to declaration hits on the same line.
             if boot.entered(&site.path, line, col) {
                 uncertain.insert(i);
             } else if hits.is_some() {
                 uncertain.remove(&i);
+            }
+            if needs_probe.contains(&i)
+                && branch_dir
+                    .path()
+                    .join(format!("outside-{i}"))
+                    .try_exists()?
+            {
+                // No parent counter can establish how a child used the code.
+                // A fresh edit also works when a subprocess clears RMT_ACTIVE.
+                switch_ids.remove(&i);
+                needs_probe.remove(&i);
+                continue;
+            }
+            if let Some(total) = hits {
+                let counterless = needs_probe.remove(&i);
+                // Do not narrow on partial evidence from suite hooks or other threads.
+                if counterless
+                    && per_test
+                    && total > 0
+                    && let Some(counts) = probes.get(&i)
+                    && counts.keys().all(|id| observed.contains_key(id))
+                    && counts.values().sum::<u64>() == total
+                {
+                    site.record["coveredBy"] = json!(counts.keys().collect::<Vec<_>>());
+                }
             }
             if hits == Some(0) {
                 site.status(
@@ -385,13 +443,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             switch_ids.remove(&index);
         }
     }
-    // Boot-time values and unprobed expressions may affect tests outside
-    // the imported selection. Verify the full suite on the original sources.
+    // Boot-time values may affect tests outside the imported selection.
+    // Verify the full suite on the original sources.
     if narrowed
         && project
             .sites
             .iter()
-            .any(|s| s.pending() && (s.edit.static_site || needs_probe.contains(&s.index)))
+            .any(|s| s.pending() && s.edit.static_site)
     {
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;

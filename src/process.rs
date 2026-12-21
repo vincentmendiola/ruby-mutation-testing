@@ -26,6 +26,8 @@ pub fn lib_dir() -> PathBuf {
 #[derive(Debug, Default, Deserialize)]
 pub struct Response {
     pub tests: Vec<Test>,
+    #[serde(default)]
+    pub probes: std::collections::HashMap<usize, std::collections::BTreeMap<String, u64>>,
     pub error: Option<String>,
     pub diagnostic: Option<String>,
     #[serde(default)]

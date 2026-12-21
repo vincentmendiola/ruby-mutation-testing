@@ -15,6 +15,34 @@ permissions:
   contents: read
 
 jobs:
+  rust-checks:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fmt, clippy]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - if: matrix.check == 'fmt'
+        run: cargo +stable fmt --all --check
+      - if: matrix.check == 'clippy'
+        run: cargo +stable clippy --all-targets --locked -- -D warnings
+
+  ruby-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '4.0'
+      - run: gem install --no-document rubocop:1.93.0
+      - run: rubocop --lint --disable-pending-cops lib exe test script src/*.rb *.gemspec
+
   package:
     strategy:
       fail-fast: false
@@ -22,8 +50,8 @@ jobs:
         include:
           - { runner: ubuntu-24.04, image: 'ruby:4.0-bookworm', platform: x86_64-linux-gnu }
           - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-bookworm', platform: aarch64-linux-gnu }
-          - { runner: ubuntu-24.04, image: 'ruby:4.0-alpine3.23', platform: x86_64-linux-musl }
-          - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-alpine3.23', platform: aarch64-linux-musl }
+          - { runner: ubuntu-24.04, image: 'ruby:4.0-alpine3.24', platform: x86_64-linux-musl }
+          - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-alpine3.24', platform: aarch64-linux-musl }
           - { runner: macos-15, platform: arm64-darwin }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -63,7 +91,7 @@ jobs:
           path: benchmark.json
 
   publish:
-    needs: benchmark
+    needs: [benchmark, rust-checks, ruby-lint]
     if: github.event_name == 'workflow_dispatch' && github.repository == 'yknx4/ruby-mutation-testing' && startsWith(github.ref, 'refs/tags/v') && inputs.publish == github.ref_name
     environment: rubygems.org
     runs-on: ubuntu-24.04

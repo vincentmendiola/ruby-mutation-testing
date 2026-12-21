@@ -21,4 +21,6 @@ for file in test/runner*.rb; do ruby "$file"; done
 cargo build --locked --release
 ruby script/package.rb
 test -f "pkg/ruby-mutation-testing-$(target/release/ruby-mutation-testing --version | awk '{print $2}')-$1.gem"
+gem install --no-document json_schemer:2.5.0
+ruby test/dashboard.rb
 ruby test/package.rb

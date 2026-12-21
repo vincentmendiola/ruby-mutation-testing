@@ -1,5 +1,5 @@
 use crate::{
-    options::{Options, Static},
+    options::{DiffScope, Options, Static},
     plugins,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -183,7 +183,7 @@ fn files(o: &Options) -> Result<Vec<String>> {
     paths.dedup();
     Ok(paths)
 }
-fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
+fn diff(base: &str, scope: DiffScope) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
     let rev = git(&[
         "rev-parse",
         "--verify",
@@ -217,6 +217,10 @@ fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
             path
         };
         if !file.ends_with(".rb") && !file.ends_with(".erb") {
+            continue;
+        }
+        if scope == DiffScope::Files {
+            changes.insert(file.to_string(), vec![(1, usize::MAX)]);
             continue;
         }
         let mut args = vec![
@@ -299,7 +303,10 @@ end"#,
 pub fn discover(o: &mut Options) -> Result<Project> {
     let files = files(o)?;
     let (grammar, runtime) = runtime(o.rails)?;
-    let changes = o.pr.as_deref().map(diff).transpose()?;
+    let changes =
+        o.pr.as_deref()
+            .map(|base| diff(base, o.diff_scope))
+            .transpose()?;
     let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
     let spec = patterns(&["spec/**/*_spec.rb".into()])?;
     let tests = patterns(&o.tests)?;

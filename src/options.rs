@@ -14,6 +14,12 @@ pub enum CoverageMode {
     Off,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffScope {
+    Lines,
+    Files,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Serialize)]
 pub enum Static {
     Run,
     Ignore,
@@ -53,6 +59,9 @@ pub struct Options {
     /// Select edits touching the diff from the merge base of this ref
     #[arg(long)]
     pub pr: Option<String>,
+    /// Select changed lines or all eligible edits in changed files
+    #[arg(long, value_enum, default_value = "lines", requires = "pr")]
+    pub diff_scope: DiffScope,
     #[arg(long, value_enum, default_value = "per-test")]
     pub coverage: CoverageMode,
     /// Reuse public SimpleCov coverage.json for the exact tested commit

@@ -129,6 +129,9 @@ impl Drop for Workspace {
         {
             eprintln!("Restoration failed: {e:#}. Original saved in {JOURNAL}")
         }
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 fn recover_inner() -> Result<()> {

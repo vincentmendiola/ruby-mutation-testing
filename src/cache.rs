@@ -38,6 +38,13 @@ struct State {
     offsets: HashMap<String, usize>,
     project_report: Option<PathBuf>,
 }
+impl Drop for State {
+    fn drop(&mut self) {
+        // Another thread may have forked between acquisition and close.
+        // Unlock now even if a child still holds a duplicate descriptor.
+        let _ = self.journal.unlock();
+    }
+}
 pub struct Cache(Option<State>);
 
 fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
@@ -405,6 +412,7 @@ mod tests {
         assert!(Cache::open(&o, &p).is_err());
         cache.record(&s)?;
         cache.0.as_mut().unwrap().journal.write_all(b"[\"cut")?;
+        let _inherited = cache.0.as_ref().unwrap().journal.try_clone()?;
         drop(cache);
         let mut cache = Cache::open(&o, &p)?;
         let mut fresh = site(&p, 0)?;

@@ -700,6 +700,106 @@ end
 }
 
 #[test]
+fn unprobeable_array_chains_run_fresh_without_weakening_sibling_selection() -> Result<()> {
+    let dir = project(
+        "def prices(value)\n  [\n    value + 1,\n    value + 2,\n  ].min\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("computes prices") { expect(prices(3)).to eq(4) }
+  it("is unrelated") { expect(1).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    let args = ["--static", "ignore", "--no-bail"];
+    run(
+        root,
+        &[
+            &["run", "--dry-run-only", "--ignored-coverage", "fallback"][..],
+            &args,
+        ]
+        .concat(),
+    )?;
+    write_rspec_coverage(root)?;
+    for extra in [
+        &[][..],
+        &[
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--shard",
+            "1/1",
+        ],
+    ] {
+        let cases = mutants(root, &[&args[..], extra].concat())?;
+        let chain = cases
+            .iter()
+            .find(|m| m["replacement"] == "max")
+            .context("min call")?;
+        assert_eq!(chain["status"], "Killed", "{chain}");
+        assert_eq!(chain["testsCompleted"], 2);
+        assert!(chain.get("coveredBy").is_none(), "{chain}");
+        let sibling = cases
+            .iter()
+            .find(|m| m["replacement"] == "-" && m["location"]["start"]["line"] == 3)
+            .context("element")?;
+        assert_eq!(
+            sibling["coveredBy"],
+            serde_json::json!(["rspec:spec/price_spec.rb[1:1]"])
+        );
+        assert_eq!(sibling["testsCompleted"], 1);
+    }
+    run(root, &["merge", REPORT])?;
+    Ok(())
+}
+
+#[test]
+fn unprobeable_nested_call_widens_an_imported_array_entry_selection() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  [\n    v + 0,\n    [\n      v + 1,\n      v + 2,\n    ].min,\n  ]\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("reads the first element") { expect(prices(1).first).to eq(1) }
+  it("is unrelated") { expect(1).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let output = run(
+        root,
+        &[
+            "run",
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--mutate",
+            "lib/age.rb:7:7-7:7",
+            "--exclude",
+            "MethodBody,ArrayDeclaration,CallExpression",
+            "--reporters",
+            "json",
+            "--verbose",
+        ],
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let call = report["files"][SOURCE]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["replacement"] == "max")
+        .context("nested min call")?;
+    assert_eq!(call["status"], "Survived", "{call}");
+    assert_eq!(call["testsCompleted"], 2, "{call}");
+    assert!(call.get("coveredBy").is_none());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(stderr.contains("0 preloaded, 1 fresh"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn counterless_array_elements_still_require_branch_hits() -> Result<()> {
     let dir = project(
         "def prices(value)\n  [\n    value + 1,\n    value + 2,\n  ]\nend\n",

@@ -1346,3 +1346,156 @@ end
     )?;
     Ok(())
 }
+
+#[test]
+fn ignored_coverage_expands_only_ignored_sites_to_verified_test_files() -> Result<()> {
+    let dir = project(
+        "def prices(value)\n  # simplecov:disable\n  cost = value + 1\n  # simplecov:enable\n  cost * 2\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("computes prices") { expect(prices(3)).to eq(8) }
+  it("is unrelated") { expect(2 + 2).to eq(4) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/other_spec.rb"),
+        "RSpec.describe('other') { it('passes') { expect(true).to be(true) } }",
+    )?;
+    let args = ["--mutate", "lib/age.rb:3-5", "--static", "ignore"];
+    rejects(
+        root,
+        &[&["run"][..], &args].concat(),
+        "No executable coverage",
+    )?;
+    fs::write(
+        root.join(".ruby-mutation.json"),
+        r#"{"version":1,"ignored_coverage":"fallback"}"#,
+    )?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "test: cover ignored code",
+        ],
+    ] {
+        ensure!(command(root, "git")?.args(args).status()?.success());
+    }
+    ensure!(command(root, "ruby")?.args([
+        "-Ilib", "-rrspec/core", "-rsimplecov", "-e",
+        "SimpleCov.start { track_tests; formats :json; merging false }; exit RSpec::Core::Runner.run(['spec'])"
+    ]).output()?.status.success());
+    let file = "coverage/coverage.json";
+    let import = ["--coverage-file", file];
+    for extra in [&[][..], &import[..]] {
+        let cases = mutants(root, &[&args[..], extra].concat())?;
+        for (replacement, count) in [("-", 2), ("/", 1)] {
+            let edit = cases
+                .iter()
+                .find(|m| m["replacement"] == replacement)
+                .with_context(|| format!("{cases:?}"))?;
+            assert_eq!(edit["status"], "Killed", "{edit}");
+            assert_eq!(edit["coveredBy"].as_array().unwrap().len(), count, "{edit}");
+        }
+    }
+    let output = run(
+        root,
+        &[&["run", "--dry-run-only"][..], &args, &import].concat(),
+    )?;
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Ignored coverage fallback used for ")
+    );
+    // Isolate the ignored line. The enclosing method has a real counter and
+    // must still reject an unresolved context.
+    let mut data: Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
+    for key in data["contexts"].as_array_mut().unwrap() {
+        *key = serde_json::json!("spec/missing_spec.rb:3");
+    }
+    fs::write(root.join(file), data.to_string())?;
+    rejects(
+        root,
+        &[&["run"][..], &args, &import].concat(),
+        "Coverage contexts absent",
+    )?;
+    let cases = mutants(
+        root,
+        &[
+            "--mutate",
+            "lib/age.rb:3",
+            "--exclude",
+            "MethodBody",
+            "--static",
+            "ignore",
+            "--coverage-file",
+            file,
+            "--ignored-coverage",
+            "fallback",
+        ],
+    )?;
+    assert!(
+        cases.iter().any(|m| m["replacement"] == "-"
+            && m["status"] == "Killed"
+            && m["coveredBy"].is_null()),
+        "{cases:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ignored_coverage_rechecks_survivors_when_rspec_attributes_setup_to_the_previous_file()
+-> Result<()> {
+    let dir = project(
+        "def age(value)\n  # simplecov:disable\n  value + 1\n  # simplecov:enable\nend\ndef other = 2\n",
+        "spec/a_spec.rb",
+        "require 'age'\nRSpec.describe('other') { it('passes') { expect(other).to eq(2) } }",
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/b_spec.rb"),
+        r#"require "age"
+RSpec.describe "age" do
+  before(:context) { @age = age(3) }
+  it("computes age") { expect(@age).to eq(4) }
+end
+"#,
+    )?;
+    let args = [
+        "--mutate",
+        "lib/age.rb:3",
+        "--exclude",
+        "MethodBody",
+        "--static",
+        "run",
+        "--ignored-coverage",
+        "fallback",
+        "--incremental",
+    ];
+    let first = mutants(root, &args)?;
+    assert!(first.iter().all(|m| m.get("reused").is_none()));
+    let cases = mutants(root, &args)?;
+    assert!(
+        cases
+            .iter()
+            .filter(|m| m["status"] != "Ignored")
+            .all(|m| m["reused"] == true && m.get("coveredBy").is_none()),
+        "{cases:?}"
+    );
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("missing addition")?;
+    assert_eq!(edit["status"], "Killed", "{edit}");
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/b_spec.rb[1:1]"])
+    );
+    Ok(())
+}

@@ -41,6 +41,7 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
         o.runner,
         o.rails,
         o.coverage,
+        o.ignored_coverage,
         o.static_policy,
         o.pr,
         o.diff_scope,

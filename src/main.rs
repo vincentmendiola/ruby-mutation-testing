@@ -20,7 +20,7 @@ use std::{env, fs, io::Write, path::Path, process::ExitCode};
 fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {
     let mut result = json!({"schemaVersion":"2.0","thresholds":{"high":o.high,"low":o.low},
         "framework":{"name":"ruby-mutation-testing","version":env!("CARGO_PKG_VERSION")},
-        "config":{"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"pr":o.pr,"diffScope":o.diff_scope},"files":{},"testFiles":{}});
+        "config":{"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"ignoredCoverage":o.ignored_coverage,"pr":o.pr,"diffScope":o.diff_scope},"files":{},"testFiles":{}});
     if let Some(partition) = &o.partition {
         result["config"]["shard"] = json!(partition);
     }

@@ -134,9 +134,9 @@ check_thread_guard
 # Verify endpoint identity using only connection configuration, before a network client is created.
 guard = RubyMutationTesting::WorkerDatabase.new("postgresql://localhost:5432/shop_test_2", [])
 config = { adapter: "postgresql", database: "shop_test_2", host: "localhost", port: 5432 }
-guard.start(nil, nil, config:)
+guard.check(ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", config))
 [{ host: "other" }, { port: 5433 }, { socket: "/tmp/other" }, { hostaddr: "192.0.2.4" }].each do |override|
-  guard.start(nil, nil, config: config.merge(override))
+  guard.check(ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", config.merge(override)))
   abort "Unexpected endpoint accepted"
 rescue RuntimeError => e
   raise unless e.message.include?("worker database")

@@ -54,18 +54,33 @@ module RubyMutationTesting
     end
   end
 
-  # Rails can choose a named URL or an explicit database.yml URL over DATABASE_URL.
-  # Validate the resolved connection before Active Record creates the pool.
+  # The connection notification fires after Rails caches the pool configuration
+  # and is skipped on retries. Check the exact configuration before registration.
   WorkerDatabase = Data.define(:urls, :shared) do
-    def start(_name, _id, payload)
-      actual = payload.fetch(:config)
-      config = named_config(actual) if urls.is_a?(Hash)
-      url = config ? urls.fetch(config.name) : urls
+    def install
+      guard = self
+      hook = Module.new do
+        private
+
+        define_method(:resolve_pool_config) do |*args, **kwargs|
+          super(*args, **kwargs).tap { |pool| guard.check(pool.db_config) }
+        end
+      end
+      ActiveSupport.on_load(:active_record) do
+        handler = ActiveRecord::ConnectionAdapters::ConnectionHandler
+        raise "Unsupported Rails connection handler" unless handler.private_method_defined?(:resolve_pool_config)
+
+        handler.prepend(hook)
+      end
+    end
+
+    def check(config)
+      url = urls.is_a?(Hash) ? named_url(config) : urls
       expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
       endpoint = %i[adapter database host hostaddr port socket service]
-      read_only = shared.include?(config&.name)
+      read_only = shared.include?(config.name)
       endpoint << :username if read_only
-      unless actual.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
+      unless config.configuration_hash.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
         raise "Active Record did not select the worker database. Check database.yml and named database URLs."
       end
       return unless read_only
@@ -74,17 +89,12 @@ module RubyMutationTesting
       config.extend(ReadOnlyDatabase)
     end
 
-    def finish(*) = nil
-
     private
 
-    # The notification carries the original configuration hash but omits its name.
-    def named_config(actual)
-      configs = ActiveRecord::Base.configurations.configs_for(env_name: "test", include_hidden: true)
-      config = configs.find { it.configuration_hash.equal?(actual) }
-      return config if config && urls.key?(config.name)
+    def named_url(config)
+      return urls.fetch(config.name) if config.env_name == "test" && urls.key?(config.name)
 
-      raise "Missing worker database template for #{config&.name || "unknown connection"}"
+      raise "Missing worker database template for #{config.name}"
     end
   end
 
@@ -340,9 +350,7 @@ module RubyMutationTesting
         end
       end
       require "active_support"
-      require "active_support/notifications"
-      guard = WorkerDatabase.new(url, @request.fetch("shared_read_only", []))
-      ActiveSupport::Notifications.subscribe("!connection.active_record", guard)
+      WorkerDatabase.new(url, @request.fetch("shared_read_only", [])).install
     end
   end
 end

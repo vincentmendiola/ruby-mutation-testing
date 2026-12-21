@@ -31,7 +31,8 @@ def configure_catalog
   )
   runner.send(:guard_database)
   ActiveRecord::Base.configurations = { "test" => { "catalog" => { "url" => url } } }
-  ActiveRecord::Base.establish_connection(:catalog)
+  config = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "catalog")
+  ActiveRecord::Base.establish_connection(config.dup)
 end
 
 def rejects_connection(message)
@@ -82,5 +83,5 @@ with_cluster do |owner|
   end
   url = ENV.fetch("RMT_CATALOG_DATABASE_URL").sub("reader@", "owner@")
   ActiveRecord::Base.configurations = { "test" => { "catalog" => { "url" => url } } }
-  rejects_connection("worker database") { ActiveRecord::Base.establish_connection(:catalog) }
+  2.times { rejects_connection("worker database") { ActiveRecord::Base.establish_connection(:catalog) } }
 end

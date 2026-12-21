@@ -387,8 +387,46 @@ end
     )?;
     let root = dir.path();
     let args = ["--shard", "1/1", "--static", "ignore"];
-    let records = mutants(root, &args)?;
+    fs::write(
+        root.join("hooks.rb"),
+        r#"
+class Hooks
+  def report(result)
+    File.write("summary.json", JSON.generate(result))
+  end
+end
+RubyMutationTesting.register("project", Hooks.new)
+"#,
+    )?;
+    run(
+        root,
+        &[
+            &[
+                "run",
+                "--reporters",
+                "json,event-recorder",
+                "--plugin",
+                "hooks.rb",
+            ][..],
+            &args,
+        ]
+        .concat(),
+    )?;
     assert!(!witness.exists());
+    for file in [
+        "00001-onMutationTestingPlanReady.json",
+        "00002-onMutantTested.json",
+        "00003-onMutationTestReportReady.json",
+    ] {
+        assert!(
+            root.join("reports/mutation/events").join(file).exists(),
+            "{file}"
+        );
+    }
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let summary: Value = serde_json::from_slice(&fs::read(root.join("summary.json"))?)?;
+    assert_eq!(summary, report);
+    let records = report["files"][SOURCE]["mutants"].as_array().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["status"], "Ignored");
     run(root, &["merge", REPORT, "--reporters", "clear-text"])?;

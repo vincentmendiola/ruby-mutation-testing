@@ -332,7 +332,7 @@ async fn execute(
         }
         let status = process.wait().await?;
         ensure!(
-            report.is_file(),
+            matches!(status.code(), Some(0 | 1)) && report.is_file(),
             "mutation testing stopped ({status}), see stderr"
         );
         files = serde_json::from_slice::<Value>(&std::fs::read(report)?)?["files"].take();

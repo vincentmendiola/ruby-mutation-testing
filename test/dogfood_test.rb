@@ -73,6 +73,16 @@ class PluginLoaderTest < Minitest::Test
     assert_equal "Registration outside plugin loading", error.message
   end
 
+  def test_plugin_files_reject_duplicate_registration_by_default
+    Dir.mktmpdir do |dir|
+      source = 'RubyMutationTesting.register("same", Struct.new(:check).new)'
+      %w[one two].each { |name| File.write(File.join(dir, "#{name}.rb"), source) }
+
+      error = assert_raises(ArgumentError) { RubyMutationTesting::Plugins.new([dir]) }
+      assert_equal "Duplicate plugin same", error.message
+    end
+  end
+
   def test_rejects_empty_plugin_directory
     Dir.mktmpdir do |dir|
       error = assert_raises(RuntimeError) { RubyMutationTesting::Plugins.new([dir]) }

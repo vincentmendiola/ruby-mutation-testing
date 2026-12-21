@@ -1129,6 +1129,39 @@ end
 }
 
 #[test]
+fn rspec_mutation_error_survives_a_report_error() -> Result<()> {
+    let suite = format!(
+        r#"{SPEC}
+RSpec.configure do |config|
+  config.before(:suite) {{ raise "private setup failure" if ENV["RMT_ACTIVE"] }}
+end"#
+    );
+    let dir = project(CODE, "spec/age_spec.rb", &suite)?;
+    let output = cli(dir.path())?
+        .args([
+            "run",
+            "--preload",
+            "off",
+            "--checker",
+            "grep -Fq 'age >= 18' lib/age.rb || { echo mutation; exit 1; }",
+            "--reporters",
+            "json",
+        ])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2)
+            && stderr.contains("RuntimeError: private setup failure")
+            && stderr.contains("No valid mutations"),
+        "{stderr}"
+    );
+    let report = fs::read_to_string(dir.path().join(REPORT))?;
+    assert!(report.contains("CompileError") && report.contains("RuntimeError"));
+    assert!(!report.contains("private setup failure"));
+    Ok(())
+}
+
+#[test]
 fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
     let dir = project(CODE, "test/age_test.rb", MINI)?;
     let check = "echo existing; if grep -q 'age > 18' lib/age.rb; then echo new; fi; exit 1";

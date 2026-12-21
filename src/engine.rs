@@ -702,21 +702,25 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
     let doc = document(&o, &project.sites, &base.tests);
     cache.finish(&doc)?;
     plugins::report(&o, &doc)?;
-    let pass = report::finish(&o, &doc)?;
+    let result = report::finish(&o, &doc);
     if let Some(s) = project
         .sites
         .iter()
         .filter(|s| s.record["status"] == "RuntimeError")
         .min_by_key(|s| s.diagnostic.is_none())
     {
-        bail!(
+        let message = format!(
             "Mutation at {}:{} had a runner error: {}",
             s.path,
             s.line,
             s.diagnostic
                 .clone()
                 .unwrap_or_else(|| s.record["statusReason"].to_string())
-        )
+        );
+        if let Err(error) = result {
+            return Err(error.context(message));
+        }
+        bail!(message);
     }
-    Ok(pass)
+    result
 }

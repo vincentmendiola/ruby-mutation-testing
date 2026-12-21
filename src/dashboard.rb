@@ -18,6 +18,6 @@ abort "Invalid dashboard path" if segments.any? { |part| ["", ".", ".."].include
 uri.path = uri.path.delete_suffix("/") + "/" + segments.map { URI.encode_uri_component(it) }.join("/")
 uri.query = URI.encode_www_form(module: component) if component
 Net::HTTP.start(uri.hostname, uri.port, use_ssl: true, open_timeout: 10, read_timeout: 60) do |http|
-  response = http.put(uri.request_uri, STDIN.read, "Content-Type" => "application/json", "X-Api-Key" => key)
+  response = http.put(uri.request_uri, $stdin.read, "Content-Type" => "application/json", "X-Api-Key" => key)
   abort "Dashboard returned HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
 end

@@ -3,6 +3,15 @@
 require "tmpdir"
 require "fileutils"
 require "json"
+require "json_schemer"
+require "net/http"
+
+schema = if ENV["RMT_REPORT_SCHEMA"]
+           File.read(ENV.fetch("RMT_REPORT_SCHEMA"))
+         else
+           Net::HTTP.get(URI("https://raw.githubusercontent.com/stryker-mutator/mutation-testing-elements/d6e7a6cf1533dbc62dacc347e5fab028d8849be1/packages/report-schema/src/mutation-testing-report-schema.json"))
+         end
+validator = JSONSchemer.schema(JSON.parse(schema))
 
 spec = Gem::Specification.load("ruby-mutation-testing.gemspec")
 gemfile = File.realpath("pkg/#{spec.file_name}")
@@ -11,7 +20,7 @@ Dir.mktmpdir("rmt-consumer") do |dir|
   Dir.chdir(File.join(dir, "project")) do
     ENV["GEM_PATH"] = Gem.path.join(File::PATH_SEPARATOR)
     ENV["GEM_HOME"] = File.join(dir, ".gems")
-    ENV["PATH"] = "#{Gem.bindir}:#{ENV.fetch("PATH")}"
+    ENV["PATH"] = "#{File.dirname(RbConfig.ruby)}:#{ENV.fetch("PATH")}"
     FileUtils.mkdir_p(%w[vendor/cache test spec lib])
     FileUtils.cp(gemfile, "vendor/cache")
     File.write("Gemfile", <<~GEMFILE)
@@ -80,7 +89,10 @@ Dir.mktmpdir("rmt-consumer") do |dir|
         system("bundle", "exec", "ruby-mutation-testing", "run", "--runner", runner,
                "--coverage", "off", "--static", "ignore", "--mutate", target,
                "--tests", test, "--reporters", "json", exception: true)
-        mutants = JSON.parse(File.read(report)).fetch("files").fetch(target).fetch("mutants")
+        result = JSON.parse(File.read(report))
+        errors = validator.validate(result).map { it.fetch("error") }
+        abort errors.join("\n") unless errors.empty?
+        mutants = result.fetch("files").fetch(target).fetch("mutants")
         abort "Expected a kill" unless mutants.any? { |m| m.fetch("status") == "Killed" }
       end
     end

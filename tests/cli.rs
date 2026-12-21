@@ -261,6 +261,16 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         .as_array()
         .context("missing moved edits")?;
     assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+
+    git(&["config", "diff.interHunkContext", "50"])?;
+    fs::write(
+        root.join(moved),
+        format!("# age rules\n{}# end\n", source.replace("18", "17")),
+    )?;
+    git(&["commit", "-qam", "docs: surround age rules with comments"])?;
+    let out = run(root, &["discover", "--pr", "HEAD^"])?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["files"], serde_json::json!({}));
     Ok(())
 }
 

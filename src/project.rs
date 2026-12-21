@@ -223,6 +223,7 @@ fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
             "--no-textconv",
             "--no-color",
             "--unified=0",
+            "--inter-hunk-context=0",
         ];
         // A pathspec limited to the destination makes a rename look like a
         // whole-file addition. Compare the exact old and new blobs instead.

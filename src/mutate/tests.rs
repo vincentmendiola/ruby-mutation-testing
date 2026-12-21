@@ -252,3 +252,57 @@ fn erb_compiler_maps_only_original_tags() {
     validate_erb(&changed).unwrap();
     assert!(validate_erb("<% if x %>").is_err());
 }
+
+#[test]
+fn rails_inheritance_aliases_and_scoped_receivers() {
+    let src = "class Account < ApplicationRecord; end\nclass Admin < Account; end\nPerson = Admin\nPerson.where(active: true).joins(:posts).order(id: :asc)";
+    assert_edit(
+        src,
+        "app/models/account.rb",
+        "RailsJoins",
+        "joins",
+        "left_joins",
+    );
+    assert_edit(
+        src,
+        "app/models/account.rb",
+        "RailsOrderDirection",
+        ":asc",
+        ":desc",
+    );
+    let unrelated = "class Account < ApplicationRecord; def f(repo); repo.where(active: true).order(id: :asc); end; end";
+    assert!(
+        !generate("x.rb", unrelated, true)
+            .unwrap()
+            .iter()
+            .any(|m| m.operator.starts_with("Rails"))
+    );
+    let concern = "module Published; extend ActiveSupport::Concern; included do; validates :title, presence: true; end; end";
+    assert_edit(
+        concern,
+        "app/models/concerns/published.rb",
+        "RailsValidates",
+        "validates :title, presence: true",
+        "nil",
+    );
+    assert!(
+        !generate("lib/other.rb", concern, true)
+            .unwrap()
+            .iter()
+            .any(|m| m.operator.starts_with("Rails"))
+    );
+    assert_edit(
+        "class UserJob < ApplicationJob; retry_on IOError, attempts: 5; end",
+        "job.rb",
+        "RailsRetryAttempts",
+        "5",
+        "1",
+    );
+    assert_edit(
+        "class Invoice; include ActiveModel::Validations; validates :number; end",
+        "invoice.rb",
+        "RailsValidates",
+        "validates :number",
+        "nil",
+    );
+}

@@ -1,20 +1,129 @@
 use super::*;
 use ruby_prism::CallNode;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Component {
+    Record,
+    Controller,
+    Mailer,
+    Job,
+    Validation,
+    #[default]
+    Unknown,
+}
+use Component::*;
+
+#[derive(Default, Clone)]
+struct Scope<'pr> {
+    component: Component,
+    overrides: HashSet<&'pr str>,
+}
+
+#[derive(Default)]
+pub(super) struct Context<'pr> {
+    // Limit inference to declarations visible in this file. Do not guess
+    // unknown receivers from suffixes or execute an app during discovery.
+    constants: HashMap<&'pr str, Scope<'pr>>,
+    stack: Vec<Scope<'pr>>,
+}
+
+impl<'pr> Context<'pr> {
+    fn resolve(&self, name: &str) -> Scope<'pr> {
+        let name = name.trim_start_matches("::");
+        if let Some(scope) = self.constants.get(name) {
+            return scope.clone();
+        }
+        let component = match name {
+            "ActiveRecord::Base" | "ApplicationRecord" => Record,
+            "ActionController::Base" | "ActionController::API" | "ApplicationController" => {
+                Controller
+            }
+            "ActiveJob::Base" | "ApplicationJob" => Job,
+            "ActionMailer::Base" | "ApplicationMailer" => Mailer,
+            _ => Unknown,
+        };
+        Scope {
+            component,
+            ..Scope::default()
+        }
+    }
+    pub(super) fn enter(&mut self, node: &Node<'pr>, path: &str) {
+        if let Some(write) = node.as_constant_write_node() {
+            let value = self.resolve(text(&write.value().location()));
+            self.constants.insert(text(&write.name_loc()), value);
+            return;
+        }
+        let (name, body, mut scope) = if let Some(c) = node.as_class_node() {
+            (
+                c.constant_path(),
+                c.body(),
+                c.superclass()
+                    .map(|base| self.resolve(text(&base.location())))
+                    .unwrap_or_default(),
+            )
+        } else if let Some(m) = node.as_module_node() {
+            (m.constant_path(), m.body(), Scope::default())
+        } else {
+            return;
+        };
+        if let Some(stmts) = body.and_then(|n| n.as_statements_node()) {
+            for stmt in stmts.body().iter() {
+                if let Some(d) = stmt.as_def_node() {
+                    scope.overrides.insert(text(&d.name_loc()));
+                } else if let Some(a) = stmt.as_alias_method_node() {
+                    scope
+                        .overrides
+                        .insert(text(&a.new_name().location()).trim_start_matches(':'));
+                } else if let Some(c) = stmt.as_call_node()
+                    && c.receiver().is_none()
+                    && let Some(arg) = c
+                        .arguments()
+                        .and_then(|args| args.arguments().iter().next())
+                {
+                    let target = text(&arg.location());
+                    match (c.message_loc().map(|m| text(&m)), target) {
+                        (Some("include"), "ActiveModel::Model" | "ActiveModel::Validations")
+                            if scope.component == Unknown =>
+                        {
+                            scope.component = Validation
+                        }
+                        (Some("extend"), "ActiveSupport::Concern")
+                            if path.contains("app/models/concerns/") =>
+                        {
+                            scope.component = Record
+                        }
+                        (Some("extend"), "ActiveSupport::Concern")
+                            if path.contains("app/controllers/concerns/") =>
+                        {
+                            scope.component = Controller
+                        }
+                        (Some("alias_method"), _) => {
+                            scope.overrides.insert(target.trim_start_matches(':'));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self.stack.is_empty() {
+            self.constants.insert(text(&name.location()), scope.clone());
+        }
+        self.stack.push(scope);
+    }
+    pub(super) fn leave(&mut self) {
+        self.stack.pop();
+    }
+}
 
 impl Catalog<'_, '_> {
     pub(super) fn rails_call(&mut self, c: &CallNode, name: &str) {
-        let class = self.parents.iter().rev().find_map(|n| n.as_class_node());
-        let base = class
-            .as_ref()
-            .and_then(|cls| cls.superclass())
-            .map(|n| text(&n.location()).trim_start_matches("::"));
-        let model = matches!(base, Some("ActiveRecord::Base" | "ApplicationRecord"));
-        let controller = matches!(
-            base,
-            Some("ActionController::Base" | "ActionController::API" | "ApplicationController")
-        );
-        let job = matches!(base, Some("ActiveJob::Base" | "ApplicationJob"));
-        let mailer = matches!(base, Some("ActionMailer::Base" | "ApplicationMailer"));
+        let current = self.context.stack.last();
+        let component = current.map_or(Unknown, |s| s.component);
+        let model = component == Record;
+        let controller = component == Controller;
+        let job = component == Job;
+        let mailer = component == Mailer;
         let receiver = c
             .receiver()
             .map(|r| text(&r.location()).trim_start_matches("::"));
@@ -33,31 +142,71 @@ impl Catalog<'_, '_> {
                         .is_some_and(|r| text(&r.location()) == "Rails.application.routes")
                 })
             });
-        let relation = model
-            && (implicit
-                || receiver == Some("all")
-                || receiver.is_some_and(|r| {
-                    r.starts_with("where(")
-                        || r.starts_with("self.where(")
-                        || r.starts_with("where.")
-                        || r.starts_with("order(")
-                }));
-        if implicit
-            && class
-                .as_ref()
-                .and_then(|cls| cls.body())
-                .and_then(|n| n.as_statements_node())
-                .is_some_and(|s| {
-                    s.body()
-                        .iter()
-                        .any(|p| p.as_def_node().is_some_and(|d| text(&d.name_loc()) == name))
-                })
-        {
+        let mut root = c.receiver();
+        while let Some(link) = root.as_ref().and_then(|r| r.as_call_node()) {
+            if !matches!(
+                link.message_loc().map(|m| text(&m)),
+                Some(
+                    "where"
+                        | "not"
+                        | "order"
+                        | "reorder"
+                        | "joins"
+                        | "left_joins"
+                        | "includes"
+                        | "all"
+                        | "limit"
+                        | "offset"
+                        | "select"
+                        | "distinct"
+                        | "group"
+                        | "having"
+                        | "lock"
+                        | "set"
+                )
+            ) {
+                break;
+            }
+            root = link.receiver();
+        }
+        let root_name = root.as_ref().map(|r| text(&r.location()));
+        let explicit = root_name
+            .filter(|s| *s != "self")
+            .map(|s| self.context.resolve(s));
+        let known = explicit.as_ref().or(current);
+        let relation = known.is_some_and(|s| s.component == Record);
+        let scheduled = known.is_some_and(|s| s.component == Job);
+        if known.is_some_and(|s| s.overrides.contains(name)) {
             return;
         }
+        let delivery = c
+            .receiver()
+            .and_then(|n| n.as_call_node())
+            .is_some_and(|call| {
+                call.receiver()
+                    .is_some_and(|n| self.context.resolve(text(&n.location())).component == Mailer)
+                    || (mailer
+                        && call.receiver().is_none()
+                        && call.message_loc().is_some_and(|m| text(&m) == "mail"))
+            });
+        let parameters = controller
+            && c.receiver()
+                .and_then(|n| n.as_call_node())
+                .is_some_and(|call| {
+                    call.receiver().is_none()
+                        && call.message_loc().is_some_and(|m| text(&m) == "params")
+                });
         let replace = match name {
             "where" if relation && c.arguments().is_some() => Some(("where.not", "RailsWhere")),
-            "not" if model && matches!(receiver, Some("where" | "self.where")) => {
+            "not"
+                if relation
+                    && c.receiver()
+                        .and_then(|r| r.as_call_node())
+                        .is_some_and(|r| {
+                            r.message_loc().is_some_and(|m| text(&m) == "where")
+                                && r.arguments().is_none()
+                        }) =>
+            {
                 let r = c.receiver().unwrap().location();
                 self.replace(
                     r.end() as usize,
@@ -67,6 +216,11 @@ impl Catalog<'_, '_> {
                 );
                 None
             }
+            "joins" if relation => Some(("left_joins", "RailsJoins")),
+            "left_joins" if relation => Some(("joins", "RailsLeftJoins")),
+            "find" if relation => Some(("find_by_id", "RailsFind")),
+            "create" if relation => Some(("create!", "RailsCreate")),
+            "create!" if relation => Some(("create", "RailsCreateBang")),
             "order" if relation => Some(("reorder", "RailsOrder")),
             "reorder" if relation => Some(("order", "RailsReorder")),
             "find_by" if relation => Some(("find_by!", "RailsFindBy")),
@@ -76,7 +230,7 @@ impl Catalog<'_, '_> {
             "update" if model && implicit => Some(("update!", "RailsUpdate")),
             "update!" if model && implicit => Some(("update", "RailsUpdateBang")),
             "destroy" if model && implicit => Some(("delete", "RailsDestroy")),
-            "transaction" if (model && implicit) || receiver == Some("ActiveRecord::Base") => {
+            "transaction" if relation && c.block().is_some() && c.arguments().is_none() => {
                 Some(("tap", "RailsTransaction"))
             }
             "before_action" if controller && declaration => {
@@ -85,19 +239,13 @@ impl Catalog<'_, '_> {
             "after_action" if controller && declaration => {
                 Some(("before_action", "RailsAfterAction"))
             }
-            "require" if controller && receiver == Some("params") => {
-                Some(("fetch", "RailsParameterRequired"))
-            }
+            "require" if parameters => Some(("fetch", "RailsParameterRequired")),
             "get" if routes && implicit => Some(("post", "RailsGet")),
             "post" if routes && implicit => Some(("get", "RailsPost")),
-            "perform_later" if job && implicit => Some(("perform_now", "RailsPerformLater")),
-            "perform_now" if job && implicit => Some(("perform_later", "RailsPerformNow")),
-            "deliver_later" if mailer && receiver.is_some_and(|r| r.starts_with("mail(")) => {
-                Some(("deliver_now", "RailsDeliverLater"))
-            }
-            "deliver_now" if mailer && receiver.is_some_and(|r| r.starts_with("mail(")) => {
-                Some(("deliver_later", "RailsDeliverNow"))
-            }
+            "perform_later" if scheduled => Some(("perform_now", "RailsPerformLater")),
+            "perform_now" if scheduled => Some(("perform_later", "RailsPerformNow")),
+            "deliver_later" if delivery => Some(("deliver_now", "RailsDeliverLater")),
+            "deliver_now" if delivery => Some(("deliver_later", "RailsDeliverNow")),
             "blank?" if receiver.is_some() && (model || controller || job || mailer) => {
                 Some(("present?", "RailsBlank"))
             }
@@ -111,11 +259,34 @@ impl Catalog<'_, '_> {
         if let Some((replacement, id)) = replace {
             self.edit(c.message_loc().unwrap(), replacement, id)
         }
+        if relation
+            && matches!(
+                name,
+                "limit" | "offset" | "distinct" | "lock" | "includes" | "group" | "having"
+            )
+        {
+            let new = receiver.unwrap_or("all");
+            self.edit(
+                c.location(),
+                new,
+                &format!("RailsRemove{}", name[..1].to_ascii_uppercase() + &name[1..]),
+            );
+        }
         let remove = match name {
+            "has_many" if model && declaration => "RailsHasMany",
+            "has_one" if model && declaration => "RailsHasOne",
+            "belongs_to" if model && declaration => "RailsBelongsTo",
+            "around_action" if controller && declaration => "RailsAroundAction",
+            "skip_before_action" if controller && declaration => "RailsSkipBeforeAction",
+            "queue_as" if job && declaration => "RailsQueueAs",
             "scope" if declaration && model => "RailsScope",
             "default_scope" if declaration && model => "RailsDefaultScope",
-            "validates" if declaration && model => "RailsValidates",
-            "validate" if declaration && model => "RailsValidate",
+            "validates" if declaration && matches!(component, Record | Validation) => {
+                "RailsValidates"
+            }
+            "validate" if declaration && matches!(component, Record | Validation) => {
+                "RailsValidate"
+            }
             "enum" if declaration && model => "RailsEnum",
             "before_save" | "after_save" | "before_create" | "after_create"
             | "before_validation" | "after_validation" | "after_commit" | "after_rollback"
@@ -154,6 +325,36 @@ impl Catalog<'_, '_> {
                         let key = pair.key().location();
                         let value = pair.value().location();
                         match text(&key) {
+                            "only:" | "except:"
+                                if controller
+                                    && declaration
+                                    && matches!(
+                                        name,
+                                        "before_action"
+                                            | "after_action"
+                                            | "around_action"
+                                            | "skip_before_action"
+                                    ) =>
+                            {
+                                self.edit(
+                                    pair.key().location(),
+                                    if text(&key) == "only:" {
+                                        "except:"
+                                    } else {
+                                        "only:"
+                                    },
+                                    "RailsFilterActions",
+                                )
+                            }
+                            "constraints:" if routes && implicit => {
+                                self.edit(pair.value().location(), "{}", "RailsRouteConstraints")
+                            }
+                            "attempts:" if job && declaration && name == "retry_on" => {
+                                self.edit(pair.value().location(), "1", "RailsRetryAttempts")
+                            }
+                            "wait:" if job && declaration && name == "retry_on" => {
+                                self.edit(pair.value().location(), "0", "RailsRetryWait")
+                            }
                             "status:"
                                 if controller
                                     && implicit
@@ -194,7 +395,9 @@ impl Catalog<'_, '_> {
                                 )
                             }
                             "presence:" | "uniqueness:" | "allow_nil:" | "allow_blank:"
-                                if model && declaration && name == "validates" =>
+                                if matches!(component, Record | Validation)
+                                    && declaration
+                                    && name == "validates" =>
                             {
                                 self.edit(
                                     pair.value().location(),

@@ -88,6 +88,7 @@ pub fn generate_with_options(
         code,
         path,
         rails,
+        context: rails::Context::default(),
         parents: vec![],
         edits: vec![],
     };
@@ -108,7 +109,9 @@ pub fn generate_with_options(
             true
         });
     }
-    edits.sort_by_key(|m| (m.start, m.end));
+    // Give the specific Rails rule control if removing the enclosing body
+    // produces exactly the same edit as removing a single Rails declaration.
+    edits.sort_by_key(|m| (m.start, m.end, !m.operator.starts_with("Rails")));
     let mut seen = HashSet::new();
     edits.retain(|m| seen.insert((m.start, m.end, m.replacement.clone())));
     for comment in result.comments() {
@@ -177,6 +180,7 @@ struct Catalog<'a, 'pr> {
     code: &'a str,
     path: &'a str,
     rails: bool,
+    context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
     edits: Vec<Mutation>,
 }
@@ -196,11 +200,19 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
         ruby_prism::visit_ensure_node(self, node);
     }
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        if self.rails {
+            self.context.enter(&node, self.path);
+        }
         self.rules(&node);
         self.parents.push(node);
     }
     fn visit_branch_node_leave(&mut self) {
-        self.parents.pop();
+        if let Some(node) = self.parents.pop()
+            && self.rails
+            && matches!(node, Node::ClassNode { .. } | Node::ModuleNode { .. })
+        {
+            self.context.leave();
+        }
     }
     fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
         self.rules(&node);

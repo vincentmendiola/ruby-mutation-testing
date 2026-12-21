@@ -370,10 +370,8 @@ impl Catalog<'_, '_> {
                     '^' | '$' => self.replace(start, start + 1, "", "Regex"),
                     '+' => self.replace(start, start + 1, "*", "Regex"),
                     '*' => self.replace(start, start + 1, "+", "Regex"),
-                    '?' => {
-                        if !text(&loc)[..i].ends_with(['(', '+', '*', '?']) {
-                            self.replace(start, start + 1, "", "Regex")
-                        }
+                    '?' if !text(&loc)[..i].ends_with(['(', '+', '*', '?']) => {
+                        self.replace(start, start + 1, "", "Regex")
                     }
                     _ => {}
                 }

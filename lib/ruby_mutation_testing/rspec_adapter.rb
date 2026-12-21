@@ -16,6 +16,7 @@ module RubyMutationTesting
 
     def initialize(runner)
       @runner = runner
+      @root = "#{Dir.pwd}/"
     end
 
     def run(files, tests, bail, locations)
@@ -25,17 +26,27 @@ module RubyMutationTesting
         RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
       end
       paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
-      code = RSpec::Core::Runner.run([bail ? "--fail-fast" : "--no-fail-fast", *paths])
+      code = run_specs(reporter, [bail ? "--fail-fast" : "--no-fail-fast", *paths])
       raise_suite_failure(reporter.suite_failure)
       raise "RSpec failed outside an example" if RSpec.world.non_example_failure || (code != 0 && !@runner.failed?)
+    end
+
+    def run_specs(reporter, args)
+      RSpec::Core::Runner.run(args)
+    rescue SystemExit => e
+      raise unless reporter.suite_failure.equal?(e)
+
+      e.status
     end
 
     def raise_suite_failure(error)
       return unless error
 
-      root = "#{Dir.pwd}/"
-      frame = error.backtrace_locations&.find { |location| location.absolute_path&.start_with?(root) }
-      site = "#{frame.absolute_path.delete_prefix(root)}:#{frame.lineno}" if frame
+      frame = error.backtrace_locations&.find do |location|
+        path = location.absolute_path
+        path&.start_with?(@root) && !path.start_with?("#{@root}vendor/bundle/")
+      end
+      site = "#{frame.absolute_path.delete_prefix(@root)}:#{frame.lineno}" if frame
       message = error.message.encode("UTF-8", invalid: :replace, undef: :replace)
       diagnostic = [site, "#{error.class}: #{message}"].compact.join(": ")
       @runner.write(error: "RSpec failed outside an example", diagnostic:)

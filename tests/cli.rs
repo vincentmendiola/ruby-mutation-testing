@@ -408,8 +408,22 @@ fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
         &["run", "--runner-log", "local.log"],
         "outside the project",
     )?;
+    fs::create_dir_all(root.join("vendor/bundle"))?;
+    fs::write(
+        root.join("vendor/bundle/gem.rb"),
+        "raise ArgumentError, 'missing setup'",
+    )?;
+    fs::write(root.join("spec/spec_helper.rb"), "abort 'missing setup'")?;
+    rejects(
+        root,
+        &["run"],
+        "spec/spec_helper.rb:1: SystemExit: missing setup",
+    )?;
     for (failure, options) in [
-        ("raise ArgumentError, 'missing setup'", &["run"][..]),
+        (
+            "Dir.chdir('lib'); require_relative '../vendor/bundle/gem'",
+            &["run", "--in-place"][..],
+        ),
         (
             "RSpec.configure { |c| c.before(:suite) { raise ArgumentError, 'missing setup' } }",
             &args[..],

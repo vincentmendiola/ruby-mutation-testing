@@ -5,6 +5,9 @@ require "json"
 require "open3"
 require "sqlite3"
 require "tmpdir"
+require "active_record"
+require "active_record/database_configurations"
+require_relative "../lib/ruby_mutation_testing/runner"
 
 RUNNER = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
 
@@ -54,10 +57,11 @@ def write_app
   TEST
 end
 
-def invoke(override: nil, preload: false)
+def invoke(override: nil, preload: false, single: false)
   template = "sqlite3://#{Dir.pwd}/shop_test_{worker}.sqlite3"
   env = { "RMT_DATABASE_URL" => template, "DATABASE_URL" => template.sub("{worker}", "2"),
           "PRIMARY_DATABASE_URL" => override, "RMT_ACTIVE" => nil, "PARALLEL_WORKERS" => "8", }
+  env["RMT_DATABASE_URL"] = nil if single
   request = { runner: "minitest", worker: 2, rails: true, files: ["test/shop_test.rb"], output: "result.json",
               preload:, }
   File.write("request.json", JSON.generate(request))
@@ -82,6 +86,17 @@ def events(file)
   SQLite3::Database.open(file) { it.execute("SELECT event FROM events").flatten }
 end
 
+# Verify endpoint identity using only connection configuration, before a network client is created.
+guard = RubyMutationTesting::WorkerDatabase.new("postgresql://localhost:5432/shop_test_2")
+config = { adapter: "postgresql", database: "shop_test_2", host: "localhost", port: 5432 }
+guard.start(nil, nil, config:)
+[{ host: "other" }, { port: 5433 }, { socket: "/tmp/other" }, { hostaddr: "192.0.2.4" }].each do |override|
+  guard.start(nil, nil, config: config.merge(override))
+  abort "Unexpected endpoint accepted"
+rescue RuntimeError => e
+  raise unless e.message.include?("worker database")
+end
+
 Dir.mktmpdir do |dir|
   Dir.chdir(dir) do
     write_app
@@ -93,6 +108,7 @@ Dir.mktmpdir do |dir|
     end
     invoke(preload: RUBY_PLATFORM.include?("linux"))
     invoke(override: "sqlite3://#{dir}/shop_test_1.sqlite3")
+    invoke(override: "sqlite3://#{dir}/shop_test_1.sqlite3", single: true)
     raise unless events("shop_test_1.sqlite3") == ["worker 1"]
     raise unless events("shop_test_2.sqlite3") == ["worker 2", "boot"]
     raise if File.exist?("shared_test.sqlite3")

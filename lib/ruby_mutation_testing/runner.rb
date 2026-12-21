@@ -29,7 +29,8 @@ module RubyMutationTesting
     def start(_name, _id, payload)
       expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
       actual = payload.fetch(:config)
-      return if actual[:adapter] == expected.adapter && actual[:database] == expected.database
+      endpoint = %i[adapter database host hostaddr port socket service]
+      return if actual.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
 
       raise "Active Record did not select the worker database. Check database.yml and named database URLs."
     end
@@ -156,11 +157,13 @@ module RubyMutationTesting
     end
 
     def guard_database
-      return unless @request["rails"] && ENV.key?("RMT_DATABASE_URL")
+      return unless @request["rails"]
+
+      url = ENV["RMT_DATABASE_URL"]&.sub("{worker}", ENV.fetch("RMT_WORKER")) || ENV.fetch("DATABASE_URL", nil)
+      return unless url
 
       require "active_support"
       require "active_support/notifications"
-      url = ENV.fetch("RMT_DATABASE_URL").sub("{worker}", ENV.fetch("RMT_WORKER"))
       ActiveSupport::Notifications.subscribe("!connection.active_record", WorkerDatabase.new(url))
     end
 
@@ -205,4 +208,4 @@ module RubyMutationTesting
   end
 end
 
-RubyMutationTesting::Runner.new(JSON.parse(File.read(ARGV.shift))).run
+RubyMutationTesting::Runner.new(JSON.parse(File.read(ARGV.shift))).run if $PROGRAM_NAME == __FILE__

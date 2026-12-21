@@ -23,6 +23,20 @@ module RubyMutationTesting
     end
   end
 
+  # Rails can choose a named URL or an explicit database.yml URL over DATABASE_URL.
+  # Validate the resolved connection before Active Record creates the pool.
+  WorkerDatabase = Data.define(:url) do
+    def start(_name, _id, payload)
+      expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
+      actual = payload.fetch(:config)
+      return if actual[:adapter] == expected.adapter && actual[:database] == expected.database
+
+      raise "Active Record did not select the worker database. Check database.yml and named database URLs."
+    end
+
+    def finish(*) = nil
+  end
+
   # Runs one request, or forks a fresh child for each Linux preload job.
   class Runner
     def initialize(request)
@@ -45,6 +59,7 @@ module RubyMutationTesting
       end
       # SimpleCov installs its RSpec around hook only when RSpec is already loaded.
       start_coverage if @request["coverage_dir"]
+      guard_database
       @request["preload"] ? preload : execute
     rescue StandardError, ScriptError => e
       write(error: e.full_message)
@@ -140,6 +155,15 @@ module RubyMutationTesting
       raise "Missing tests: #{missing}" unless missing.empty?
     end
 
+    def guard_database
+      return unless @request["rails"] && ENV.key?("RMT_DATABASE_URL")
+
+      require "active_support"
+      require "active_support/notifications"
+      url = ENV.fetch("RMT_DATABASE_URL").sub("{worker}", ENV.fetch("RMT_WORKER"))
+      ActiveSupport::Notifications.subscribe("!connection.active_record", WorkerDatabase.new(url))
+    end
+
     def preload
       raise "Preloading requires Linux" unless RUBY_PLATFORM.include?("linux")
       raise "Generate coverage in a fresh process" if @request["coverage_dir"]
@@ -147,10 +171,17 @@ module RubyMutationTesting
       ENV.delete("RMT_ACTIVE")
       require File.expand_path("config/environment") if @request["rails"]
       ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
-      raise "Unsafe preload: background threads present" if Thread.list.size > 1
+      raise "Unsafe preload: background threads present" unless fork_safe?
 
       File.write("#{@output}.ready", "")
       $stdin.each_line { |line| run_child(JSON.parse(line)) }
+    end
+
+    # Rails discards pools after fork and marks its own reaper safe.
+    def fork_safe?
+      Thread.list.all? do |thread|
+        thread == Thread.current || (thread.name == "AR Pool Reaper" && thread.thread_variable_get(:fork_safe))
+      end
     end
 
     def run_child(job)

@@ -580,6 +580,7 @@ fn check_private_suite_failure(message: &str) -> Result<()> {
 RSpec.configure do |config|
   config.before(:suite) do
     next unless ENV["RMT_ACTIVE"]
+    exit! 1 if ENV["RMT_ACTIVE"] == "0"
     puts "private stdout"
     raise ArgumentError, {message}
   end
@@ -592,6 +593,8 @@ end
             "run",
             "--preload",
             "off",
+            "--retries",
+            "0",
             "--reporters",
             "json,html,event-recorder",
         ])
@@ -600,17 +603,17 @@ end
     ensure!(
         result.status.code() == Some(2)
             && stderr.contains("ArgumentError: private exception �")
-            && stderr.contains("spec/age_spec.rb:10")
+            && stderr.contains("spec/age_spec.rb:11")
             && !stderr.contains("private stdout"),
         "{stderr}"
     );
     let reports = root.join("reports/mutation");
     assert!(fs::read_to_string(root.join(REPORT))?.contains("RuntimeError"));
-    for path in [
-        root.join(REPORT),
-        reports.join("mutation.html"),
-        reports.join("events/00002-onMutantTested.json"),
-    ] {
+    let mut paths = vec![root.join(REPORT), reports.join("mutation.html")];
+    for event in fs::read_dir(reports.join("events"))? {
+        paths.push(event?.path());
+    }
+    for path in paths {
         ensure!(
             !fs::read_to_string(&path)?.contains("private "),
             "leaked suite data in {path:?}"

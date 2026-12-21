@@ -594,7 +594,8 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
     if let Some(s) = project
         .sites
         .iter()
-        .find(|s| s.record["status"] == "RuntimeError")
+        .filter(|s| s.record["status"] == "RuntimeError")
+        .min_by_key(|s| s.diagnostic.is_none())
     {
         bail!(
             "Mutation at {}:{} had a runner error: {}",

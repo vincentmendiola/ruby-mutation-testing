@@ -61,6 +61,8 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
 - `--incremental` journals completed results under `reports/mutation`. Persist the snapshot and journal across jobs in a trusted cache. A repeat still checks the baseline. Edits to code, helpers, test dependencies or run settings invalidate affected evidence conservatively. Scoped runs write a separate partial `project.json`. Only the selected mutations count toward the threshold. Use `--force` to rerun the selection.
 - Avoid publishing source-bearing reports or dashboard credentials from untrusted checkouts. The [reporting guide](docs/reporting.md) explains score-only uploads.
 
+To distribute mutations across CI jobs, use [numbered shards or ID lists](docs/reporting.md#split-one-run-across-ci-jobs) and apply one threshold with `merge`.
+
 ## Control scope and execution
 
 | Need | Option or behavior |
@@ -72,7 +74,7 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
 | Handle load-time changes | Explicitly set `--static run` for fresh processes or `--static ignore` to report them as ignored. No default decision is made when these sites occur. |
 | Change coverage | `per-test` requires attribution. Explicit `all` skips proven uncovered sites and uses the suite elsewhere. Explicit `off` runs selected tests without SimpleCov evidence. |
 | Bound execution | Use `--concurrency 4` or `--concurrency 50%`. Set `--baseline-timeout` in seconds. Mutant limits use `--timeout-ms` plus `--timeout-factor` times the original duration. `--no-bail` collects all killers. |
-| Debug | Use `--verbose`, `--log-file FILE --file-log-level trace`, `--keep-temp`, or `--preload off`. See `run --help` for the full list. |
+| Debug | Use `--verbose`, `--log-file FILE --file-log-level trace`, `--keep-temp`, or `--preload off`. For raw stdout and stderr from all Ruby test workers, pass `--runner-log /tmp/my-run.log` on the command line. Choose a new file in an existing directory outside the project. This owner-only log can contain secrets. Keep it out of uploaded artifacts and delete it after debugging. |
 | Check code | `--build-command` prepares the copy. Repeat `--checker` with project commands. Exit 0 is clean, 1 emits stable line diagnostics, other failures abort. New diagnostics become CompileError. |
 | Extend | [Ruby plugins](docs/plugins.md) support ignore, checker, runner and reporter hooks. |
 

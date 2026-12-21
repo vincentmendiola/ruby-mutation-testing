@@ -25,6 +25,15 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn project_file(root: &Path, file: &str) -> Result<PathBuf> {
+    let from = fs::canonicalize(file).with_context(|| file.to_owned())?;
+    ensure!(
+        from.starts_with(root) && from.is_file(),
+        "File escapes project: {file}"
+    );
+    Ok(from)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Change {
     path: PathBuf,
@@ -69,13 +78,8 @@ impl Workspace {
         };
         let root = temp.path().canonicalize()?;
         for file in files {
-            let path = Path::new(file);
-            let dest = root.join(path);
-            let from = fs::canonicalize(path).with_context(|| file.clone())?;
-            ensure!(
-                from.starts_with(&cwd) && from.is_file(),
-                "File escapes project: {file}"
-            );
+            let dest = root.join(file);
+            let from = project_file(&cwd, file)?;
             fs::create_dir_all(dest.parent().unwrap())?;
             fs::copy(&from, &dest).with_context(|| format!("copying {file}"))?;
         }

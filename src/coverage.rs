@@ -123,17 +123,21 @@ impl Manifest {
 }
 
 impl Coverage {
+    pub fn report_path(dir_or_file: &Path) -> std::path::PathBuf {
+        if dir_or_file.is_dir() {
+            dir_or_file.join("coverage.json")
+        } else {
+            dir_or_file.to_owned()
+        }
+    }
+
     pub fn load(
         dir_or_file: &Path,
         per_test: bool,
         external: bool,
         manifest: Option<&Path>,
     ) -> Result<Self> {
-        let path = if dir_or_file.is_dir() {
-            dir_or_file.join("coverage.json")
-        } else {
-            dir_or_file.to_owned()
-        };
+        let path = Self::report_path(dir_or_file);
         let data = fs::read(&path)
             .with_context(|| format!("Reading SimpleCov report {}", path.display()))?;
         let mut report: Self =
@@ -252,13 +256,70 @@ impl Coverage {
         Ok(())
     }
 
-    /// Only an explicit null is a missing MRI counter. Missing data and
-    /// SimpleCov's "ignored" marker must still fail coverage validation.
+    /// Only an explicit null denotes a missing MRI counter.
     pub fn counterless(&self, path: &str, start: usize, end: usize) -> bool {
         self.coverage
             .get(path)
             .and_then(|f| f.lines.get(start.saturating_sub(1)..end))
             .is_some_and(|lines| !lines.is_empty() && lines.iter().all(serde_json::Value::is_null))
+    }
+
+    pub fn ignored(&self, path: &str, start: usize, end: usize) -> bool {
+        self.coverage
+            .get(path)
+            .and_then(|file| file.lines.get(start.saturating_sub(1)..end))
+            .is_some_and(|lines| {
+                lines.iter().any(|v| v == "ignored")
+                    && lines.iter().all(|v| v.is_null() || v == "ignored")
+            })
+    }
+
+    /// Expand verified contexts to whole rerun files. None selects the full baseline.
+    pub fn covering_files(
+        &self,
+        path: &str,
+        tests: &[Test],
+        configured: &[String],
+    ) -> Option<Vec<String>> {
+        if self.contexts.is_empty() {
+            return None;
+        }
+        let keys: Vec<_> = self
+            .coverage
+            .get(path)?
+            .contexts
+            .iter()
+            .filter(|(_, bits)| bits.bytes().any(|b| b != b'0'))
+            .map(|(&i, _)| self.contexts[i].clone())
+            .collect();
+        let ids: HashSet<_> = self.matching(&keys, tests).ok()?.into_iter().collect();
+        if ids.is_empty() {
+            return None;
+        }
+        fn rerun(test: &Test) -> &str {
+            test.id
+                .strip_prefix("rspec:")
+                .and_then(|id| id.rsplit_once('['))
+                .map_or(&test.file, |(file, _)| file)
+        }
+        let files: HashSet<_> = tests
+            .iter()
+            .filter(|t| ids.contains(&t.id))
+            .map(rerun)
+            .collect();
+        if !files
+            .iter()
+            .all(|file| configured.iter().any(|p| p == file))
+        {
+            return None;
+        }
+        let mut selected: Vec<_> = tests
+            .iter()
+            .filter(|t| files.contains(rerun(t)))
+            .map(|t| t.id.clone())
+            .collect();
+        selected.sort_unstable();
+        Some(selected)
     }
 
     pub fn candidates(&self, path: &str, line: usize) -> Result<Option<Vec<String>>> {

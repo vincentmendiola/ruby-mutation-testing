@@ -27,7 +27,9 @@ Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists 
 
 ## Selection semantics
 
-The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. MRI can execute a multiline array element without assigning it a line counter. For an explicit `null` in a Ruby report, the runner can use the entry call of a standalone array to select candidate tests. Otherwise it includes the full selection. A branch probe must confirm whether the expression ran. If instrumentation is unavailable (including `--in-place`), the run stops. Missing files and explicitly ignored lines still fail when no executable data covers the mutation. A measured zero remains uncovered.
+The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. MRI can execute a multiline array element without assigning it a line counter. For an explicit `null` in a Ruby report, the runner can use the entry call of a standalone array to select candidate tests. Otherwise it includes the full selection. A branch probe must confirm whether the expression ran. If instrumentation is unavailable (including `--in-place`), the run stops. By default, missing files and explicitly ignored lines still fail when no executable data covers the mutation. A measured zero remains uncovered.
+
+Use `--ignored-coverage fallback` (or `"ignored_coverage": "fallback"` in configuration) to test sites for which SimpleCov reports `"ignored"` and no numeric counter, for example inside a `# simplecov:disable` block. The default is `strict`. For local and imported reports the runner verifies file contexts against the full configured baseline. It runs every test in the covering test files for those mutations, widening to the configured suite if the file has no usable contexts or any identity cannot be verified. If the candidate tests pass, the runner checks the full suite before reporting a survivor. With `--no-bail` it uses the full suite immediately for these sites. Other mutations retain their usual selection. The info log reports the number of sites that needed fallback. Report validation and zero-hit checks still apply.
 
 Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.
 
@@ -37,7 +39,7 @@ The CLI starts each preloader in a private process group as a Linux child subrea
 
 ## Boot-time coverage
 
-Immediately before the first Minitest test or RSpec example, the runner snapshots SimpleCov's active counters without resetting them. The local `startup.json` records positive line numbers and entered branches by source path. This lets the engine distinguish a method called during boot and again by tests from one called only by tests. Imported CI reports still need a local baseline because the public per-test maps alone cannot distinguish those cases.
+Immediately before the first Minitest test or RSpec example, the runner snapshots SimpleCov's active counters without resetting them. The local `startup.json` records positive line numbers and entered branches by source path. This lets the engine distinguish a method called during boot and again by tests from one called only by tests. With `--coverage-file`, the original and instrumented baselines reuse the imported test map. Both runs still collect startup and branch counters and must agree on test IDs and outcomes. Neither takes per-example coverage snapshots. Without an import, the runner collects the test map locally.
 
 ## Shared RSpec examples
 

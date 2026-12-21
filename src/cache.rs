@@ -4,7 +4,7 @@
 use crate::{
     options::Options,
     project::{Project, Site},
-    workspace::save,
+    workspace::{project_file, save},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,10 @@ struct Snapshot {
 struct Entry {
     path: String,
     offset: usize,
+    // A full-suite confirmation has no measured coveredBy. Keep its original
+    // candidate list for cache validation only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_candidates: Option<Value>,
     record: Value,
 }
 struct State {
@@ -47,7 +51,7 @@ impl Drop for State {
 }
 pub struct Cache(Option<State>);
 
-fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
+pub(crate) fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
     h.update((name.len() as u64).to_le_bytes());
     h.update(name.as_bytes());
     h.update(Sha256::digest(bytes));
@@ -59,7 +63,6 @@ fn fingerprint(
     sidecar: &Path,
 ) -> Result<(String, HashMap<String, usize>)> {
     let mut h = Sha256::new();
-    let mut offsets = HashMap::new();
     // A range, PR base, force switch or report destination does not change a
     // test's behavior. Runner, dependency, source and test changes do.
     let settings = json!([
@@ -70,6 +73,7 @@ fn fingerprint(
         o.runner,
         o.rails,
         o.coverage,
+        o.ignored_coverage,
         o.static_policy,
         o.preload,
         o.no_bail,
@@ -86,6 +90,18 @@ fn fingerprint(
         o.database_urls
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
+    project_inputs(h, o, p, Some(sidecar))
+}
+
+// Include fixtures, configuration and plugin contents in both cache and shard
+// identity. Only the incremental cache normalizes harmless leading blank lines.
+pub(crate) fn project_inputs(
+    mut h: Sha256,
+    o: &Options,
+    p: &Project,
+    sidecar: Option<&Path>,
+) -> Result<(String, HashMap<String, usize>)> {
+    let mut offsets = HashMap::new();
     for name in [
         "RUBYOPT",
         "RUBYLIB",
@@ -95,7 +111,15 @@ fn fingerprint(
         "RACK_ENV",
     ] {
         if let Ok(value) = std::env::var(name) {
-            update(&mut h, name, value.as_bytes())
+            if sidecar.is_none()
+                && name == "BUNDLE_GEMFILE"
+                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
+                && p.files.iter().any(|file| Path::new(file) == local)
+            {
+                update(&mut h, name, local.as_os_str().as_encoded_bytes());
+            } else {
+                update(&mut h, name, value.as_bytes())
+            }
         }
     }
     let tests: HashSet<_> = p.tests.iter().collect();
@@ -111,10 +135,27 @@ fn fingerprint(
         .event_dir
         .clone()
         .unwrap_or_else(|| o.output.join("events"));
+    let ids_file = if sidecar.is_none()
+        && let Some(ids) = &o.ids_file
+    {
+        let root = std::env::current_dir()?;
+        // Resolve checkout aliases without excluding a symlink's target from the fingerprint.
+        let name = ids.file_name().context("Invalid ID list path")?;
+        let mut parent = root.join(ids);
+        parent.pop();
+        parent
+            .canonicalize()?
+            .strip_prefix(root)
+            .ok()
+            .map(|dir| dir.join(name))
+    } else {
+        None
+    };
     for file in &p.files {
         let path = Path::new(file);
         if path == o.incremental_file
-            || path == sidecar
+            || Some(path) == sidecar
+            || ids_file.as_deref() == Some(path)
             || path == o.output.join("project.json")
             || path == json
             || path == html
@@ -123,12 +164,20 @@ fn fingerprint(
         {
             continue;
         }
-        ensure!(!path.is_symlink(), "cannot fingerprint symlink {file}");
-        let data = fs::read(path).with_context(|| format!("fingerprinting {file}"))?;
+        let target;
+        let input = if path.is_symlink() {
+            ensure!(sidecar.is_none(), "cannot fingerprint symlink {file}");
+            target = project_file(&std::env::current_dir()?.canonicalize()?, file)?;
+            target.as_path()
+        } else {
+            path
+        };
+        let data = fs::read(input).with_context(|| format!("fingerprinting {file}"))?;
         // Only reuse shifted offsets for a leading blank-line change.
         // More general movement can alter binding, magic comments or __LINE__.
         let mut offset = 0;
-        if file.ends_with(".rb")
+        if sidecar.is_some()
+            && file.ends_with(".rb")
             && !file.starts_with("test/")
             && !file.starts_with("spec/")
             && !file.starts_with("config/")
@@ -249,8 +298,10 @@ impl Cache {
             line.clear();
         }
 
-        let scoped =
-            o.pr.is_some() || !o.mutate.is_empty() || std::env::var_os("RMT_EDITOR_IDS").is_some();
+        let scoped = o.partition.is_some()
+            || o.pr.is_some()
+            || !o.mutate.is_empty()
+            || std::env::var_os("RMT_EDITOR_IDS").is_some();
         let project_report = scoped.then(|| o.output.join("project.json"));
         if let Some(output) = &project_report {
             ensure!(
@@ -281,7 +332,11 @@ impl Cache {
         let record = &old.record;
         if old.path != site.path.as_ref()
             || record["static"] != site.record["static"]
-            || record["coveredBy"] != site.record["coveredBy"]
+            || old
+                .fallback_candidates
+                .as_ref()
+                .unwrap_or(&record["coveredBy"])
+                != &site.record["coveredBy"]
             || !matches!(record["status"].as_str(), Some("Killed" | "Survived"))
         {
             return Ok(false);
@@ -297,11 +352,14 @@ impl Cache {
                 site.record[field] = value.clone()
             }
         }
+        if old.fallback_candidates.is_some() {
+            site.record.as_object_mut().unwrap().remove("coveredBy");
+        }
         site.record["reused"] = json!(true);
         Ok(true)
     }
 
-    pub fn record(&mut self, site: &Site) -> Result<()> {
+    pub fn record(&mut self, site: &Site, plan: &Site) -> Result<()> {
         let Some(state) = &mut self.0 else {
             return Ok(());
         };
@@ -314,6 +372,11 @@ impl Cache {
                     .get(site.path.as_ref())
                     .copied()
                     .unwrap_or_default(),
+                fallback_candidates: plan
+                    .record
+                    .get("coveredBy")
+                    .filter(|_| site.record.get("coveredBy").is_none())
+                    .cloned(),
                 record: site.record.clone(),
             });
         if state.snapshot.entries.get(&key) == entry.as_ref() {
@@ -410,6 +473,7 @@ mod tests {
             edit,
             line,
             end_line: line,
+            diagnostic: None,
             index,
             record: json!({"id":format!("{index}-{line}"),"status":"Pending","coveredBy":["a"],"line":line}),
         })
@@ -423,7 +487,7 @@ mod tests {
         s.record["killedBy"] = json!(["a"]);
         let mut cache = Cache::open(&o, &p)?;
         assert!(Cache::open(&o, &p).is_err());
-        cache.record(&s)?;
+        cache.record(&s, &s)?;
         cache.0.as_mut().unwrap().journal.write_all(b"[\"cut")?;
         let _inherited = cache.0.as_ref().unwrap().journal.try_clone()?;
         drop(cache);
@@ -443,7 +507,7 @@ mod tests {
         let (_dir, mut o, mut p) = fixture()?;
         let mut s = site(&p, 0)?;
         s.status("Survived", "");
-        Cache::open(&o, &p)?.record(&s)?;
+        Cache::open(&o, &p)?.record(&s, &s)?;
         fs::write(&p.files[0], "\n\nage >= 18")?;
         let mut moved = site(&p, 0)?;
         assert!(Cache::open(&o, &p)?.reuse(&mut moved)?);
@@ -472,7 +536,7 @@ mod tests {
         for index in 0..2 {
             let mut s = site(&p, index)?;
             s.status("Survived", "");
-            cache.record(&s)?;
+            cache.record(&s, &s)?;
         }
         drop(cache);
         o.force = true;
@@ -481,7 +545,7 @@ mod tests {
         let mut s = site(&p, 0)?;
         assert!(!cache.reuse(&mut s)?);
         s.status("Timeout", "");
-        cache.record(&s)?;
+        cache.record(&s, &s)?;
         let scoped = json!({"files":{(&p.files[0]):{"mutants":[s.record]}}});
         cache.finish(&scoped)?;
         drop(cache);

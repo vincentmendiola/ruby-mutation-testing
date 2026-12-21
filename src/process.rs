@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -26,6 +27,7 @@ pub fn lib_dir() -> PathBuf {
 pub struct Response {
     pub tests: Vec<Test>,
     pub error: Option<String>,
+    pub diagnostic: Option<String>,
     #[serde(default)]
     pub compile_error: bool,
     #[serde(skip)]
@@ -101,12 +103,20 @@ impl Worker {
         } else {
             None
         };
+        // Responses can include private diagnostics even without --runner-log.
+        let scratch = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        ensure!(
+            crate::owner_only(&fs::File::open(scratch.path())?),
+            "Cannot guarantee a private worker directory. Check TMPDIR permissions and inherited ACLs"
+        );
         Ok(Self {
             bundle_path,
             options: o.clone(),
             root: root.canonicalize()?,
             worker,
-            scratch: tempfile::tempdir()?,
+            scratch,
             parent: None,
             seq: 0,
             preloaded: 0,
@@ -167,6 +177,7 @@ impl Worker {
         request["worker"] = json!(self.worker);
         request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
         request["preload"] = json!(preload);
+        request["runner_log"] = json!(self.options.runner_output.is_some());
         if !self.options.plugin.is_empty() {
             let plugins = self
                 .options
@@ -205,6 +216,9 @@ impl Worker {
         } else {
             self.command("ruby")
         };
+        if let Some(log) = &self.options.runner_output {
+            cmd.stdout(log.try_clone()?).stderr(log.try_clone()?);
+        }
         cmd.args(&self.options.ruby_arg)
             .arg(lib_dir().join("runner.rb"))
             .arg(path);
@@ -419,6 +433,18 @@ impl Worker {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn worker_responses_require_a_private_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = Options::try_parse_from(["run", "--runner", "minitest"])?;
+        let worker = Worker::new(&options, dir.path(), 1)?;
+        let scratch = fs::File::open(worker.scratch.path())?;
+        assert_eq!(scratch.metadata()?.permissions().mode() & 0o077, 0);
+        scratch.set_permissions(fs::Permissions::from_mode(0o750))?;
+        assert!(!crate::owner_only(&scratch));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn retries_a_crash_but_not_an_application_failure() -> Result<()> {

@@ -6,6 +6,7 @@ mod process;
 mod project;
 mod report;
 mod server;
+mod shard;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +20,10 @@ use std::{env, fs, io::Write, path::Path, process::ExitCode};
 fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {
     let mut result = json!({"schemaVersion":"2.0","thresholds":{"high":o.high,"low":o.low},
         "framework":{"name":"ruby-mutation-testing","version":env!("CARGO_PKG_VERSION")},
-        "config":{"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"pr":o.pr,"diffScope":o.diff_scope},"files":{},"testFiles":{}});
+        "config":{"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"ignoredCoverage":o.ignored_coverage,"pr":o.pr,"diffScope":o.diff_scope},"files":{},"testFiles":{}});
+    if let Some(partition) = &o.partition {
+        result["config"]["shard"] = json!(partition);
+    }
     for site in sites {
         let file = &mut result["files"][site.path.as_ref()];
         if file.is_null() {
@@ -63,6 +67,77 @@ fn root() -> Result<()> {
     Ok(())
 }
 
+fn owner_only(file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    if !no_extended_acl(file) {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    file.metadata()
+        .is_ok_and(|m| m.uid() == uid && m.mode() & 0o077 == 0)
+}
+
+// Darwin can grant inherited access even when the file mode is 0600.
+#[cfg(target_os = "macos")]
+fn no_extended_acl(file: &fs::File) -> bool {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    // SAFETY: file owns the live descriptor and any returned ACL is freed once.
+    unsafe {
+        let acl = acl_get_fd(file.as_raw_fd());
+        if acl.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        acl_free(acl);
+    }
+    false
+}
+
+// Resolve aliases while the new file is still empty, so even previously
+// dangling report symlinks and case-insensitive names resolve correctly.
+fn conflicts_with_output(o: &Options, log: &Path) -> bool {
+    // Writers create missing directories. Only a missing suffix of ordinary
+    // names is safe to ignore: '..' or a dangling link could redirect it.
+    let conflicts = |path: &Path, events: bool| {
+        for part in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match part.canonicalize() {
+                Ok(dest) => return dest == log || events && part == path && log.starts_with(dest),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && part.file_name().is_some()
+                        && !part.is_symlink() =>
+                {
+                    continue;
+                }
+                Err(_) => return true,
+            }
+        }
+        false
+    };
+    let same = |path: &Path| conflicts(path, false);
+    let report = |file: &Option<std::path::PathBuf>, default: &str| {
+        same(file.as_deref().unwrap_or(&o.output.join(default)))
+    };
+    o.log_file.as_deref().is_some_and(same)
+        || !o.in_place && o.temp_dir.as_deref().is_some_and(same)
+        || o.reporter("json") && report(&o.json_file, "mutation.json")
+        || o.reporter("html") && report(&o.html_file, "mutation.html")
+        || o.reporter("event-recorder")
+            && conflicts(
+                o.event_dir.as_ref().unwrap_or(&o.output.join("events")),
+                true,
+            )
+        || o.incremental
+            && (same(&o.incremental_file)
+                || same(&o.incremental_file.with_added_extension("journal"))
+                || same(&o.output.join("project.json")))
+}
+
 async fn execute() -> Result<bool> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     let action = if args.first().is_some_and(|s| !s.starts_with('-')) {
@@ -76,7 +151,7 @@ async fn execute() -> Result<bool> {
     }
     if action == "help" || args.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "ruby-mutation-testing [init|discover|run|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
+            "ruby-mutation-testing [init|discover|run|merge REPORT...|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
         );
         Options::command().print_long_help()?;
         return Ok(true);
@@ -92,10 +167,21 @@ async fn execute() -> Result<bool> {
             workspace::recover()?;
             return Ok(true);
         }
-        "run" | "discover" | "init" => {}
+        "run" | "discover" | "init" | "merge" => {}
         _ => bail!("Unknown subcommand {action}"),
     }
     let mut o = Options::parse_options(args)?;
+    if action == "merge" {
+        ensure!(
+            o.shard.is_none() && o.ids_file.is_none() && !o.dry_run_only,
+            "merge requires completed reports, not a new selection"
+        );
+        return shard::merge(&o);
+    }
+    ensure!(
+        o.inputs.is_empty(),
+        "Unexpected arguments. Only merge accepts report paths"
+    );
     if action == "init" {
         let mut config = json!({"version":1,"coverage":"per-test","reporters":["clear-text","progress","html","json"]});
         if let Some(r) = o.runner {
@@ -116,13 +202,50 @@ async fn execute() -> Result<bool> {
         !Path::new(".ruby-mutation-recovery.json").exists(),
         "Unrestored edits found. Run ruby-mutation-testing recover first."
     );
-    let project = project::discover(&mut o)?;
+    let mut project = project::discover(&mut o)?;
+    if o.shard.is_some() || o.ids_file.is_some() {
+        ensure!(
+            action == "discover" || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
+            "No matching mutations. Check --mutate or use --allow-empty"
+        );
+        shard::select(&mut o, &mut project)?;
+    }
     if action == "discover" {
         let mut result = document(&o, &project.sites, &[]);
         result["testPaths"] = json!(project.tests);
         result["runtime"] = json!(project.runtime);
         println!("{result}");
         return Ok(true);
+    }
+    if let Some(path) = &o.runner_log {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::path::absolute(path)?;
+        let dir = path
+            .parent()
+            .context("Missing runner log directory")?
+            .canonicalize()?;
+        ensure!(
+            !dir.starts_with(fs::canonicalize(".")?),
+            "--runner-log must be outside the project"
+        );
+        let path = dir.join(path.file_name().context("Missing runner log filename")?);
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .context("Cannot create private runner log")?;
+        if !owner_only(&file) {
+            fs::remove_file(path)?;
+            bail!(
+                "Cannot guarantee a private runner log. Choose a directory with private permissions and no inherited ACLs"
+            );
+        }
+        if conflicts_with_output(&o, &path.canonicalize()?) {
+            fs::remove_file(path)?;
+            bail!("--runner-log must be distinct from other outputs");
+        }
+        o.runner_output = Some(file.into());
     }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

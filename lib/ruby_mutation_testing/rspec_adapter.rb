@@ -3,18 +3,71 @@
 module RubyMutationTesting
   # Uses scoped example IDs for execution and definition locations for coverage.
   class RSpecAdapter
+    # RSpec's public :message event mixes arbitrary user messages with formatted
+    # failures (including source). Capture only the exception before formatting.
+    module SuiteFailure
+      attr_reader :suite_failure
+
+      def notify_non_example_exception(exception, *)
+        @suite_failure ||= exception
+        super
+      end
+    end
+
+    # RSpec excludes SystemExit from its suite hook exception handler.
+    module SuiteExit
+      private
+
+      def run_suite_hooks(description, ...)
+        super
+      rescue SystemExit => e
+        reporter.notify_non_example_exception(e, description)
+        raise
+      end
+    end
+
     def initialize(runner)
       @runner = runner
+      RSpec.configuration.singleton_class.prepend(SuiteExit)
+      @root = "#{Dir.pwd}/"
     end
 
     def run(files, tests, bail, locations)
-      RSpec.configuration.reporter.register_listener(self, :example_started, :example_finished)
+      reporter = RSpec.configuration.reporter.extend(SuiteFailure)
+      reporter.register_listener(self, :example_started, :example_finished)
       unless locations.empty?
         RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
       end
       paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
-      code = RSpec::Core::Runner.run([bail ? "--fail-fast" : "--no-fail-fast", *paths])
+      code = run_specs(reporter, [bail ? "--fail-fast" : "--no-fail-fast", *paths])
+      raise_suite_failure(reporter.suite_failure)
       raise "RSpec failed outside an example" if RSpec.world.non_example_failure || (code != 0 && !@runner.failed?)
+    end
+
+    def run_specs(reporter, args)
+      RSpec::Core::Runner.run(args)
+    rescue StandardError, ScriptError, SystemExit
+      # A formatter can fail while reporting an earlier suite exception.
+      raise_suite_failure(reporter.suite_failure)
+      raise
+    end
+
+    def raise_suite_failure(error)
+      return unless error
+
+      frame = error.backtrace_locations&.find do |location|
+        path = location.absolute_path
+        path&.start_with?(@root) && !path.start_with?("#{@root}vendor/bundle/")
+      end
+      site = "#{frame.absolute_path.delete_prefix(@root)}:#{frame.lineno}" if frame
+      diagnostic = [site, error.class.to_s, error.message].compact.map { diagnostic_text(it) }.join(": ")
+      @runner.write(error: "RSpec failed outside an example", diagnostic:)
+      exit 1
+    end
+
+    def diagnostic_text(text)
+      text.encode("UTF-8", invalid: :replace, undef: :replace)
+          .gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
     end
 
     def example_started(*) = @runner.capture_startup

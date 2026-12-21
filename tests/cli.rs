@@ -190,7 +190,17 @@ end
     wide["coverage"][SOURCE]["lines"][2] = Value::Null;
     wide["coverage"][SOURCE]["contexts"] = serde_json::json!({});
     fs::write(root.join(file), wide.to_string())?;
-    let cases = mutants(root, &[&args[..], &import].concat())?;
+    // A synthetic report with no counters for the entire body cannot probe
+    // the multiline array replacement itself. Select the arithmetic site.
+    let cases = mutants(
+        root,
+        &[
+            &args[..],
+            &import,
+            &["--exclude", "MethodBody,ArrayDeclaration"],
+        ]
+        .concat(),
+    )?;
     assert!(
         cases
             .iter()
@@ -254,6 +264,38 @@ fn counterless_array_elements_still_require_branch_hits() -> Result<()> {
             .as_str()
             .unwrap()
             .contains("expression")
+    );
+    rejects(
+        dir.path(),
+        &["run", "--mutate", "lib/age.rb:4:10-4:10", "--in-place"],
+        "Cannot verify expression coverage",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn counterless_nested_array_does_not_use_a_deferred_lambda_as_its_entry() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  Array([\n    -> { 2 },\n    v + 2,\n  ])\nend\n",
+        "spec/age_spec.rb",
+        r#"require "age"
+RSpec.describe "prices" do
+  it("calls the lambda") { expect(prices(1).first.call).to eq(2) }
+  it("checks the price") { expect(prices(1).last).to eq(3) }
+end
+"#,
+    )?;
+    let cases = mutants(
+        dir.path(),
+        &["--mutate", "lib/age.rb:4:6-4:6", "--static", "ignore"],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("missing addition")?;
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/age_spec.rb[1:2]"])
     );
     Ok(())
 }

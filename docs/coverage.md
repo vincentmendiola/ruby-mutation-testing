@@ -27,7 +27,7 @@ Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists 
 
 ## Selection semantics
 
-The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. MRI can execute a multiline array element without assigning it a line counter. For an explicit `null` in a Ruby report, the runner uses the first element’s test contexts when available and otherwise includes the full test selection. Missing files and explicitly ignored lines still fail when no executable data covers the mutation. A measured zero remains uncovered.
+The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. MRI can execute a multiline array element without assigning it a line counter. For an explicit `null` in a Ruby report, the runner can use the entry call of a standalone array to select candidate tests. Otherwise it includes the full selection. A branch probe must confirm whether the expression ran. If instrumentation is unavailable (including `--in-place`), the run stops. Missing files and explicitly ignored lines still fail when no executable data covers the mutation. A measured zero remains uncovered.
 
 Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.
 

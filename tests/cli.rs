@@ -631,6 +631,48 @@ end
 }
 
 #[test]
+fn counterless_hash_counts_repeated_hits_by_test_id_and_widens_for_threads() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "test/receipt_test.rb",
+        r#"require "minitest/autorun"
+require "age"
+class ReceiptTest < Minitest::Test
+  def test_charge = 2.times { assert_equal 5, receipt(3)[:total] }
+  def test_unrelated = assert true
+end
+"#,
+    )?;
+    let root = dir.path();
+    let check = || -> Result<Value> {
+        let cases = mutants(root, &["--mutate", "lib/age.rb:4", "--no-bail"])?;
+        cases
+            .into_iter()
+            .find(|m| m["mutatorName"] == "ArithmeticOperator")
+            .context("addition")
+    };
+    let exact = check()?;
+    assert_eq!(
+        exact["coveredBy"],
+        serde_json::json!(["minitest:ReceiptTest#test_charge"])
+    );
+    assert_eq!(exact["testsCompleted"], 1);
+    let file = root.join("test/receipt_test.rb");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)?.replace(
+            "assert true",
+            "assert_equal 5, Thread.new { receipt(3) }.value[:total]",
+        ),
+    )?;
+    let mixed = check()?;
+    assert_eq!(mixed["testsCompleted"], 2, "{mixed}");
+    assert_eq!(mixed["killedBy"].as_array().unwrap().len(), 2);
+    assert!(mixed.get("coveredBy").is_none());
+    Ok(())
+}
+
+#[test]
 fn counterless_hash_reached_between_examples_keeps_the_full_suite() -> Result<()> {
     let dir = project(
         RECEIPT,

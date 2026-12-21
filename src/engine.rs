@@ -31,38 +31,80 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
             keys.extend(contexts);
         }
     }
+    if any {
+        return Ok(keys.into_iter().collect());
+    }
     ensure!(
-        any,
+        site.path.ends_with(".rb") && c.counterless(&site.path, site.line, site.end_line),
         "No executable coverage for {}:{} (check SimpleCov filters or explicitly use --coverage off)",
         site.path,
         site.line
     );
-    Ok(keys.into_iter().collect())
+    // An enclosing hit selects candidates, not a verdict. Leave these sites
+    // pending for the disabled-switch baseline, even when the entry has no hits.
+    if let Some(line) = site.edit.array_entry
+        && let Some(contexts) = c.candidates(&site.path, line)?
+        && !contexts.is_empty()
+    {
+        return Ok(contexts);
+    }
+    Ok(vec!["*".into()])
 }
 
-fn narrow(project: &Project, coverage: &Coverage) -> Result<(Vec<String>, Vec<String>)> {
+async fn narrow(
+    project: &Project,
+    coverage: &Coverage,
+    worker: &mut Worker,
+    o: &Options,
+    request: &mut Value,
+    limit: u64,
+) -> Result<Vec<String>> {
     let mut locations = BTreeSet::new();
     let mut files = BTreeSet::new();
+    let mut discover = false;
     let known: HashSet<_> = project.tests.iter().map(String::as_str).collect();
     for site in project.sites.iter().filter(|s| s.pending()) {
         if site.edit.static_site {
-            return Ok((project.tests.clone(), vec![]));
+            return Ok(project.tests.clone());
         }
         for key in keys(coverage, site)? {
             let Some((file, line)) = key.rsplit_once(':') else {
-                return Ok((project.tests.clone(), vec![]));
+                return Ok(project.tests.clone());
             };
-            if !known.contains(file) || line.parse::<usize>().is_err() {
-                return Ok((project.tests.clone(), vec![]));
+            if line.parse::<usize>().is_err()
+                || (o.runner.as_deref() != Some("rspec") && !known.contains(file))
+            {
+                return Ok(project.tests.clone());
             }
+            discover |= !known.contains(file);
             files.insert(file.to_owned());
             locations.insert(key);
         }
     }
     if files.is_empty() {
-        return Ok((project.tests.clone(), vec![]));
+        return Ok(project.tests.clone());
     }
-    Ok((files.into_iter().collect(), locations.into_iter().collect()))
+    let locations: Vec<_> = locations.into_iter().collect();
+    if !discover {
+        request["locations"] = json!(locations);
+        return Ok(files.into_iter().collect());
+    }
+
+    // Shared definitions can belong to several rerun files. Let RSpec enumerate
+    // every instance, then require those exact IDs in the real baseline.
+    let discovery = json!({"files":project.tests,"dry_run":true,"bail":false});
+    if let Ok(response) = worker.run(discovery, None, limit).await
+        && let Ok(examples) = original(response)
+        && let Ok(ids) = coverage.matching(&locations, &examples)
+        && ids.iter().all(|id| {
+            id.strip_prefix("rspec:")
+                .and_then(|id| id.rsplit_once('['))
+                .is_some_and(|(path, scope)| known.contains(path) && scope.ends_with(']'))
+        })
+    {
+        request["tests"] = json!(ids);
+    }
+    Ok(project.tests.clone())
 }
 
 fn original(response: Response) -> Result<Vec<Test>> {
@@ -126,20 +168,24 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         .as_ref()
         .map(|path| Coverage::load(path, per_test, true, o.coverage_manifest.as_deref()))
         .transpose()?;
-    let (mut files, locations) = if let Some(c) = &imported {
+    if let Some(c) = &imported {
         c.verify_runner(o.runner.as_deref().unwrap())?;
-        narrow(project, c)?
-    } else {
-        (project.tests.clone(), vec![])
-    };
+    }
     let workspace = Workspace::new(o, &project.files)?;
     let mut worker = Worker::new(o, &workspace.root, 0)?;
     let checks = prepare(o, &mut worker).await?;
+    let limit = o.baseline_timeout.saturating_mul(1000);
+    let mut request = json!({"bail":false});
+    let mut files = if let Some(c) = &imported {
+        narrow(project, c, &mut worker, o, &mut request, limit).await?
+    } else {
+        project.tests.clone()
+    };
+    let narrowed = request.get("tests").is_some() || request.get("locations").is_some();
+    request["files"] = json!(files);
     let dir = tempfile::tempdir()?;
-    let request = json!({"files":files,"locations":locations,"bail":false});
     let capture = o.coverage != CoverageMode::Off;
     let start = Instant::now();
-    let limit = o.baseline_timeout.saturating_mul(1000);
     let mut tests = original(
         worker
             .run(request.clone(), capture.then_some(dir.path()), limit)
@@ -160,6 +206,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     };
 
     let mut uncertain = BTreeSet::new();
+    let mut needs_probe = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for site in project.sites.iter_mut().filter(|s| s.pending()) {
         let mut ids = None;
@@ -167,6 +214,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             && !site.edit.static_site
         {
             let contexts = keys(c, site)?;
+            if c.counterless(&site.path, site.line, site.end_line) {
+                needs_probe.insert(site.index);
+            }
             if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
                 uncertain.insert(site.index);
             }
@@ -267,6 +317,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             );
             // A ternary condition is an expression-level probe. Prefer its
             // boot evidence to declaration hits elsewhere on the same line.
+            if hits.is_some() {
+                needs_probe.remove(&i);
+            }
             if boot.entered(&site.path, line, col) {
                 uncertain.insert(i);
             } else if hits.is_some() {
@@ -281,6 +334,14 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             }
         }
     }
+    if let Some(&i) = needs_probe.first() {
+        let site = &project.sites[i];
+        bail!(
+            "Cannot verify expression coverage for {}:{} without a branch probe. Use a temporary copy and check instrumentation, or explicitly choose --coverage off.",
+            site.path,
+            site.line
+        );
+    }
     for index in uncertain {
         let site = &mut project.sites[index];
         if site.pending() {
@@ -290,7 +351,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     }
     // A boot-time value can be observed by tests which never call its
     // initializer. Recheck all selected tests against the original sources.
-    if !locations.is_empty()
+    if narrowed
         && project
             .sites
             .iter()
@@ -400,7 +461,7 @@ async fn execute(
     id: usize,
     mut jobs: Vec<Site>,
     tx: mpsc::Sender<Site>,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
     let ws = Workspace::new(&o, &files)?;
     let mut worker = Worker::new(&o, &ws.root, id)?;
     if let Some(cmd) = &o.build_command {
@@ -475,7 +536,7 @@ async fn execute(
         fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
         tx.send(site).await?;
     }
-    Ok(())
+    Ok((worker.preloaded, worker.fresh))
 }
 
 fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
@@ -583,10 +644,19 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
         let i = site.index;
         project.sites[i] = site;
     }
+    let (mut preloaded, mut fresh) = (0, 0);
     while let Some(result) = workers.join_next().await {
-        result??;
+        let (p, f) = result??;
+        preloaded += p;
+        fresh += f;
     }
     ensure!(done == total, "Missing results");
+    if o.verbose {
+        o.log(
+            Level::Info,
+            &format!("Mutations executed: {preloaded} preloaded, {fresh} fresh"),
+        )?;
+    }
     let doc = document(&o, &project.sites, &base.tests);
     cache.finish(&doc)?;
     plugins::report(&o, &doc)?;

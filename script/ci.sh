@@ -3,13 +3,19 @@ set -eu
 
 if [ -f /etc/alpine-release ]; then
   apk add --no-cache build-base cargo git yaml-dev
-elif [ -f /etc/debian_version ] && ! command -v cargo >/dev/null; then
+fi
+gem install --no-document minitest:6.1.0 rspec-core:3.13.7 rspec-expectations:3.13.6 simplecov:1.3.2 railties:8.1.4.1
+if [ "$1" = benchmark ]; then
+  gem install --local --no-document pkg/*.gem
+  exec ruby script/benchmark.rb
+fi
+
+if [ -f /etc/debian_version ] && ! command -v cargo >/dev/null; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
   sh /tmp/rustup.sh -y --profile minimal
   . "$HOME/.cargo/env"
 fi
 
-gem install --no-document minitest:6.1.0 rspec-core:3.13.7 rspec-expectations:3.13.6 simplecov:1.3.2 railties:8.1.4.1
 cargo test --locked
 for file in test/runner*.rb; do ruby "$file"; done
 cargo build --locked --release

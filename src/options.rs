@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -98,7 +98,9 @@ pub struct Options {
     pub concurrency: String,
     #[arg(long, value_enum, default_value = "auto")]
     pub preload: Preload,
-    /// Separate test database URL per worker. Must contain {worker}
+    /// Named Rails PostgreSQL test connections to verify and share read-only
+    #[arg(long, value_delimiter = ',')]
+    pub shared_read_only: Vec<String>,
     #[arg(skip)]
     #[serde(skip)]
     pub database_urls: BTreeMap<String, String>,
@@ -339,6 +341,24 @@ impl Options {
         }
         o.rails |= Path::new("config/application.rb").exists()
             || Path::new("config/environment.rb").exists();
+        ensure!(
+            o.rails || o.shared_read_only.is_empty(),
+            "--shared-read-only requires Rails"
+        );
+        o.shared_read_only.sort();
+        let valid_name = regex::Regex::new(r"^[a-z][a-z0-9_]*$")?;
+        for (i, name) in o.shared_read_only.iter().enumerate() {
+            ensure!(
+                name != "primary" && valid_name.is_match(name),
+                "Expected a non-primary database name for --shared-read-only"
+            );
+            ensure!(
+                i == 0 || &o.shared_read_only[i - 1] != name,
+                "Duplicate --shared-read-only database"
+            );
+        }
+        let postgres_user = regex::Regex::new(r"^postgres(?:ql)?://[^:/@?#\s]+(?::[^/@?#\s]*)?@")?;
+        let mut shared = BTreeSet::new();
         let mut database_names = Vec::new();
         let named = regex::Regex::new(r"^RMT_([A-Z][A-Z0-9_]*)_DATABASE_URL$")?;
         for (key, value) in std::env::vars_os() {
@@ -359,15 +379,33 @@ impl Options {
             let url = value
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{key} must be UTF-8"))?;
-            let database =
-                validate_database(&url, true).with_context(|| format!("Invalid {key} template"))?;
-            database_names.push(database.to_ascii_lowercase());
-            o.database_urls.insert(name.to_ascii_lowercase(), url);
+            let name = name.to_ascii_lowercase();
+            if o.shared_read_only.contains(&name) {
+                let database =
+                    validate_database(&url, false).with_context(|| format!("Invalid {key}"))?;
+                ensure!(
+                    !url.contains("{worker}") && postgres_user.is_match(&url),
+                    "{key} requires a fixed PostgreSQL test URL with an explicit username"
+                );
+                shared.insert(database.to_ascii_lowercase());
+            } else {
+                let database = validate_database(&url, true)
+                    .with_context(|| format!("Invalid {key} template"))?;
+                database_names.push(database.to_ascii_lowercase());
+            }
+            o.database_urls.insert(name, url);
         }
         ensure!(
             o.database_urls.is_empty() || o.database_urls.contains_key("primary"),
             "Named databases require RMT_DATABASE_URL"
         );
+        for name in &o.shared_read_only {
+            ensure!(
+                o.database_urls.contains_key(name),
+                "Missing RMT_{}_DATABASE_URL for --shared-read-only",
+                name.to_ascii_uppercase()
+            );
+        }
         if o.database_urls.is_empty()
             && let Some(db) = std::env::var_os("DATABASE_URL")
         {
@@ -416,11 +454,15 @@ impl Options {
         }
         o.plugin.append(&mut o.append_plugin);
         let workers = o.workers()?;
-        if database_names.len() > 1 {
+        if o.database_urls.len() > 1 {
             let mut owners = BTreeMap::new();
             for worker in 0..=workers {
                 for template in &database_names {
                     let database = template.replace("{worker}", &worker.to_string());
+                    ensure!(
+                        !shared.contains(&database),
+                        "Shared database overlaps writable worker {worker}"
+                    );
                     if let Some(previous) = owners.insert(database, worker) {
                         ensure!(
                             previous == worker,

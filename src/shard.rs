@@ -40,6 +40,7 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
         p.tests,
         o.runner,
         o.rails,
+        o.shared_read_only,
         o.coverage,
         o.ignored_coverage,
         o.static_policy,

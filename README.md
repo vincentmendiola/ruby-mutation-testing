@@ -92,6 +92,19 @@ export RMT_CATALOG_REPLICA_DATABASE_URL='postgresql://localhost/catalog_replica_
 
 The CLI sets Rails' `DATABASE_URL`, `CATALOG_DATABASE_URL` and `CATALOG_REPLICA_DATABASE_URL` before boot. Provision disjoint databases for worker 0 and each mutation worker. Replicas may share their own worker’s database. The CLI rejects overlapping database names (SQLite filenames) across workers, ignoring case, hosts, directories, credentials and query options. When named templates are present, the runner rejects unrecognized configurations and checks each resolved endpoint against its own template before creating the pool. An explicit `url:` in `database.yml` must resolve to the same endpoint.
 
+To share a large, immutable PostgreSQL test fixture across workers, opt in by Rails configuration name. One run then performs the baseline checks once for all workers. List every shared alias, including replicas.
+
+```sh
+export RMT_DATABASE_URL='postgresql://localhost/store_test_{worker}'
+export RMT_CATALOG_DATABASE_URL='postgresql://reader@localhost/catalog_test'
+export RMT_CATALOG_REPLICA_DATABASE_URL="$RMT_CATALOG_DATABASE_URL"
+bundle exec ruby-mutation-testing run --concurrency 2 --shared-read-only catalog,catalog_replica
+```
+
+Keep the primary and every writable connection on separate worker databases. Give each shared URL an explicit login and a fixed test database name disjoint from every worker. Use a dedicated PostgreSQL login with only CONNECT, schema USAGE and SELECT on the fixture tables. Set `default_transaction_read_only = on` for that login in the test database. Remove schema CREATE grants to PUBLIC. Give the login no role memberships, ownership, elevated role attributes, sequence or large-object write privileges or access to security-definer functions.
+
+The runner checks the resolved Rails endpoint and username before creating the pool. On each Active Record connection and reconnect, it checks the server's database and login, read-only transaction mode and [effective privileges](https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-INFO-ACCESS-TABLE). A failed check blocks that connection. Discovery only validates configuration. Keep grants and pool routing stable during a run. This check covers Active Record connections to the fixture tables, leaving direct database clients and external services under your test setup's control.
+
 Prefer the default temporary copy. An explicit `--in-place` run uses one worker and journals source before each edit. After a hard crash run `ruby-mutation-testing recover` from the same project. Concurrent edits stop automatic recovery. Compare the original stored in `.ruby-mutation-recovery.json` with the live file before resolving such a conflict.
 
 ## Other entry points

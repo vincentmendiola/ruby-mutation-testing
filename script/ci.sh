@@ -45,6 +45,8 @@ for file in test/runner*.rb; do ruby "$file"; done
 ruby test/dashboard.rb
 if [ "$1" = test ]; then
   if [ "$RUNNER_OS" = Linux ]; then
+    gem install --conservative --no-document pg:1.7.1
+    PATH="$(pg_config --bindir):$PATH" ruby test/postgresql.rb
     RMT_CLI="$PWD/target/debug/ruby-mutation-testing" ruby script/dogfood.rb
   fi
   exit 0

@@ -178,6 +178,7 @@ impl Worker {
         request["output"] = json!(output);
         request["worker"] = json!(self.worker);
         request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
+        request["shared_read_only"] = json!(self.options.shared_read_only);
         request["preload"] = json!(preload);
         request["runner_log"] = json!(self.options.runner_output.is_some());
         if !self.options.plugin.is_empty() {

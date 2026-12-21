@@ -406,6 +406,16 @@ fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
     assert_eq!(changed["status"], "CompileError");
     assert_eq!(changed["statusReason"], "new");
     assert!(results.iter().any(|m| m["status"] == "Killed"));
+    let rejects_changes =
+        "grep -Fq 'enabled && age >= 18' lib/age.rb || { echo mutation; exit 1; }";
+    rejects(
+        dir.path(),
+        &["run", "--checker", rejects_changes, "--reporters", "json"],
+        "No valid mutations",
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(dir.path().join(REPORT))?)?;
+    let edits = report["files"][SOURCE]["mutants"].as_array().unwrap();
+    assert!(!edits.is_empty() && edits.iter().all(|m| m["status"] == "CompileError"));
     rejects(
         dir.path(),
         &["run", "--checker", "exit 2"],

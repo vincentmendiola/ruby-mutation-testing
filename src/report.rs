@@ -365,6 +365,16 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
             )?;
         }
     }
+    // Keep diagnostic reports for an invalid run without treating it as a
+    // successful report-only job or publishing a score to the dashboard.
+    ensure!(
+        value.is_some()
+            || !files
+                .values()
+                .flat_map(mutants)
+                .any(|m| m["status"] == "CompileError"),
+        "No valid mutations. Check compilation errors in the report."
+    );
     if o.reporter("dashboard") {
         if files
             .values()

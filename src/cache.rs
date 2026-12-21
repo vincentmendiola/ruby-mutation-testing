@@ -99,13 +99,26 @@ fn fingerprint(
         }
     }
     let tests: HashSet<_> = p.tests.iter().collect();
+    let json = o
+        .json_file
+        .clone()
+        .unwrap_or_else(|| o.output.join("mutation.json"));
+    let html = o
+        .html_file
+        .clone()
+        .unwrap_or_else(|| o.output.join("mutation.html"));
+    let events = o
+        .event_dir
+        .clone()
+        .unwrap_or_else(|| o.output.join("events"));
     for file in &p.files {
         let path = Path::new(file);
         if path == o.incremental_file
             || path == sidecar
             || path == o.output.join("project.json")
-            || o.json_file.as_deref() == Some(path)
-            || o.html_file.as_deref() == Some(path)
+            || path == json
+            || path == html
+            || path.starts_with(&events) && path.extension().is_some_and(|ext| ext == "json")
             || o.log_file.as_deref() == Some(path)
         {
             continue;

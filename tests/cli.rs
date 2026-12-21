@@ -369,3 +369,39 @@ fn checker_differences_are_distinct_from_broken_checkers() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    fs::write(root.join("lib/other.rb"), "def unrelated = 42\n")?;
+    fs::write(
+        root.join(".ruby-mutation.json"),
+        r#"{"mutate":["lib/other.rb"],"concurrency":2}"#,
+    )?;
+    let args = [
+        "run",
+        "-mlib/age.rb",
+        "-c1",
+        "--coverage",
+        "off",
+        "--incremental",
+        "--output",
+        "out",
+        "--reporters",
+        "json,html,event-recorder",
+    ];
+    for reused in [false, true] {
+        run(root, &args)?;
+        let doc: Value = serde_json::from_slice(&fs::read(root.join("out/mutation.json"))?)?;
+        assert_eq!(doc["files"].as_object().unwrap().len(), 1);
+        let sites = doc["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("missing results")?;
+        assert!(!sites.is_empty() && sites.iter().all(|s| (s["reused"] == true) == reused));
+        assert_eq!(doc["thresholds"]["high"].as_u64(), Some(80));
+    }
+    rejects(root, &["discover", "--high", "80.5"], "invalid value")?;
+    run(root, &["discover", "--threshold", "92.5"])?;
+    Ok(())
+}

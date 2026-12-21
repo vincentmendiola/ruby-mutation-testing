@@ -336,9 +336,9 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
             }
             let color = if value.is_none() {
                 0
-            } else if value >= Some(o.high) {
+            } else if value >= Some(f64::from(o.high)) {
                 32
-            } else if value >= Some(o.low) {
+            } else if value >= Some(f64::from(o.low)) {
                 33
             } else {
                 31

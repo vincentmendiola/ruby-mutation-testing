@@ -111,10 +111,10 @@ pub struct Options {
     pub html_file: Option<PathBuf>,
     #[arg(long)]
     pub event_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = 80.0)]
-    pub high: f64,
-    #[arg(long, default_value_t = 60.0)]
-    pub low: f64,
+    #[arg(long, default_value_t = 80)]
+    pub high: u8,
+    #[arg(long, default_value_t = 60)]
+    pub low: u8,
     #[arg(short = 'b', long)]
     pub threshold: Option<f64>,
     #[arg(long)]
@@ -226,7 +226,9 @@ impl Options {
                 if args.iter().any(|a| {
                     a == &flag
                         || a.starts_with(&format!("{flag}="))
-                        || opt.get_short().is_some_and(|c| a == &format!("-{c}"))
+                        || opt
+                            .get_short()
+                            .is_some_and(|c| a.starts_with(&format!("-{c}")))
                 }) {
                     continue;
                 }
@@ -302,9 +304,8 @@ impl Options {
             validate_database(db.to_str().context("DATABASE_URL must be UTF-8")?, false)?;
         }
         ensure!(
-            o.low >= 0.
-                && o.low <= o.high
-                && o.high <= 100.
+            o.low <= o.high
+                && o.high <= 100
                 && o.threshold.is_none_or(|v| (0.0..=100.0).contains(&v)),
             "thresholds must be ordered percentages"
         );

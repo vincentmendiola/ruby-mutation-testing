@@ -368,6 +368,36 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
 }
 
 #[test]
+fn ci_shards_skip_ignored_baseline_unless_dry_run_requested() -> Result<()> {
+    let observed = tempfile::tempdir()?;
+    let witness = observed.path().join("witness");
+    let dir = project(
+        "class Age\n  LIMIT = 5\nend\n",
+        "spec/age_spec.rb",
+        &format!(
+            r#"require "age"
+RSpec.describe Age do
+  it "reads the limit" do
+    File.write({witness:?}, "ran")
+    expect(Age::LIMIT).to eq(5)
+  end
+end
+"#
+        ),
+    )?;
+    let root = dir.path();
+    let args = ["--shard", "1/1", "--static", "ignore"];
+    let records = mutants(root, &args)?;
+    assert!(!witness.exists());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "Ignored");
+    run(root, &["merge", REPORT, "--reporters", "clear-text"])?;
+    run(root, &[&["run", "--dry-run-only"][..], &args].concat())?;
+    assert!(witness.exists());
+    Ok(())
+}
+
+#[test]
 fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
     // Only MethodBody mutates here. Returning nil still passes the negative case.
     let dir = project(

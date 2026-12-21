@@ -622,6 +622,9 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
         o.runner.is_some() && !project.tests.is_empty(),
         "No matching test files. Set --runner and --tests"
     );
+    if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
+        return report::finish(&o, &document(&o, &project.sites, &[]));
+    }
     o.log(
         Level::Debug,
         &format!(

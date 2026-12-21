@@ -631,6 +631,45 @@ end
 }
 
 #[test]
+fn counterless_hash_preserves_child_process_kills_with_or_without_parent_hits() -> Result<()> {
+    for child in [
+        "Process.wait2(fork { exit! receipt(3)[:total] == 5 }).last.success?",
+        "system(RbConfig.ruby, '-Ilib', '-rage', '-e', 'exit receipt(3)[:total] == 5')",
+    ] {
+        for parent in [
+            "expect(receipt(3)[:subtotal]).to eq(3)",
+            "expect(true).to be(true)",
+        ] {
+            let dir = project(
+                RECEIPT,
+                "spec/receipt_spec.rb",
+                &format!(
+                    r#"require "age"
+RSpec.describe "receipt" do
+  it("runs in the parent") {{ {parent} }}
+  it("charges in a child") {{ expect({child}).to be(true) }}
+end
+"#
+                ),
+            )?;
+            let cases = mutants(dir.path(), &["--mutate", "lib/age.rb:4", "--no-bail"])?;
+            let edit = cases
+                .iter()
+                .find(|m| m["mutatorName"] == "ArithmeticOperator")
+                .context("addition")?;
+            assert_eq!(edit["status"], "Killed", "{child} / {parent}: {edit}");
+            assert_eq!(
+                edit["killedBy"],
+                serde_json::json!(["rspec:spec/receipt_spec.rb[1:2]"])
+            );
+            assert_eq!(edit["testsCompleted"], 2, "{edit}");
+            assert!(edit.get("coveredBy").is_none(), "{edit}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn counterless_hash_counts_repeated_hits_by_test_id_and_widens_for_threads() -> Result<()> {
     let dir = project(
         RECEIPT,

@@ -51,6 +51,10 @@ module RubyMutationTesting
       raise unless reporter.suite_exit.equal?(e)
 
       e.status
+    rescue StandardError, ScriptError
+      # A formatter can fail while reporting an earlier suite exception.
+      raise_suite_failure(reporter.suite_failure)
+      raise
     end
 
     def raise_suite_failure(error)

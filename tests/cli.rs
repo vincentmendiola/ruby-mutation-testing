@@ -773,7 +773,9 @@ RSpec.configure do |config|
 end
 if ENV["RMT_ACTIVE"]
   formatter = Object.new
-  def formatter.message(*) = raise("private formatter error")
+  def formatter.message(*)
+    raise "private formatter error" if RSpec.world.non_example_failure
+  end
   RSpec.configuration.reporter.register_listener(formatter, :message)
 end
 "#

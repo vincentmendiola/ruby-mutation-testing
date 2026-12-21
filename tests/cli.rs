@@ -587,6 +587,76 @@ end
     Ok(())
 }
 
+const RECEIPT: &str =
+    "def receipt(price)\n  {\n    subtotal: price,\n    total: price + 2,\n  }\nend\n";
+
+#[test]
+fn counterless_hash_selects_only_the_charging_example_locally_and_on_import() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "spec/receipt_spec.rb",
+        r#"require "age"
+RSpec.describe "receipt" do
+  it("charges the fee") { expect(receipt(3)).to eq(subtotal: 3, total: 5) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/other_spec.rb"),
+        r#"RSpec.describe "other" do
+  10.times { |i| it("unrelated " + i.to_s) { expect(i).to be >= 0 } }
+end
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let args = ["--static", "ignore", "--no-bail"];
+    for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
+        let cases = mutants(root, &[&args[..], extra].concat())?;
+        for operator in ["ArithmeticOperator", "NumericLiteral"] {
+            let edit = cases
+                .iter()
+                .find(|m| m["mutatorName"] == operator)
+                .context(operator)?;
+            assert_eq!(edit["status"], "Killed", "{edit}");
+            assert_eq!(edit["testsCompleted"], 1, "{edit}");
+            assert_eq!(
+                edit["coveredBy"],
+                serde_json::json!(["rspec:spec/receipt_spec.rb[1:1]"])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counterless_hash_reached_between_examples_keeps_the_full_suite() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "spec/receipt_spec.rb",
+        r#"require "age"
+RSpec.describe "receipt" do
+  it("charges the fee") { expect(receipt(3)[:total]).to eq(5) }
+  context "shared receipt" do
+    before(:context) { @receipt = receipt(3) }
+    it("includes the fee") { expect(@receipt[:total]).to eq(5) }
+  end
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore", "--no-bail"])?;
+    for operator in ["ArithmeticOperator", "NumericLiteral"] {
+        let edit = cases
+            .iter()
+            .find(|m| m["mutatorName"] == operator)
+            .context(operator)?;
+        assert_eq!(edit["testsCompleted"], 2, "{edit}");
+        assert!(edit.get("coveredBy").is_none(), "{edit}");
+    }
+    Ok(())
+}
+
 #[test]
 fn counterless_array_elements_use_the_expression_in_local_and_imported_coverage() -> Result<()> {
     let dir = project(

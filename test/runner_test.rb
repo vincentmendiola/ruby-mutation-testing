@@ -43,19 +43,32 @@ def verify_startup(coverage)
   raise branches.inspect unless branches.include?(marker.merge("hits" => 3))
 end
 
-def verify_preload(dir, invoke, output, ids)
-  jobs = %w[bad good].map do |active|
-    { active:, tests: ids.take(1), output: File.join(dir, active) }
+def outcome(result)
+  result.fetch("tests").map { it.values_at("id", "status") }
+end
+
+def verify_isolation(dir, invoke, output, id)
+  order = %w[bad good]
+  jobs = (order + order.reverse + order).map.with_index do |active, index|
+    { active:, tests: [id], bail: true, output: File.join(dir, "job-#{index}") }
   end
+  fresh = jobs.map { outcome(invoke.call(**it.except(:output))) }
+  expected = jobs.map { [[id, it[:active] == "bad" ? "failed" : "passed"]] }
+  raise fresh.inspect unless fresh == expected
+
+  verify_preload(invoke, output, jobs, fresh) if RUBY_PLATFORM.include?("linux")
+end
+
+def verify_preload(invoke, output, jobs, fresh)
   invoke.call(preload: true, input: jobs.map { "#{JSON.generate(it)}\n" }.join)
   raise unless File.exist?("#{output}.ready")
 
   statuses = jobs.map do |job|
     raise unless File.exist?("#{job[:output]}.done")
 
-    JSON.parse(File.read(job[:output])).dig("tests", 0, "status")
+    outcome(JSON.parse(File.read(job[:output])))
   end
-  raise statuses.inspect unless statuses == %w[failed passed]
+  raise statuses.inspect unless statuses == fresh
 end
 
 cases.each do |framework, (file, source)|
@@ -100,12 +113,9 @@ cases.each do |framework, (file, source)|
     located = invoke.call(locations: [location]).fetch("tests")
     raise located.inspect unless located.map { it["id"] }.sort == ids.sort
 
-    selected = invoke.call(tests: ids.take(1), active: "bad", bail: true).fetch("tests")
-    raise selected.inspect unless selected.one? && selected.first.values_at("id", "status") == [ids.first, "failed"]
-
     missing = invoke.call(tests: [ids.first.sub(/18|21|1:\d/, "999")])
     raise missing.inspect unless missing["error"]
 
-    verify_preload(dir, invoke, output, ids) if RUBY_PLATFORM.include?("linux")
+    verify_isolation(dir, invoke, output, ids.first)
   end
 end

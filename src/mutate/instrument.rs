@@ -15,11 +15,24 @@ pub fn instrument_partial(
     source: &str,
     mutations: &[(usize, &Mutation)],
 ) -> Option<(String, HashSet<usize>)> {
-    let parsed = ruby_prism::parse(source.as_bytes());
+    switch_source(source, source, None, mutations)
+}
+
+pub(super) fn switch_source(
+    source: &str,
+    compiled: &str,
+    regions: Option<&[Region]>,
+    mutations: &[(usize, &Mutation)],
+) -> Option<(String, HashSet<usize>)> {
+    let options = Options::default().partial_script(regions.is_some()).build();
+    let parsed = ruby_prism::parse_with_options(compiled.as_bytes(), &options);
     if parsed.is_failure() {
         return None;
     }
-    let mut sites = Sites::default();
+    let mut sites = Sites {
+        regions,
+        ..Sites::default()
+    };
     for &(id, m) in mutations {
         if m.static_site || m.replacement.contains('\n') || m.replacement == ";" {
             continue;
@@ -61,9 +74,13 @@ pub fn instrument_partial(
             }
             let left = &source[start..m.start];
             let right = &source[m.end..end];
+            output.push('(');
+            if regions.is_some() {
+                output.push('\n');
+            }
             write!(
                 output,
-                "(::ENV['RMT_ACTIVE'] == '{id}' ? ({left}{}{right}) : (",
+                "::ENV['RMT_ACTIVE'] == '{id}' ? ({left}{}{right}) : (",
                 m.replacement
             )
             .ok()?;
@@ -76,13 +93,14 @@ pub fn instrument_partial(
         cursor = end;
     }
     output.push_str(&source[cursor..]);
-    let valid = ruby_prism::parse(output.as_bytes()).is_success();
+    let valid = regions.is_some() || ruby_prism::parse(output.as_bytes()).is_success();
     valid.then_some((output, placed))
 }
 
 type Alternatives<'a> = Vec<(usize, &'a Mutation)>;
 #[derive(Default)]
 struct Sites<'a> {
+    regions: Option<&'a [Region]>,
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
     stack: Vec<NodeRange>,
@@ -135,8 +153,12 @@ impl<'pr> Visit<'pr> for Sites<'_> {
             && node
                 .as_symbol_node()
                 .is_none_or(|s| s.opening_loc().is_some());
-        self.stack
-            .push(eligible.then_some((loc.start() as usize, loc.end() as usize)));
+        let (start, end) = (loc.start() as usize, loc.end() as usize);
+        let span = match self.regions {
+            Some(regions) => template_span(regions, start, end),
+            None => Some((start, end)),
+        };
+        self.stack.push(if eligible { span } else { None });
     }
     fn visit_branch_node_leave(&mut self) {
         let Some((start, end)) = self.stack.pop().unwrap() else {

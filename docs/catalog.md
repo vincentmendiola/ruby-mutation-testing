@@ -62,3 +62,7 @@ Use isolated test databases, queues and mail delivery adapters. Mutating a trans
 The [Action View adapter](../src/mutate/erb.rb) compiles a whole ERB template. Only spans copied from an individual Ruby tag can be edited. This allows control flow to cross tags without altering markup, generated buffer operations or escaped delimiters. The adapter checks byte equality against the template, including multibyte text. Unresolved compiler fragments fail discovery.
 
 Run `cargo test --lib mutate` for the [catalog checks](../src/mutate/tests.rs). They exercise exact spans, changed syntax, Rails and unrelated receivers, directives, template mapping, activation and same-line short circuits. The operator table describes implemented behavior. Individual rules still need application-specific review for dynamically dispatched code.
+
+### ERB coverage
+
+Discovery and validation activate Bundler when the project has a Gemfile. The baseline inserts switches only for expressions mapped entirely into one original ERB tag, then recompiles the template with Action View to locate each branch. A newline inside the switch keeps its column independent of the virtual path and locals that Rails adds at runtime. The compiler rejects probes when the generated Ruby contains `__LINE__`, since inserting lines could change the result. Mutant runs use the original template with one edit.

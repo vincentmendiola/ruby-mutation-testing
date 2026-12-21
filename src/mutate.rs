@@ -26,8 +26,17 @@ pub struct Mutation {
 // (compiled start, template start, length), in bytes
 type Region = (usize, usize, usize);
 
+fn erb_command(root: &std::path::Path) -> Command {
+    let mut ruby = Command::new("ruby");
+    ruby.current_dir(root);
+    if root.join("Gemfile").is_file() {
+        ruby.arg("-rbundler/setup");
+    }
+    ruby
+}
+
 fn compile_erb(source: &str) -> Result<(String, Vec<Region>)> {
-    let mut ruby = Command::new("ruby")
+    let mut ruby = erb_command(std::path::Path::new("."))
         .args(["-e", include_str!("mutate/erb.rb")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -54,6 +63,50 @@ fn compile_erb(source: &str) -> Result<(String, Vec<Region>)> {
 
 pub fn validate_erb(source: &str) -> Result<()> {
     compile_erb(source).map(|_| ())
+}
+
+/// Convert a span only if the complete expression belongs to a single tag.
+fn template_span(regions: &[Region], start: usize, end: usize) -> Option<(usize, usize)> {
+    let i = regions.partition_point(|&(a, _, _)| a <= start);
+    let &(a, b, n) = regions[..i].last()?;
+    (end <= a + n).then(|| (b + (start - a), b + (end - a)))
+}
+
+type TemplateProbe = (String, Vec<(usize, usize, usize)>);
+
+/// Produce a baseline-only ERB template and compiled Ruby branch coordinates.
+/// Action View prefixes the first line with the virtual path and local bindings.
+/// A newline *inside* the switch isolates its column from that runtime prefix.
+pub fn instrument_erb(source: &str, edits: &[(usize, &Mutation)]) -> Result<Option<TemplateProbe>> {
+    if edits.is_empty() || source.contains("RMT_ACTIVE") {
+        return Ok(None);
+    }
+    let (compiled, regions) = compile_erb(source)?;
+    ensure!(
+        !compiled.contains("__LINE__"),
+        "cannot add ERB coverage probes without changing __LINE__"
+    );
+    let Some((template, mut pending)) =
+        instrument::switch_source(source, &compiled, Some(&regions), edits)
+    else {
+        return Ok(None);
+    };
+    let (verified, _) = compile_erb(&template)?;
+    let mut markers = Vec::new();
+    for (line, code) in verified.lines().enumerate() {
+        let Some(value) = code.strip_prefix("::ENV['RMT_ACTIVE'] == '") else {
+            continue;
+        };
+        let (id, _) = value.split_once("' ? ").context("unresolved ERB probe")?;
+        let index = id.parse()?;
+        ensure!(pending.remove(&index), "ambiguous ERB probe {index}");
+        markers.push((index, line + 1, 0));
+    }
+    ensure!(
+        pending.is_empty(),
+        "some ERB probes could not be mapped to compiled Ruby"
+    );
+    Ok(Some((template, markers)))
 }
 
 pub fn generate(path: &str, source: &str, rails: bool) -> Result<Vec<Mutation>> {
@@ -96,15 +149,11 @@ pub fn generate_with_options(
     let mut edits = catalog.edits;
     if let Some((_, regions)) = &compiled {
         edits.retain_mut(|m| {
-            let i = regions.partition_point(|&(start, _, _)| start <= m.start);
-            let Some(&(a, b, n)) = regions[..i].last() else {
+            let Some((start, end)) = template_span(regions, m.start, m.end) else {
                 return false;
             };
-            if m.end > a + n {
-                return false;
-            }
-            m.start = b + (m.start - a);
-            m.end = b + (m.end - a);
+            m.start = start;
+            m.end = end;
             m.static_site = false;
             true
         });

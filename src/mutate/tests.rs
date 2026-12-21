@@ -494,3 +494,41 @@ fn regex_mutations_change_real_ruby_matches() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn erb_uses_project_bundle_when_present() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    assert_eq!(erb_command(root.path()).get_args().len(), 0);
+    std::fs::write(root.path().join("Gemfile"), "")?;
+    assert_eq!(
+        erb_command(root.path()).get_args().next().unwrap(),
+        "-rbundler/setup"
+    );
+    Ok(())
+}
+
+#[test]
+fn erb_probe_coordinates_are_compiled_and_line_sensitive() -> Result<()> {
+    let src = "é <%= 3 > 1 ? 'yes' : 'no' %>";
+    let edits = generate("show.html.erb", src, true)?;
+    let strings: Vec<_> = edits
+        .iter()
+        .filter(|m| m.operator == "StringLiteral")
+        .enumerate()
+        .collect();
+    let (template, markers) = instrument_erb(src, &strings)?.unwrap();
+    let (compiled, _) = compile_erb(&template)?;
+    assert_eq!(markers.len(), 2);
+    for (id, line, col) in markers {
+        assert_eq!(col, 0);
+        assert!(
+            compiled
+                .lines()
+                .nth(line - 1)
+                .unwrap()
+                .starts_with(&format!("::ENV['RMT_ACTIVE'] == '{id}' ?"))
+        );
+    }
+    assert!(instrument_erb(&format!("{src}<%= __LINE__ %>"), &strings).is_err());
+    Ok(())
+}

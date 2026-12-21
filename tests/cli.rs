@@ -217,7 +217,7 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         .as_array()
         .context("Expected PR edits")?;
     assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
-    fs::write(root.join(SOURCE), source)?;
+    fs::write(root.join(SOURCE), &source)?;
     rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
     let rev = command(root, "git")?.args(["rev-parse", "HEAD"]).output()?;
     let coverage = serde_json::json!({
@@ -231,6 +231,36 @@ fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
         &["run", "--coverage-file", "coverage.json"],
         "clean tracked",
     )?;
+
+    // A pure rename has no changed lines. Subsequent edits are compared with
+    // the original blob even when the path contains spaces.
+    let moved = "lib/renamed age.rb";
+    fs::write(root.join(SOURCE), source.replace("18", "19"))?;
+    git(&["mv", SOURCE, moved])?;
+    git(&["commit", "-qm", "refactor: rename boundary file"])?;
+    for base in ["HEAD", "HEAD^"] {
+        let out = run(root, &["discover", "--pr", base])?;
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["files"], serde_json::json!({}));
+    }
+    fs::write(root.join(moved), source.replace("18", "17"))?;
+    fs::write(
+        root.join("test/age_test.rb"),
+        MINI.replace("require \"age\"", "require \"renamed age\""),
+    )?;
+    git(&["commit", "-qam", "feat: lower boundary"])?;
+    let args = ["run", "--pr", "HEAD^^", "--reporters", "json"];
+    run(root, &args)?;
+    let out = cli(root)?
+        .args(args)
+        .args(["--threshold", "100"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let sites = report["files"][moved]["mutants"]
+        .as_array()
+        .context("missing moved edits")?;
+    assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
     Ok(())
 }
 

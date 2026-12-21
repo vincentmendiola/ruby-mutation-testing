@@ -194,8 +194,9 @@ fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
     );
     let files = git(&[
         "diff",
-        "--name-only",
-        "--diff-filter=ACMRT",
+        "--name-status",
+        "--find-renames",
+        "--diff-filter=AMRT",
         "-z",
         base.trim(),
         "HEAD",
@@ -203,21 +204,37 @@ fn diff(base: &str) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
     ])?;
     let hunk = Regex::new(r"(?m)^@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@")?;
     let mut changes = BTreeMap::new();
-    for file in files
-        .split_terminator('\0')
-        .filter(|f| f.ends_with(".rb") || f.ends_with(".erb"))
-    {
-        let patch = git(&[
+    let mut fields = files.split_terminator('\0');
+    while let Some(status) = fields.next() {
+        let path = fields.next().context("Missing Git path")?;
+        let renamed = status.starts_with('R');
+        let file = if renamed {
+            fields.next().context("Missing Git rename destination")?
+        } else {
+            path
+        };
+        if !file.ends_with(".rb") && !file.ends_with(".erb") {
+            continue;
+        }
+        let mut args = vec![
             "--literal-pathspecs",
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             "--unified=0",
-            base.trim(),
-            "HEAD",
-            "--",
-            file,
-        ])?;
+        ];
+        // A pathspec limited to the destination makes a rename look like a
+        // whole-file addition. Compare the exact old and new blobs instead.
+        let (before, after);
+        if renamed {
+            before = format!("{}:{path}", base.trim());
+            after = format!("HEAD:{file}");
+            args.extend([before.as_str(), after.as_str(), "--"]);
+        } else {
+            args.extend([base.trim(), "HEAD", "--", file]);
+        }
+        let patch = git(&args)?;
         let mut hunks = vec![];
         for m in hunk.captures_iter(&patch) {
             let line: usize = m[1].parse()?;

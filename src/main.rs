@@ -63,6 +63,25 @@ fn root() -> Result<()> {
     Ok(())
 }
 
+// Darwin can grant inherited access even when the file mode is 0600.
+#[cfg(target_os = "macos")]
+fn no_extended_acl(file: &fs::File) -> bool {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    // SAFETY: file owns the live descriptor and any returned ACL is freed once.
+    unsafe {
+        let acl = acl_get_fd(file.as_raw_fd());
+        if acl.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        acl_free(acl);
+    }
+    false
+}
+
 // Resolve aliases while the new file is still empty, so even previously
 // dangling report symlinks and case-insensitive names resolve correctly.
 fn conflicts_with_output(o: &Options, log: &Path) -> bool {
@@ -182,6 +201,13 @@ async fn execute() -> Result<bool> {
             .mode(0o600)
             .open(&path)
             .context("Cannot create private runner log")?;
+        #[cfg(target_os = "macos")]
+        if !no_extended_acl(&file) {
+            fs::remove_file(path)?;
+            bail!(
+                "Cannot guarantee a private runner log. Choose a directory without inherited ACLs"
+            );
+        }
         if conflicts_with_output(&o, &path.canonicalize()?) {
             fs::remove_file(path)?;
             bail!("--runner-log must be distinct from other outputs");

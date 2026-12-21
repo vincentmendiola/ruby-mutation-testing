@@ -620,6 +620,28 @@ fn config_validation_and_list_overrides_do_not_expand_scope() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn runner_log_rejects_inherited_read_access() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", SPEC)?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    ensure!(
+        Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(logs.path())
+            .status()?
+            .success()
+    );
+    rejects(
+        dir.path(),
+        &["run", "--runner-log", path.to_str().unwrap()],
+        "inherited ACLs",
+    )?;
+    assert!(!path.exists());
+    Ok(())
+}
+
 #[test]
 fn runner_log_rejects_aliased_outputs() -> Result<()> {
     use std::os::unix::fs::symlink;

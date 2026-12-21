@@ -143,6 +143,7 @@ async fn prepare(o: &Options, worker: &mut Worker) -> Result<Vec<BTreeMap<String
     Ok(checks)
 }
 
+#[derive(Default)]
 struct Baseline {
     checks: Vec<BTreeMap<String, usize>>,
     tests: Vec<Test>,
@@ -365,13 +366,17 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             }
         }
     }
-    if let Some(&i) = needs_probe.first() {
-        let site = &project.sites[i];
-        bail!(
+    for &i in &needs_probe {
+        let site = &mut project.sites[i];
+        ensure!(
+            !o.in_place && !switch_ids.contains(&i),
             "Cannot verify expression coverage for {}:{} without a branch probe. Use a temporary copy and check instrumentation, or explicitly choose --coverage off.",
             site.path,
             site.line
         );
+        // No switch fits this expression. Run the edit in a fresh process
+        // with every configured test, without claiming measured coverage.
+        site.record.as_object_mut().unwrap().remove("coveredBy");
     }
     for index in uncertain {
         let site = &mut project.sites[index];
@@ -380,13 +385,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             switch_ids.remove(&index);
         }
     }
-    // A boot-time value can be observed by tests which never call its
-    // initializer. Recheck all selected tests against the original sources.
+    // Boot-time values and unprobed expressions may affect tests outside
+    // the imported selection. Verify the full suite on the original sources.
     if narrowed
         && project
             .sites
             .iter()
-            .any(|s| s.pending() && s.edit.static_site)
+            .any(|s| s.pending() && (s.edit.static_site || needs_probe.contains(&s.index)))
     {
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;
@@ -631,7 +636,13 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
             project.tests.len()
         ),
     )?;
-    let base = Arc::new(baseline(&o, &mut project).await?);
+    let base = Arc::new(
+        if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
+            Baseline::default()
+        } else {
+            baseline(&o, &mut project).await?
+        },
+    );
     if o.dry_run_only {
         if !o.quiet {
             eprintln!(

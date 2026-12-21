@@ -581,7 +581,7 @@ fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
 
 pub async fn run(o: Options, mut project: Project) -> Result<bool> {
     ensure!(
-        o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
+        o.partition.is_some() || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
         "No matching mutations. Check --mutate or use --allow-empty"
     );
     for site in project
@@ -591,7 +591,7 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
     {
         static_policy(&o, site)?
     }
-    if project.sites.is_empty() && !o.dry_run_only {
+    if project.sites.is_empty() && (!o.dry_run_only || o.partition.is_some()) {
         return report::finish(&o, &document(&o, &[], &[]));
     }
     ensure!(

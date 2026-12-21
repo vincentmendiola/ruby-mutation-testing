@@ -61,6 +61,8 @@ bundle exec ruby-mutation-testing run --runner rspec --pr origin/main \
 - `--incremental` journals completed results under `reports/mutation`. Persist the snapshot and journal across jobs in a trusted cache. A repeat still checks the baseline. Edits to code, helpers, test dependencies or run settings invalidate affected evidence conservatively. Scoped runs write a separate partial `project.json`. Only the selected mutations count toward the threshold. Use `--force` to rerun the selection.
 - Avoid publishing source-bearing reports or dashboard credentials from untrusted checkouts. The [reporting guide](docs/reporting.md) explains score-only uploads.
 
+To distribute mutations across CI jobs, use [numbered shards or ID lists](docs/reporting.md#split-one-run-across-ci-jobs) and apply one threshold with `merge`.
+
 ## Control scope and execution
 
 | Need | Option or behavior |

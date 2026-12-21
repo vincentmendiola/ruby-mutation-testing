@@ -4,7 +4,7 @@
 use crate::{
     options::Options,
     project::{Project, Site},
-    workspace::save,
+    workspace::{project_file, save},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,7 @@ impl Drop for State {
 }
 pub struct Cache(Option<State>);
 
-fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
+pub(crate) fn update(h: &mut Sha256, name: &str, bytes: &[u8]) {
     h.update((name.len() as u64).to_le_bytes());
     h.update(name.as_bytes());
     h.update(Sha256::digest(bytes));
@@ -59,7 +59,6 @@ fn fingerprint(
     sidecar: &Path,
 ) -> Result<(String, HashMap<String, usize>)> {
     let mut h = Sha256::new();
-    let mut offsets = HashMap::new();
     // A range, PR base, force switch or report destination does not change a
     // test's behavior. Runner, dependency, source and test changes do.
     let settings = json!([
@@ -87,6 +86,18 @@ fn fingerprint(
         o.database_urls
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
+    project_inputs(h, o, p, Some(sidecar))
+}
+
+// Include fixtures, configuration and plugin contents in both cache and shard
+// identity. Only the incremental cache normalizes harmless leading blank lines.
+pub(crate) fn project_inputs(
+    mut h: Sha256,
+    o: &Options,
+    p: &Project,
+    sidecar: Option<&Path>,
+) -> Result<(String, HashMap<String, usize>)> {
+    let mut offsets = HashMap::new();
     for name in [
         "RUBYOPT",
         "RUBYLIB",
@@ -96,7 +107,15 @@ fn fingerprint(
         "RACK_ENV",
     ] {
         if let Ok(value) = std::env::var(name) {
-            update(&mut h, name, value.as_bytes())
+            if sidecar.is_none()
+                && name == "BUNDLE_GEMFILE"
+                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
+                && p.files.iter().any(|file| Path::new(file) == local)
+            {
+                update(&mut h, name, local.as_os_str().as_encoded_bytes());
+            } else {
+                update(&mut h, name, value.as_bytes())
+            }
         }
     }
     let tests: HashSet<_> = p.tests.iter().collect();
@@ -115,7 +134,8 @@ fn fingerprint(
     for file in &p.files {
         let path = Path::new(file);
         if path == o.incremental_file
-            || path == sidecar
+            || Some(path) == sidecar
+            || (sidecar.is_none() && o.ids_file.as_deref() == Some(path))
             || path == o.output.join("project.json")
             || path == json
             || path == html
@@ -124,12 +144,20 @@ fn fingerprint(
         {
             continue;
         }
-        ensure!(!path.is_symlink(), "cannot fingerprint symlink {file}");
-        let data = fs::read(path).with_context(|| format!("fingerprinting {file}"))?;
+        let target;
+        let input = if path.is_symlink() {
+            ensure!(sidecar.is_none(), "cannot fingerprint symlink {file}");
+            target = project_file(&std::env::current_dir()?.canonicalize()?, file)?;
+            target.as_path()
+        } else {
+            path
+        };
+        let data = fs::read(input).with_context(|| format!("fingerprinting {file}"))?;
         // Only reuse shifted offsets for a leading blank-line change.
         // More general movement can alter binding, magic comments or __LINE__.
         let mut offset = 0;
-        if file.ends_with(".rb")
+        if sidecar.is_some()
+            && file.ends_with(".rb")
             && !file.starts_with("test/")
             && !file.starts_with("spec/")
             && !file.starts_with("config/")
@@ -250,8 +278,10 @@ impl Cache {
             line.clear();
         }
 
-        let scoped =
-            o.pr.is_some() || !o.mutate.is_empty() || std::env::var_os("RMT_EDITOR_IDS").is_some();
+        let scoped = o.partition.is_some()
+            || o.pr.is_some()
+            || !o.mutate.is_empty()
+            || std::env::var_os("RMT_EDITOR_IDS").is_some();
         let project_report = scoped.then(|| o.output.join("project.json"));
         if let Some(output) = &project_report {
             ensure!(

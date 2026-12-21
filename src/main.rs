@@ -6,6 +6,7 @@ mod process;
 mod project;
 mod report;
 mod server;
+mod shard;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +21,9 @@ fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {
     let mut result = json!({"schemaVersion":"2.0","thresholds":{"high":o.high,"low":o.low},
         "framework":{"name":"ruby-mutation-testing","version":env!("CARGO_PKG_VERSION")},
         "config":{"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"ignoredCoverage":o.ignored_coverage,"pr":o.pr,"diffScope":o.diff_scope},"files":{},"testFiles":{}});
+    if let Some(partition) = &o.partition {
+        result["config"]["shard"] = json!(partition);
+    }
     for site in sites {
         let file = &mut result["files"][site.path.as_ref()];
         if file.is_null() {
@@ -76,7 +80,7 @@ async fn execute() -> Result<bool> {
     }
     if action == "help" || args.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "ruby-mutation-testing [init|discover|run|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
+            "ruby-mutation-testing [init|discover|run|merge REPORT...|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
         );
         Options::command().print_long_help()?;
         return Ok(true);
@@ -92,10 +96,21 @@ async fn execute() -> Result<bool> {
             workspace::recover()?;
             return Ok(true);
         }
-        "run" | "discover" | "init" => {}
+        "run" | "discover" | "init" | "merge" => {}
         _ => bail!("Unknown subcommand {action}"),
     }
     let mut o = Options::parse_options(args)?;
+    if action == "merge" {
+        ensure!(
+            o.shard.is_none() && o.ids_file.is_none() && !o.dry_run_only,
+            "merge requires completed reports, not a new selection"
+        );
+        return shard::merge(&o);
+    }
+    ensure!(
+        o.inputs.is_empty(),
+        "Unexpected arguments. Only merge accepts report paths"
+    );
     if action == "init" {
         let mut config = json!({"version":1,"coverage":"per-test","reporters":["clear-text","progress","html","json"]});
         if let Some(r) = o.runner {
@@ -116,7 +131,14 @@ async fn execute() -> Result<bool> {
         !Path::new(".ruby-mutation-recovery.json").exists(),
         "Unrestored edits found. Run ruby-mutation-testing recover first."
     );
-    let project = project::discover(&mut o)?;
+    let mut project = project::discover(&mut o)?;
+    if o.shard.is_some() || o.ids_file.is_some() {
+        ensure!(
+            action == "discover" || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
+            "No matching mutations. Check --mutate or use --allow-empty"
+        );
+        shard::select(&mut o, &mut project)?;
+    }
     if action == "discover" {
         let mut result = document(&o, &project.sites, &[]);
         result["testPaths"] = json!(project.tests);

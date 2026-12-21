@@ -1,0 +1,272 @@
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+const SOURCE: &str = "lib/age.rb";
+const REPORT: &str = "reports/mutation/mutation.json";
+const JOURNAL: &str = ".ruby-mutation-recovery.json";
+const CODE: &str = "def adult?(enabled, age)\n  enabled && age >= 18\nend\n";
+const MINI: &str = r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_adult = assert adult?(true, 18)
+end
+"#;
+const SPEC: &str = r#"require "age"
+RSpec.describe "adult?" do
+  it("checks the boundary") { expect(adult?(true, 18)).to be(true) }
+end
+"#;
+
+fn project(source: &str, file: &str, tests: &str) -> Result<TempDir> {
+    let dir = tempfile::tempdir()?;
+    for path in [SOURCE, file] {
+        fs::create_dir_all(dir.path().join(path).parent().unwrap())?;
+    }
+    fs::write(dir.path().join(SOURCE), source)?;
+    fs::write(dir.path().join(file), tests)?;
+    Ok(dir)
+}
+
+fn command(root: &Path, program: &str) -> Result<Command> {
+    // Resolve any Ruby version manager before moving outside the repository.
+    let ruby = Command::new("ruby")
+        .args(["-rrbconfig", "-e", "print File.dirname(RbConfig.ruby)"])
+        .output()?;
+    ensure!(ruby.status.success(), "Ruby 4 is required");
+    let mut cmd = Command::new(program);
+    cmd.current_dir(root)
+        .env(
+            "PATH",
+            format!("{}:{}", String::from_utf8(ruby.stdout)?, env::var("PATH")?),
+        )
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("RUBYOPT")
+        .env_remove("BUNDLE_GEMFILE")
+        .env_remove("RMT_EDITOR_IDS")
+        .env_remove("RMT_LIB")
+        .env_remove("RMT_DATABASE_URL");
+    Ok(cmd)
+}
+
+fn cli(root: &Path) -> Result<Command> {
+    command(root, env!("CARGO_BIN_EXE_ruby-mutation-testing"))
+}
+
+fn run(root: &Path, args: &[&str]) -> Result<Output> {
+    let output = cli(root)?.args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+fn rejects(root: &Path, args: &[&str], message: &str) -> Result<()> {
+    let output = cli(root)?.args(args).output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2) && stderr.contains(message),
+        "{args:?}: {stderr}"
+    );
+    Ok(())
+}
+
+fn mutants(root: &Path, args: &[&str]) -> Result<Vec<Value>> {
+    run(
+        root,
+        &[
+            &["run", "--reporters", "json", "--concurrency", "1"][..],
+            args,
+        ]
+        .concat(),
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    Ok(report["files"][SOURCE]["mutants"]
+        .as_array()
+        .context("Missing mutants")?
+        .clone())
+}
+
+#[test]
+fn both_runners_distinguish_kills_survivors_and_short_circuits() -> Result<()> {
+    for (file, tests) in [("test/age_test.rb", MINI), ("spec/age_spec.rb", SPEC)] {
+        let dir = project(CODE, file, tests)?;
+        let root = dir.path();
+        let cases = [
+            (tests.to_owned(), "Killed"),
+            (tests.replace("true, 18", "true, 19"), "Survived"),
+            (
+                tests
+                    .replace("true, 18", "false, 18")
+                    .replace("assert adult?", "refute adult?")
+                    .replace("be(true)", "be(false)"),
+                "NoCoverage",
+            ),
+        ];
+        for (source, expected) in cases {
+            fs::write(root.join(file), source)?;
+            let records = mutants(root, &[])?;
+            let boundary = records
+                .iter()
+                .find(|m| m["replacement"] == ">")
+                .context("Missing comparison")?;
+            assert_eq!(boundary["status"], expected, "{file}: {boundary}");
+            assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
+        }
+        fs::remove_file(root.join(REPORT))?;
+        fs::write(root.join(file), tests.replace("true, 18", "true, 17"))?;
+        rejects(root, &["run", "--reporters", "json"], "Original test")?;
+        assert!(!root.join(REPORT).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn static_policy_and_invalid_input_are_explicit() -> Result<()> {
+    let dir = project(
+        "ADULT = true\n",
+        "test/age_test.rb",
+        &MINI.replace("adult?(true, 18)", "ADULT"),
+    )?;
+    let root = dir.path();
+    rejects(root, &["run"], "--static")?;
+    let ignored = mutants(root, &["--static", "ignore"])?;
+    assert!(!ignored.is_empty() && ignored.iter().all(|m| m["status"] == "Ignored"));
+    assert!(
+        mutants(root, &["--static", "run"])?
+            .iter()
+            .any(|m| m["status"] == "Killed")
+    );
+    rejects(root, &["run", "--concurrency", "0"], "invalid worker count")?;
+    fs::write(root.join("coverage.json"), "{")?;
+    rejects(
+        root,
+        &["run", "--static", "run", "--coverage-file", "coverage.json"],
+        "Invalid SimpleCov",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn incremental_run_reuses_exact_results_and_invalidates_edited_tests() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    let first = mutants(root, &["--incremental"])?;
+    let cached = mutants(root, &["--incremental"])?;
+    assert!(!first.is_empty() && cached.len() == first.len());
+    for (a, b) in first.iter().zip(&cached) {
+        assert_eq!(a["id"], b["id"]);
+        assert_eq!(a["status"], b["status"]);
+        assert_eq!(b["reused"], true, "{b}");
+    }
+    fs::write(
+        root.join("test/age_test.rb"),
+        MINI.replace("true, 18", "true, 19"),
+    )?;
+    let changed = mutants(root, &["--incremental"])?;
+    assert!(changed.iter().all(|m| m["reused"] != true));
+    assert!(
+        changed
+            .iter()
+            .any(|m| m["replacement"] == ">" && m["status"] == "Survived")
+    );
+    Ok(())
+}
+
+#[test]
+fn pr_selects_only_changed_lines_from_merge_base() -> Result<()> {
+    let source = format!("{CODE}\ndef unrelated = true\n");
+    let dir = project(&source, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    let git = |args: &[&str]| -> Result<()> {
+        let out = command(root, "git")?
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "test: define age boundary"])?;
+    fs::write(root.join(SOURCE), source.replace("18", "19"))?;
+    git(&["commit", "-qam", "feat: raise age boundary"])?;
+    let result = run(root, &["discover", "--pr", "HEAD^"])?;
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    let sites = report["files"][SOURCE]["mutants"]
+        .as_array()
+        .context("Expected PR edits")?;
+    assert!(!sites.is_empty() && sites.iter().all(|m| m["location"]["start"]["line"] == 2));
+    fs::write(root.join(SOURCE), source)?;
+    rejects(root, &["discover", "--pr", "HEAD^"], "clean tracked")?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -> Result<()> {
+    let tests = MINI.replace(
+        "require \"age\"",
+        "require \"age\"\nif ENV['RMT_ACTIVE']; File.write('started', '1'); sleep 15; end",
+    );
+    let dir = project(CODE, "test/age_test.rb", &tests)?;
+    let root = dir.path();
+    let mut child = cli(root)?
+        .args([
+            "run",
+            "--in-place",
+            "--coverage",
+            "off",
+            "--timeout-ms",
+            "20000",
+        ])
+        .stdout(Stdio::null())
+        .spawn()?;
+    let start = Instant::now();
+    while !root.join("started").exists() {
+        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("In-place mutation never started");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let journal = fs::read(root.join(JOURNAL))?;
+    let changed = fs::read_to_string(root.join(SOURCE))?;
+    // SAFETY: this PID is our own unreaped CLI child, not the Ruby process group.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(!child.wait()?.success());
+    assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
+    assert!(!root.join(JOURNAL).exists());
+
+    fs::write(root.join(JOURNAL), journal)?;
+    fs::write(root.join(SOURCE), "# user edit\n")?;
+    rejects(root, &["recover"], "preserving both")?;
+    assert_eq!(fs::read_to_string(root.join(SOURCE))?, "# user edit\n");
+    fs::write(root.join(SOURCE), changed)?;
+    run(root, &["recover"])?;
+    assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
+    assert!(!root.join(JOURNAL).exists());
+    Ok(())
+}

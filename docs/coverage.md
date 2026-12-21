@@ -28,3 +28,7 @@ Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists 
 ## Selection semantics
 
 The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.
+
+## Linux preload workers
+
+The CLI starts each preloader in a private process group as a Linux child subreaper. It needs access to its own `/proc/self/task/<pid>/children`. Applications with pre-existing child processes or unexpected background threads use fresh processes in automatic mode. After each job, the worker terminates and waits for any descendants left behind before accepting the next mutation. The supervisor kills the entire worker process group on timeout or cancellation. Keep spawned processes in the worker group so cancellation reaches them.

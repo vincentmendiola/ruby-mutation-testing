@@ -180,6 +180,20 @@ impl Worker {
             .arg(lib_dir().join("runner.rb"))
             .arg(path);
         if request["preload"] == true {
+            // Orphaned job descendants must become waitable by the Ruby parent.
+            // Keep them in the same group for timeout and cancellation cleanup.
+            #[cfg(target_os = "linux")]
+            // SAFETY: this child-only hook invokes a single Linux syscall before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1usize, 0usize, 0usize, 0usize)
+                        != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             cmd.stdin(Stdio::piped());
         } else if let Some(active) = request["active"].as_str().filter(|s| !s.is_empty()) {
             cmd.env("RMT_ACTIVE", active);
@@ -399,6 +413,42 @@ mod tests {
         assert!(response.error.is_none(), "{response:?}");
         assert_eq!(response.tests[0].status, "failed");
         assert_eq!(fs::read_to_string(dir.path().join("runs"))?, "2");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn preloader_reaps_descendants_before_next_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("job_test.rb"),
+            r#"
+            require "minitest/autorun"
+            class JobTest < Minitest::Test
+              def test_job
+                if ENV.fetch("RMT_ACTIVE") == "spawn"
+                  pid = Process.spawn("sleep", "20")
+                  File.write("descendant", pid)
+                  assert pid.positive?
+                else
+                  pid = Integer(File.read("descendant"))
+                  assert_raises(Errno::ESRCH) { Process.kill(0, pid) }
+                end
+              end
+            end
+        "#,
+        )?;
+        let options = Options::try_parse_from(["run", "--runner", "minitest", "--retries", "0"])?;
+        let mut worker = Worker::new(&options, dir.path(), 1)?;
+        worker.preload(json!({"files":["job_test.rb"]})).await?;
+        for active in ["spawn", "verify"] {
+            let response = worker.run(json!({"active":active}), None, 5000).await?;
+            assert!(
+                !response.timeout && response.error.is_none(),
+                "{response:?}"
+            );
+            assert_eq!(response.tests[0].status, "passed", "{response:?}");
+        }
         Ok(())
     }
 

@@ -38,8 +38,77 @@ module RubyMutationTesting
     def finish(*) = nil
   end
 
+  # The Rust supervisor starts this process as a Linux child subreaper.
+  module Preloader
+    private
+
+    def preload
+      raise "Preloading requires Linux" unless RUBY_PLATFORM.include?("linux")
+      raise "Generate coverage in a fresh process" if @request["coverage_dir"]
+
+      ENV.delete("RMT_ACTIVE")
+      require File.expand_path("config/environment") if @request["rails"]
+      ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
+      raise "Unsafe preload: background threads present" unless fork_safe?
+      raise "Unsafe preload: application spawned children" unless child_pids.empty?
+
+      File.write("#{@output}.ready", "")
+      $stdin.each_line { |line| run_child(JSON.parse(line)) }
+    end
+
+    # Rails discards pools after fork and marks its own reaper safe.
+    def fork_safe?
+      Thread.list.all? do |thread|
+        thread == Thread.current || (thread.name == "AR Pool Reaper" && thread.thread_variable_get(:fork_safe))
+      end
+    end
+
+    def child_pids
+      File.read("/proc/self/task/#{Process.pid}/children").split.map { Integer(it) }
+    end
+
+    # Linux reparents each orphan to this worker. Repeat after each generation
+    # until wait confirms no children remain, even if a /proc snapshot raced exit.
+    def reap_descendants
+      loop do
+        next if Process.wait(-1, Process::WNOHANG)
+
+        child_pids.each do |pid|
+          Process.kill("KILL", pid)
+          Process.wait(pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          next
+        end
+      end
+    rescue Errno::ECHILD
+      nil
+    end
+
+    def run_child(job)
+      output = job.fetch("output")
+      pid = fork do
+        $stdin.reopen(File::NULL)
+        ENV["RMT_ACTIVE"] = job.fetch("active")
+        @request.merge!(job)
+        @output = output
+        execute
+      rescue StandardError, ScriptError => e
+        write(error: e.full_message)
+        exit 1
+      end
+      _, status = Process.wait2(pid)
+      reap_descendants
+      if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
+        File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
+      end
+      File.write("#{output}.done", "")
+    end
+  end
+
   # Runs one request, or forks a fresh child for each Linux preload job.
   class Runner
+    include Preloader
+
     def initialize(request)
       @request = request
       @results = []
@@ -165,45 +234,6 @@ module RubyMutationTesting
       require "active_support"
       require "active_support/notifications"
       ActiveSupport::Notifications.subscribe("!connection.active_record", WorkerDatabase.new(url))
-    end
-
-    def preload
-      raise "Preloading requires Linux" unless RUBY_PLATFORM.include?("linux")
-      raise "Generate coverage in a fresh process" if @request["coverage_dir"]
-
-      ENV.delete("RMT_ACTIVE")
-      require File.expand_path("config/environment") if @request["rails"]
-      ActiveRecord::Base.connection_handler.clear_all_connections! if defined?(ActiveRecord::Base)
-      raise "Unsafe preload: background threads present" unless fork_safe?
-
-      File.write("#{@output}.ready", "")
-      $stdin.each_line { |line| run_child(JSON.parse(line)) }
-    end
-
-    # Rails discards pools after fork and marks its own reaper safe.
-    def fork_safe?
-      Thread.list.all? do |thread|
-        thread == Thread.current || (thread.name == "AR Pool Reaper" && thread.thread_variable_get(:fork_safe))
-      end
-    end
-
-    def run_child(job)
-      output = job.fetch("output")
-      pid = fork do
-        $stdin.reopen(File::NULL)
-        ENV["RMT_ACTIVE"] = job.fetch("active")
-        @request.merge!(job)
-        @output = output
-        execute
-      rescue StandardError, ScriptError => e
-        write(error: e.full_message)
-        exit 1
-      end
-      _, status = Process.wait2(pid)
-      if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
-        File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
-      end
-      File.write("#{output}.done", "")
     end
   end
 end

@@ -65,10 +65,14 @@ module RubyMutationTesting
         path&.start_with?(@root) && !path.start_with?("#{@root}vendor/bundle/")
       end
       site = "#{frame.absolute_path.delete_prefix(@root)}:#{frame.lineno}" if frame
-      message = error.message.encode("UTF-8", invalid: :replace, undef: :replace)
-      diagnostic = [site, "#{error.class}: #{message}"].compact.join(": ")
+      diagnostic = [site, error.class.to_s, error.message].compact.map { diagnostic_text(it) }.join(": ")
       @runner.write(error: "RSpec failed outside an example", diagnostic:)
       exit 1
+    end
+
+    def diagnostic_text(text)
+      text.encode("UTF-8", invalid: :replace, undef: :replace)
+          .gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
     end
 
     def example_started(*) = @runner.capture_startup

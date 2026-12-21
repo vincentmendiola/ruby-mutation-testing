@@ -751,6 +751,27 @@ fn rspec_suite_failures_and_private_runner_output() -> Result<()> {
 }
 
 #[test]
+fn rspec_diagnostic_escapes_controls_only_on_the_cli() -> Result<()> {
+    let dir = project(CODE, "spec/age_spec.rb", r#"require_relative "bad\tfile""#)?;
+    fs::write(
+        dir.path().join("spec/bad\tfile.rb"),
+        r#"message = "café\r\n\e[31m\u2028終"
+warn message
+raise ArgumentError, message
+"#,
+    )?;
+    let logs = tempfile::tempdir()?;
+    let path = logs.path().join("runner.log");
+    rejects(
+        dir.path(),
+        &["run", "--runner-log", path.to_str().unwrap()],
+        r#"spec/bad\tfile.rb:3: ArgumentError: café\r\n\e[31m\u2028終"#,
+    )?;
+    assert!(fs::read_to_string(path)?.contains("café\r\n\x1b[31m\u{2028}終"));
+    Ok(())
+}
+
+#[test]
 fn rspec_mutation_suite_failure_stays_out_of_reports() -> Result<()> {
     check_private_suite_failure(r#""private exception \xff""#)?;
     check_private_suite_failure(r#""private exception \xff".b"#)

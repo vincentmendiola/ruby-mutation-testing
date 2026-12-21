@@ -196,4 +196,9 @@ results = {}
                       **scenario(runner, false), **scenario(runner, true), }
   File.write("benchmark.json", JSON.pretty_generate(results))
 end
-abort "Median exceeded two minutes" unless results.values.all? { it[:median] < 120 }
+# Distinguish a measured regression from setup errors and invalid workloads in CI.
+if results.values.any? { it[:median] >= 120 }
+  medians = results.map { |name, result| "#{name} #{result.fetch(:median)}s" }.join(", ")
+  File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |file| file.puts "regression=#{medians}" } if ENV["GITHUB_OUTPUT"]
+  abort "Median reached or exceeded two minutes (#{medians})"
+end

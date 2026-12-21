@@ -3,13 +3,16 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish:
-        description: Leave blank to stage only. To publish, select a release tag and type its full name.
-        required: false
+        description: Select a release tag and enter its full name to publish.
+        required: true
         type: string
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -17,19 +20,13 @@ permissions:
 jobs:
   rust-checks:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [fmt, clippy]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - if: matrix.check == 'fmt'
-        run: cargo +stable fmt --all --check
-      - if: matrix.check == 'clippy'
-        run: cargo +stable clippy --all-targets --locked -- -D warnings
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --all-targets --locked -- -D warnings
 
   ruby-lint:
     runs-on: ubuntu-24.04
@@ -38,12 +35,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          ruby-version: '4.0'
-      - run: gem install --no-document rubocop:1.93.0
-      - run: rubocop --fail-level convention
+          path: ${{ runner.temp }}/ci-gems
+          key: gems-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'script/ci.sh') }}
+      - run: sh script/ci.sh lint
+
+  test:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-gems
+          key: gems-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'script/ci.sh') }}
+      - run: sh script/ci.sh test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && runner.os == 'Linux'
+        with:
+          name: self-mutation-report
+          path: reports/mutation/
 
   package:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'yknx4/ruby-mutation-testing' && startsWith(github.ref, 'refs/tags/v') && inputs.publish == github.ref_name
     strategy:
       fail-fast: false
       matrix:
@@ -96,30 +119,59 @@ jobs:
           path: reports/mutation/
 
   benchmark:
-    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    container:
+      image: ruby:4.0.10-bookworm
+      options: --cpus 4
+    outputs:
+      regression: ${{ steps.measure.outputs.regression }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - run: sh script/ci.sh rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: gem-x86_64-linux-gnu
-          path: pkg
-      - run: docker run --rm --cpus 4 -v "$PWD:/app" -w /app ruby:4.0-bookworm sh script/ci.sh benchmark
+          path: ${{ runner.temp }}/ci-gems
+          key: gems-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'script/ci.sh') }}
+      - id: measure
+        run: sh script/ci.sh benchmark
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: benchmark
           path: benchmark.json
 
+  report-regression:
+    needs: benchmark
+    if: failure() && needs.benchmark.outputs.regression != ''
+    runs-on: ubuntu-24.04
+    concurrency: benchmark-regression
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          MEDIANS: ${{ needs.benchmark.outputs.regression }}
+        run: |
+          issue=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label benchmark --limit 1 --json number --jq '.[0].number // empty')
+          body="The Rails benchmark missed the under-two-minute target at $GITHUB_SHA ($MEDIANS). [Run and results]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --label benchmark --title "Rails benchmark regression on main" --body "$body"
+          fi
+
   publish:
-    needs: [benchmark, dogfood, rust-checks, ruby-lint]
+    needs: [dogfood, rust-checks, ruby-lint]
     if: github.event_name == 'workflow_dispatch' && github.repository == 'yknx4/ruby-mutation-testing' && startsWith(github.ref, 'refs/tags/v') && inputs.publish == github.ref_name
     environment: rubygems.org
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      issues: read
       id-token: write
     steps:
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
@@ -138,6 +190,15 @@ jobs:
             test -f "$package"
             sha256sum --check "$package.sha256"
           done
+      - name: Block publishing while benchmark issues are open
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          issue=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label benchmark --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            echo "::error::Open benchmark issue #$issue blocks publication"
+            exit 1
+          fi
       - uses: rubygems/configure-rubygems-credentials@44354d1a44d128dcb972f40e303d154df1d01577
         with:
           owner: ${{ vars.RUBYGEMS_OWNER }}

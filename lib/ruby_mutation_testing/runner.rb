@@ -56,15 +56,22 @@ module RubyMutationTesting
 
   # Rails can choose a named URL or an explicit database.yml URL over DATABASE_URL.
   # Validate the resolved connection before Active Record creates the pool.
-  WorkerDatabase = Data.define(:urls) do
+  WorkerDatabase = Data.define(:urls, :shared) do
     def start(_name, _id, payload)
       actual = payload.fetch(:config)
-      url = urls.is_a?(Hash) ? named_url(actual) : urls
+      config = named_config(actual) if urls.is_a?(Hash)
+      url = config ? urls.fetch(config.name) : urls
       expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
       endpoint = %i[adapter database host hostaddr port socket service]
-      return if actual.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
+      read_only = shared.include?(config&.name)
+      endpoint << :username if read_only
+      unless actual.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
+        raise "Active Record did not select the worker database. Check database.yml and named database URLs."
+      end
+      return unless read_only
 
-      raise "Active Record did not select the worker database. Check database.yml and named database URLs."
+      require_relative "read_only_database"
+      config.extend(ReadOnlyDatabase)
     end
 
     def finish(*) = nil
@@ -72,10 +79,12 @@ module RubyMutationTesting
     private
 
     # The notification carries the original configuration hash but omits its name.
-    def named_url(actual)
+    def named_config(actual)
       configs = ActiveRecord::Base.configurations.configs_for(env_name: "test", include_hidden: true)
       config = configs.find { it.configuration_hash.equal?(actual) }
-      urls.fetch(config&.name) { raise "Missing worker database template for #{config&.name || "unknown connection"}" }
+      return config if config && urls.key?(config.name)
+
+      raise "Missing worker database template for #{config&.name || "unknown connection"}"
     end
   end
 
@@ -332,7 +341,8 @@ module RubyMutationTesting
       end
       require "active_support"
       require "active_support/notifications"
-      ActiveSupport::Notifications.subscribe("!connection.active_record", WorkerDatabase.new(url))
+      guard = WorkerDatabase.new(url, @request.fetch("shared_read_only", []))
+      ActiveSupport::Notifications.subscribe("!connection.active_record", guard)
     end
   end
 end

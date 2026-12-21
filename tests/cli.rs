@@ -282,3 +282,20 @@ fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -
     assert!(!root.join(JOURNAL).exists());
     Ok(())
 }
+
+#[test]
+fn a_definition_hit_does_not_cover_an_unexecuted_method_body() -> Result<()> {
+    let tests = MINI.replace("assert adult?(true, 18)", "refute adult?(false, 18)");
+    let dir = project(
+        "def adult?(enabled, age) = enabled && age >= 18\n",
+        "test/age_test.rb",
+        &tests,
+    )?;
+    let results = mutants(dir.path(), &["--static", "ignore"])?;
+    let rhs = results
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(rhs["status"], "NoCoverage", "{rhs}");
+    Ok(())
+}

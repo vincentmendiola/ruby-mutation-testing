@@ -152,6 +152,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     };
     let mut all = tests.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
     all.sort();
+    let mut uncertain = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for site in project.sites.iter_mut().filter(|s| s.pending()) {
         let mut ids = all.clone();
@@ -160,7 +161,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         {
             let contexts = keys(c, site)?;
             if contexts.iter().any(|s| s == "<static>") {
-                static_policy(o, site)?;
+                // A method definition and its body can occupy one line. A
+                // load-time line hit alone cannot tell which expression ran.
+                uncertain.insert(site.index);
             } else {
                 ids = c.matching(&contexts, &tests)?;
                 ids.sort();
@@ -240,6 +243,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 );
                 site.record["coveredBy"] = json!([]);
             }
+        }
+    }
+    for index in uncertain {
+        let site = &mut project.sites[index];
+        if site.pending() {
+            static_policy(o, site)?;
+            switch_ids.remove(&index);
         }
     }
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;

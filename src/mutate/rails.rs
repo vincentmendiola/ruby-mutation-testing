@@ -24,13 +24,34 @@ struct Scope<'pr> {
 pub(super) struct Context<'pr> {
     // Limit inference to declarations visible in this file. Do not guess
     // unknown receivers from suffixes or execute an app during discovery.
-    constants: HashMap<&'pr str, Scope<'pr>>,
-    stack: Vec<Scope<'pr>>,
+    constants: HashMap<String, Scope<'pr>>,
+    stack: Vec<(String, Scope<'pr>)>,
 }
 
 impl<'pr> Context<'pr> {
+    fn lookup(&self, name: &str) -> String {
+        if let Some(absolute) = name.strip_prefix("::") {
+            return absolute.to_owned();
+        }
+        let first = name.split("::").next().unwrap();
+        for (owner, _) in self.stack.iter().rev() {
+            if self.constants.contains_key(&format!("{owner}::{first}")) {
+                return format!("{owner}::{name}");
+            }
+        }
+        name.to_owned()
+    }
+
+    fn declaration(&self, name: &str) -> String {
+        match self.stack.last() {
+            Some((owner, _)) if !name.contains("::") => format!("{owner}::{name}"),
+            _ => self.lookup(name),
+        }
+    }
+
     fn resolve(&self, name: &str) -> Scope<'pr> {
-        let name = name.trim_start_matches("::");
+        let key = self.lookup(name);
+        let name = key.as_str();
         if let Some(scope) = self.constants.get(name) {
             return scope.clone();
         }
@@ -51,7 +72,8 @@ impl<'pr> Context<'pr> {
     pub(super) fn enter(&mut self, node: &Node<'pr>, path: &str) {
         if let Some(write) = node.as_constant_write_node() {
             let value = self.resolve(text(&write.value().location()));
-            self.constants.insert(text(&write.name_loc()), value);
+            self.constants
+                .insert(self.declaration(text(&write.name_loc())), value);
             return;
         }
         let (name, body, mut scope) = if let Some(c) = node.as_class_node() {
@@ -67,6 +89,13 @@ impl<'pr> Context<'pr> {
         } else {
             return;
         };
+        let key = self.declaration(text(&name.location()));
+        if let Some(previous) = self.constants.get(&key) {
+            scope.overrides.extend(&previous.overrides);
+            if node.as_class_node().and_then(|c| c.superclass()).is_none() {
+                scope.component = previous.component;
+            }
+        }
         if let Some(stmts) = body.and_then(|n| n.as_statements_node()) {
             for stmt in stmts.body().iter() {
                 if let Some(d) = stmt.as_def_node() {
@@ -106,10 +135,8 @@ impl<'pr> Context<'pr> {
                 }
             }
         }
-        if self.stack.is_empty() {
-            self.constants.insert(text(&name.location()), scope.clone());
-        }
-        self.stack.push(scope);
+        self.constants.insert(key.clone(), scope.clone());
+        self.stack.push((key, scope));
     }
     pub(super) fn leave(&mut self) {
         self.stack.pop();
@@ -118,7 +145,7 @@ impl<'pr> Context<'pr> {
 
 impl Catalog<'_, '_> {
     pub(super) fn rails_call(&mut self, c: &CallNode, name: &str) {
-        let current = self.context.stack.last();
+        let current = self.context.stack.last().map(|(_, scope)| scope);
         let component = current.map_or(Unknown, |s| s.component);
         let model = component == Record;
         let controller = component == Controller;

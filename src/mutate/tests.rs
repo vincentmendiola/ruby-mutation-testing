@@ -532,3 +532,32 @@ fn erb_probe_coordinates_are_compiled_and_line_sensitive() -> Result<()> {
     assert!(instrument_erb(&format!("{src}<%= __LINE__ %>"), &strings).is_err());
     Ok(())
 }
+
+#[test]
+fn rails_aliases_follow_lexical_scope_and_shadowing() -> Result<()> {
+    let src = "module A
+  Model = ApplicationRecord
+  module Inner
+    Model.where(a: 1)
+  end
+end
+module B
+  class Model; end
+  Model.where(b: 2)
+  ::A::Model.where(c: 3)
+end
+Model.where(d: 4)
+class A::Record < ApplicationRecord; end
+module A
+  class Record
+    where(e: 5)
+  end
+end";
+    let calls: Vec<_> = generate("app/models/a.rb", src, true)?
+        .into_iter()
+        .filter(|m| m.operator == "RailsWhere")
+        .map(|m| src[m.start..].lines().next().unwrap())
+        .collect();
+    assert_eq!(calls, ["where(a: 1)", "where(c: 3)", "where(e: 5)"]);
+    Ok(())
+}

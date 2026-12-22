@@ -5039,7 +5039,7 @@ end
 #[test]
 fn rspec_workers_supply_only_the_original_baseline() -> Result<()> {
     let dir = project(
-        "def boot(v)\n  v + 1\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\n",
+        "def boot(v)\n  v + 1 if v.positive?\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\n",
         "spec/one_spec.rb",
         r#"require_relative "setup"
 RSpec.describe "one" do
@@ -5206,6 +5206,9 @@ end"#,
         .as_array()
         .context("missing timings")?;
     let worker_data: Value = serde_json::from_str(read(evidence)?["payload"].as_str().unwrap())?;
+    let branch = &worker_data["workers"][0]["startup"]["branches"][SOURCE][0];
+    assert_eq!(branch["line"], 2);
+    assert_eq!(branch["hits"], 1);
     let recorded = worker_data["workers"]
         .as_array()
         .context("missing workers")?
@@ -5268,7 +5271,11 @@ end"#,
     assert_eq!(imported, outcomes()?);
     invoke(&prepare, "2", "slow", 0, "reuse=local")?;
     invoke(&prepare, "1", "other", 0, "reuse=local reason=exclusions")?;
-    for reason in [
+    for fault in [
+        "missing totals",
+        "wrong column",
+        "zero hits",
+        "excess hits",
         "workers",
         "files",
         "startup",
@@ -5278,7 +5285,16 @@ end"#,
     ] {
         use sha2::{Digest, Sha256};
         let mut altered = worker_data.clone();
-        match reason {
+        let reason = match fault {
+            "missing totals" | "wrong column" | "zero hits" | "excess hits" => "branches",
+            other => other,
+        };
+        let producer = &mut altered["workers"][0];
+        match fault {
+            "missing totals" => producer["branches"] = serde_json::json!({}),
+            "wrong column" => producer["branches"][SOURCE][0]["column"] = 999.into(),
+            "zero hits" => producer["startup"]["branches"][SOURCE][0]["hits"] = 0.into(),
+            "excess hits" => producer["startup"]["branches"][SOURCE][0]["hits"] = 2.into(),
             "workers" => {
                 altered["workers"].as_array_mut().unwrap().pop();
             }

@@ -28,7 +28,7 @@ struct Snapshot {
 struct Entry {
     path: String,
     offset: usize,
-    // A full-suite confirmation has no measured coveredBy. Keep its original
+    // A confirmation can broaden or remove coveredBy. Keep its original
     // candidate list for cache validation only.
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback_candidates: Option<Value>,
@@ -373,7 +373,11 @@ impl Cache {
             }
         }
         if old.fallback_candidates.is_some() {
-            site.record.as_object_mut().unwrap().remove("coveredBy");
+            if let Some(ids) = record.get("coveredBy") {
+                site.record["coveredBy"] = ids.clone();
+            } else {
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+            }
         }
         site.record["reused"] = json!(true);
         Ok(true)
@@ -395,7 +399,7 @@ impl Cache {
                 fallback_candidates: plan
                     .record
                     .get("coveredBy")
-                    .filter(|_| site.record.get("coveredBy").is_none())
+                    .filter(|ids| Some(*ids) != site.record.get("coveredBy"))
                     .cloned(),
                 record: site.record.clone(),
             });
@@ -521,6 +525,21 @@ mod tests {
         cache.finish(&json!({}))?;
         drop(cache);
         assert!(Cache::open(&o, &p)?.reuse(&mut site(&p, 0)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_line_selection_survives_reuse() -> Result<()> {
+        let (_dir, o, p) = fixture()?;
+        let mut cache = Cache::open(&o, &p)?;
+        let mut plan = site(&p, 0)?;
+        let mut result = plan.clone();
+        result.status("Killed", "failed");
+        result.record["coveredBy"] = json!(["a", "b"]);
+        result.record["killedBy"] = json!(["b"]);
+        cache.record(&result, &plan)?;
+        assert!(cache.reuse(&mut plan)?);
+        assert_eq!(plan.record["coveredBy"], result.record["coveredBy"]);
         Ok(())
     }
 

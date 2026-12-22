@@ -1046,6 +1046,57 @@ end
 }
 
 #[test]
+fn shared_line_distrusts_an_import_that_omits_a_switch_hit() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? 42 : nil\nend\ndef enabled?\n  true\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("first") { expect(fee(false)).to be_nil }
+  it("second") { expect(fee(false)).to be_nil }
+  it("checks fee") { expect(fee(true)).to eq(42) if enabled? }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let path = root.join("coverage/coverage.json");
+    let mut map: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    map["contexts"] = serde_json::json!([
+        "spec/fee_spec.rb:3",
+        "spec/fee_spec.rb:4",
+        "spec/fee_spec.rb:5"
+    ]);
+    // The third example is selected by line 5 but is missing from line 2.
+    map["coverage"][SOURCE]["contexts"] = serde_json::json!({"0":"2","1":"2","2":"10"});
+    fs::write(&path, map.to_string())?;
+    let cases = mutants(
+        root,
+        &[
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--static",
+            "ignore",
+        ],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "0")
+        .context("42 to 0")?;
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/fee_spec.rb[1:3]"])
+    );
+    assert!(edit.get("coveredBy").is_none(), "{edit}");
+    assert_eq!(
+        edit["coverageReason"],
+        "Expression reached by a test missing from line coverage"
+    );
+    Ok(())
+}
+
+#[test]
 fn shared_line_keeps_suite_setup_from_an_unselected_spec() -> Result<()> {
     let dir = project(
         "def fee(flag)\n  flag ? 42 + 0 : nil\nend\n",

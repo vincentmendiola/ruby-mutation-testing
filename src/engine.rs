@@ -198,6 +198,7 @@ struct Baseline {
     switched: HashMap<String, String>,
     switch_ids: HashSet<usize>,
     fallbacks: HashSet<usize>,
+    line_candidates: HashMap<usize, Value>,
 }
 
 impl Baseline {
@@ -352,6 +353,8 @@ async fn baseline(
         .map(|t| &t.id)
         .collect();
     let mut fallbacks = HashSet::new();
+    let mut line_candidates = HashMap::new();
+    let mut unscoped = false;
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
@@ -393,7 +396,13 @@ async fn baseline(
                     let mut matched = c.matching(&contexts, &tests)?;
                     matched.retain(|id| !inactive.contains(id));
                     matched.sort();
-                    if per_test && matched.len() > 1 && site.path.ends_with(".rb") && !o.in_place {
+                    // Only instrument shared lines where control flow can skip the edit.
+                    if per_test
+                        && matched.len() > 1
+                        && site.edit.inline_branch
+                        && site.path.ends_with(".rb")
+                        && !o.in_place
+                    {
                         needs_probe.insert(site.index);
                     }
                     ids = Some(matched);
@@ -557,6 +566,8 @@ async fn baseline(
                     site.record["coverageReason"] =
                         json!("Expression reached outside the runner process");
                 }
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+                unscoped = true;
                 switch_ids.remove(&i);
                 needs_probe.remove(&i);
                 continue;
@@ -570,17 +581,25 @@ async fn baseline(
                     && let Some(counts) = probes.get(&i)
                     && counts.keys().all(|id| observed.contains_key(id))
                     && counts.values().sum::<u64>() == total
-                    // A shared line already has a conservative selection. Only
-                    // refine it if the observations agree with those candidates.
-                    && site.record["coveredBy"].as_array().is_none_or(|ids| {
-                        counts.keys().all(|id| {
-                            ids.binary_search_by_key(&Some(id.as_str()), Value::as_str).is_ok()
-                        })
-                    })
                 {
                     let eligible: Vec<_> =
                         counts.keys().filter(|id| !inactive.contains(*id)).collect();
-                    if eligible.is_empty() {
+                    if let Some(ids) = site.record["coveredBy"].as_array() {
+                        if eligible.iter().any(|id| {
+                            ids.binary_search_by_key(&Some(id.as_str()), Value::as_str)
+                                .is_err()
+                        }) {
+                            site.record["coverageReason"] =
+                                json!("Expression reached by a test missing from line coverage");
+                            site.record.as_object_mut().unwrap().remove("coveredBy");
+                            unscoped = true;
+                            continue;
+                        }
+                        if eligible.is_empty() || eligible.len() == ids.len() {
+                            continue;
+                        }
+                        line_candidates.insert(i, site.record["coveredBy"].take());
+                    } else if eligible.is_empty() {
                         site.status("NoCoverage", "Only skipped tests reached this expression");
                     }
                     site.record["coveredBy"] = json!(eligible);
@@ -621,13 +640,14 @@ async fn baseline(
             switch_ids.remove(&index);
         }
     }
-    // Boot-time values may affect tests outside the imported selection.
+    // Boot-time values or conflicting probes may affect tests outside the imported selection.
     // Verify the full suite on the original sources.
     if narrowed
-        && project
-            .sites
-            .iter()
-            .any(|s| s.pending() && s.edit.static_site)
+        && (unscoped
+            || project
+                .sites
+                .iter()
+                .any(|s| s.pending() && s.edit.static_site))
     {
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;
@@ -636,7 +656,11 @@ async fn baseline(
         let start = Instant::now();
         tests = original(
             full.baseline(
-                "original full suite rerun (startup mutation)",
+                if unscoped {
+                    "original full suite rerun (unscoped expression)"
+                } else {
+                    "original full suite rerun (startup mutation)"
+                },
                 "rerun",
                 json!({"files":files,"bail":false}),
                 None,
@@ -675,6 +699,7 @@ async fn baseline(
         switched,
         switch_ids,
         fallbacks,
+        line_candidates,
     })
 }
 
@@ -825,6 +850,27 @@ async fn execute(
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
         let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        let candidates = base.line_candidates.get(&site.index);
+        // Load the same spec files as the line selection, including suite hooks,
+        // while filtering execution down to the measured example IDs.
+        if o.runner.as_deref() == Some("rspec")
+            && let Some(ids) = candidates.and_then(Value::as_array)
+        {
+            if ids.len() < eligible_count || eligible_count == base.tests.len() {
+                let paths = ids
+                    .iter()
+                    .map(|id| {
+                        id.as_str()?
+                            .strip_prefix("rspec:")?
+                            .rsplit_once('[')
+                            .map(|(path, _)| path)
+                    })
+                    .collect::<Option<BTreeSet<_>>>()
+                    .context("Invalid RSpec example ID")?;
+                req["files"] = json!(paths);
+            }
+            req["full_suite"] = json!(true);
+        }
         // A file with only skipped examples can still register suite hooks.
         if o.runner.as_deref() == Some("rspec")
             && eligible_count < base.tests.len()
@@ -875,10 +921,14 @@ async fn execute(
         }
         // SimpleCov can attribute before(:context) to the preceding spec. A
         // candidate kill is conclusive, but a survivor needs the full suite.
-        let confirm = base.fallbacks.contains(&site.index)
-            && tests
-                .as_array()
-                .is_some_and(|ids| ids.len() < eligible_count);
+        // A test can assert a value cached by an earlier example without
+        // reaching its expression. Confirm survivors against the original IDs.
+        let confirm = !confirming
+            && (candidates.is_some()
+                || (base.fallbacks.contains(&site.index)
+                    && tests
+                        .as_array()
+                        .is_some_and(|ids| ids.len() < eligible_count)));
         if let Some(state) = &o.compact {
             state
                 .lock()
@@ -916,7 +966,11 @@ async fn execute(
         confirming = confirm && site.record["status"] == "Survived";
         if confirming {
             site.status("Pending", "");
-            site.record.as_object_mut().unwrap().remove("coveredBy");
+            if let Some(ids) = candidates {
+                site.record["coveredBy"] = ids.clone();
+            } else {
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+            }
             jobs.push_front(site);
         } else {
             tx.send(site).await?;

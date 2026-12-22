@@ -210,13 +210,14 @@ impl Compact {
         self.print(&phase)
     }
 
-    pub fn heartbeat(&self) -> io::Result<()> {
-        if let Some(base) = &self.baseline {
+    pub fn heartbeat(&mut self) -> io::Result<()> {
+        if let Some(base) = &mut self.baseline {
             let (completed, count, last, eta) = base.snapshot(None);
-            return self.print(&format!(
+            let phase = format!(
                 "baseline {} tests={completed}/{count}{last} eta={eta}",
                 base.label
-            ));
+            );
+            return self.print(&phase);
         }
         let phase = if let Some((worker, job)) = self.active.iter().min_by_key(|(_, job)| job.since)
         {

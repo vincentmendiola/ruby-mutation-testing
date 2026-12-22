@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "digest"
-require_relative "runner"
+require_relative "runner" unless defined?(RubyMutationTesting::Runner)
 require_relative "rspec_adapter"
 
 module RubyMutationTesting

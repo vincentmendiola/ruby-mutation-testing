@@ -1,0 +1,45 @@
+# frozen_string_literal: true
+
+require "json"
+require "open3"
+require "tmpdir"
+
+RUNNER = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
+
+def run(**request)
+  File.write("request.json", JSON.generate(runner: "rspec", output: "result.json", **request))
+  log, status = Open3.capture2e(RbConfig.ruby, RUNNER, "request.json")
+  result = JSON.parse(File.read("result.json"))
+  raise "#{log} #{result}" unless status.success? && !result["error"]
+
+  result.fetch("tests").map { |test| test.values_at("id", "status") }
+end
+
+Dir.mktmpdir do |dir|
+  Dir.chdir(dir) do
+    File.write("focus_spec.rb", <<~RUBY)
+      RSpec.configure do |config|
+        config.filter_run_including :focus
+        config.run_all_when_everything_filtered = true
+        config.fail_if_no_examples = true
+      end
+      RSpec.describe "focus" do
+        it("excluded", :focus, :slow) { raise }
+        it("unselected") { raise }
+      end
+    RUBY
+    results = run(files: ["focus_spec.rb"], exclude_tag: ["slow"])
+    raise results.inspect unless results == [["rspec:focus_spec.rb[1:1]", "excluded"]]
+
+    File.write("hooks_spec.rb", <<~RUBY)
+      RSpec.configure { |config| config.before(:suite) { ENV["LOADED"] = "yes" } }
+      RSpec.describe("hooks") { it("excluded", :slow) { raise } }
+    RUBY
+    File.write("case_spec.rb", <<~RUBY)
+      RSpec.describe("case") { it("runs") { raise unless ENV["LOADED"] == "yes" } }
+    RUBY
+    id = "rspec:case_spec.rb[1:1]"
+    results = run(files: %w[case_spec.rb hooks_spec.rb], tests: [id], full_suite: true, exclude_tag: ["slow"])
+    raise results.inspect unless results == [[id, "passed"]]
+  end
+end

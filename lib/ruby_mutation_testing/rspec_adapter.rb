@@ -32,19 +32,25 @@ module RubyMutationTesting
       @root = "#{Dir.pwd}/"
     end
 
-    # Scoped IDs take precedence over ordinary RSpec exclusion filters. Apply
-    # our exclusions *after* RSpec selects its examples, before any group hooks.
-    def exclude(ids, tags)
-      return if ids.empty? && tags.empty?
+    # RSpec resolves run_all_when_everything_filtered in announce_filters.
+    # Narrow its final selection before counting examples or running group hooks.
+    def filter(ids, tags, only)
+      return if !only && (ids + tags).empty?
 
       @excluded = {}
-      excluded = @excluded
       tags = tags.map(&:to_sym)
-      RSpec.configuration.filter_manager.define_singleton_method(:prune) do |examples|
-        super(examples).reject do |example|
-          id = "rspec:#{example.id.delete_prefix("./")}"
-          excluded[id] = example if ids.include?(id) || tags.any? { example.metadata[it] }
-        end
+      reject_examples do |example|
+        id = "rspec:#{example.id.delete_prefix("./")}"
+        next true if only && !only.include?(id)
+
+        @excluded[id] = example if ids.include?(id) || tags.any? { example.metadata[it] }
+      end
+    end
+
+    def reject_examples(&)
+      RSpec.world.define_singleton_method(:announce_filters) do
+        super()
+        filtered_examples.each_value { |examples| examples.reject!(&) }
       end
     end
 

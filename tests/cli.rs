@@ -1527,16 +1527,24 @@ fn runner_log_rejects_aliased_outputs() -> Result<()> {
 
 #[test]
 fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
-    for (file, suite, expected) in [
+    for (file, suite, expected, reporters) in [
         (
             "spec/age_spec.rb",
             "RSpec.describe 'secret' do\n it('secret') { puts 'private'; sleep 30 }\nend",
             "selected=2 completed=1 last=rspec:spec/age_spec.rb[1:1]",
+            "json",
         ),
         (
             "test/age_test.rb",
             "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
             "completed=0 last=minitest:test/age_test.rb:3",
+            "progress,json",
+        ),
+        (
+            "test/age_test.rb",
+            "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
+            "completed=0 last=minitest:test/age_test.rb:3",
+            "progress-compact,json",
         ),
     ] {
         let dir = project(CODE, file, suite)?;
@@ -1558,11 +1566,9 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
                 "--baseline-timeout",
                 "2",
                 "--reporters",
-                if file.starts_with("spec") {
-                    "json"
-                } else {
-                    "progress,json"
-                },
+                reporters,
+                "--progress-interval",
+                "1",
             ])
             .args(if file.starts_with("spec") {
                 &["--log-level", "trace"][..]
@@ -1572,6 +1578,14 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
             .output()?;
         let stderr = String::from_utf8(output.stderr)?;
         assert_eq!(output.status.code(), Some(2), "{stderr}");
+        if reporters.starts_with("progress-compact") {
+            ensure!(
+                stderr.contains("shard 1/1 phase=baseline original full suite files=1 tests=")
+                    && stderr.contains("phase=summary outcome=failed")
+                    && !stderr.contains("files=1 started"),
+                "{stderr}"
+            );
+        }
         assert!(
             stderr.contains(&format!(
                 "shard 1/1 baseline original full suite files={files} timed out elapsed="
@@ -1818,12 +1832,15 @@ end"#
             "--checker",
             "grep -Fq 'age >= 18' lib/age.rb || { echo mutation; exit 1; }",
             "--reporters",
-            "json",
+            "progress-compact,json",
         ])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.code() == Some(2)
+            && stderr.contains("phase=failure status=CompileError current=lib/age.rb:")
+            && stderr.contains("phase=failure status=RuntimeError current=lib/age.rb:")
+            && stderr.contains("phase=summary outcome=failed")
             && stderr.contains("RuntimeError: private setup failure")
             && stderr.contains("No valid mutations"),
         "{stderr}"
@@ -2429,7 +2446,10 @@ fn ignored_coverage_rechecks_survivors_when_rspec_attributes_setup_to_the_previo
         root.join("spec/b_spec.rb"),
         r#"require "age"
 RSpec.describe "age" do
-  before(:context) { @age = age(3) }
+  before(:context) do
+    @age = age(3)
+    sleep 1.3 if @age == 2
+  end
   it("computes age") { expect(@age).to eq(4) }
 end
 "#,
@@ -2445,8 +2465,37 @@ end
         "fallback",
         "--incremental",
     ];
-    let first = mutants(root, &args)?;
-    assert!(first.iter().all(|m| m.get("reused").is_none()));
+    let output = run(
+        root,
+        &[
+            &[
+                "run",
+                "--concurrency",
+                "1",
+                "--reporters",
+                "progress-compact,json",
+                "--progress-interval",
+                "1",
+            ][..],
+            &args,
+        ]
+        .concat(),
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    ensure!(
+        log.lines().any(|line| line.contains("phase=mutation")
+            && line.contains("current=lib/age.rb:3")
+            && line.contains("confirmation=full-suite")),
+        "{log}"
+    );
+    let first: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert!(
+        first["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("reused").is_none())
+    );
     let cases = mutants(root, &args)?;
     assert!(
         cases

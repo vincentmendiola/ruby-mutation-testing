@@ -138,6 +138,12 @@ pub struct Options {
         default_value = "clear-text,progress,html"
     )]
     pub reporters: Vec<String>,
+    /// Seconds between progress-compact heartbeats
+    #[arg(long, default_value = "60", value_name = "SECONDS")]
+    pub progress_interval: std::num::NonZeroU32,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub compact: Option<std::sync::Arc<std::sync::Mutex<crate::report::Compact>>>,
     #[arg(long)]
     pub json_file: Option<PathBuf>,
     #[arg(long)]
@@ -442,6 +448,7 @@ impl Options {
                     name.as_str(),
                     "progress"
                         | "progress-append-only"
+                        | "progress-compact"
                         | "clear-text"
                         | "dots"
                         | "html"
@@ -451,6 +458,14 @@ impl Options {
                 ),
                 "unknown reporter {name}"
             );
+        }
+        if o.reporter("progress-compact") {
+            if !o.verbose && o.log_level == Level::Info {
+                o.log_level = Level::Warn;
+            }
+            o.reporters.retain(|name| {
+                !matches!(name.as_str(), "progress" | "progress-append-only" | "dots")
+            });
         }
         o.plugin.append(&mut o.append_plugin);
         let workers = o.workers()?;
@@ -503,7 +518,14 @@ impl Options {
     pub fn log(&self, level: Level, message: &str) -> Result<()> {
         use std::io::Write;
         if self.log_level >= level && !self.quiet && (level != Level::Warn || !self.no_warnings) {
-            crate::stderr_line(message.to_owned())?;
+            if self.compact.is_some() {
+                crate::stderr_line(format!(
+                    "shard {} {message}",
+                    self.shard.as_deref().unwrap_or("1/1")
+                ))?;
+            } else {
+                crate::stderr_line(message.to_owned())?;
+            }
         }
         if let Some(path) = &self.log_file
             && self.file_log_level >= level

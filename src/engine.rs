@@ -608,6 +608,7 @@ async fn execute(
     let mut installed = HashMap::new();
     let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
     let mut jobs = VecDeque::from(jobs);
+    let mut confirming = false;
     while let Some(mut site) = jobs.pop_front() {
         let tests = if site.edit.static_site {
             &all_tests
@@ -625,6 +626,12 @@ async fn execute(
                         ws.edit(path, &original, code)?;
                         installed.insert(path, original);
                     }
+                }
+                if let Some(state) = &o.compact {
+                    state
+                        .lock()
+                        .unwrap()
+                        .begin(id, &site, "preload", confirming);
                 }
                 match worker.preload(json!({"files":base.files})).await {
                     Ok(()) => {
@@ -651,6 +658,12 @@ async fn execute(
             && tests
                 .as_array()
                 .is_some_and(|ids| ids.len() < base.tests.len());
+        if let Some(state) = &o.compact {
+            state
+                .lock()
+                .unwrap()
+                .begin(id, &site, "mutation", confirming);
+        }
         if can_preload && loaded {
             let r = worker.run(req, None, base.timeout_ms).await?;
             if r.timeout || r.error.is_some() {
@@ -667,7 +680,11 @@ async fn execute(
             }
             fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
         }
-        if confirm && site.record["status"] == "Survived" {
+        if let Some(state) = &o.compact {
+            state.lock().unwrap().end(id);
+        }
+        confirming = confirm && site.record["status"] == "Survived";
+        if confirming {
             site.status("Pending", "");
             site.record.as_object_mut().unwrap().remove("coveredBy");
             jobs.push_front(site);
@@ -697,7 +714,31 @@ fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(o: Options, mut project: Project) -> Result<bool> {
+pub async fn run(mut o: Options, project: Project) -> Result<bool> {
+    if o.quiet || !o.reporter("progress-compact") {
+        return run_inner(o, project).await;
+    }
+    let state = Arc::new(std::sync::Mutex::new(report::Compact::new(
+        &o,
+        project.sites.len(),
+    )));
+    o.compact = Some(state.clone());
+    let interval = std::time::Duration::from_secs(o.progress_interval.get().into());
+    let run = run_inner(o, project);
+    tokio::pin!(run);
+    loop {
+        tokio::select! {
+            result = &mut run => {
+                let outcome = if matches!(result, Ok(true)) { "passed" } else { "failed" };
+                state.lock().unwrap().print(&format!("summary outcome={outcome}"))?;
+                return result;
+            }
+            _ = tokio::time::sleep(interval) => state.lock().unwrap().heartbeat()?,
+        }
+    }
+}
+
+async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
     ensure!(
         o.partition.is_some() || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
         "No matching mutations. Check --mutate or use --allow-empty"

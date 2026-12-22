@@ -126,6 +126,18 @@ impl Compact {
         self.active.remove(&id);
     }
 
+    pub fn failed(&mut self, id: usize) -> io::Result<()> {
+        let mut phase = format!("failure worker={id}");
+        if let Some(job) = self.active.remove(&id) {
+            phase.push_str(&format!(
+                " current={}:{}",
+                job.file.escape_default(),
+                job.line
+            ));
+        }
+        self.print(&phase)
+    }
+
     pub fn heartbeat(&self) -> io::Result<()> {
         if let Some(base) = &self.baseline {
             let (completed, count, last) = base.snapshot(None);

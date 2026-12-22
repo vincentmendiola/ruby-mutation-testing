@@ -813,14 +813,26 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
     let (tx, mut rx) = mpsc::channel(count.max(1));
     let mut workers = JoinSet::new();
     for (n, bucket) in buckets.into_iter().enumerate() {
-        workers.spawn(execute(
+        let id = n + 1;
+        let task = execute(
             o.clone(),
             base.clone(),
             files.clone(),
-            n + 1,
+            id,
             bucket,
             tx.clone(),
-        ));
+        );
+        let compact = o.compact.clone();
+        workers.spawn(async move {
+            let result = task.await;
+            // The receiver drains sibling workers before join errors surface.
+            if result.is_err()
+                && let Some(state) = compact
+            {
+                state.lock().unwrap().failed(id)?;
+            }
+            result
+        });
     }
     drop(tx);
     while let Some(site) = rx.recv().await {

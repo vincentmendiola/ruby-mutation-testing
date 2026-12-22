@@ -1931,6 +1931,50 @@ fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache()
 }
 
 #[test]
+fn compact_progress_drops_failed_workers_while_siblings_finish() -> Result<()> {
+    let dir = project(
+        "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",
+        "test/age_test.rb",
+        MINI,
+    )?;
+    let output = cli(dir.path())?
+        .env_remove("DATABASE_URL")
+        .args([
+            "run",
+            "--concurrency",
+            "2",
+            "--coverage",
+            "off",
+            "--mutate",
+            "lib/age.rb:3",
+            "--exclude",
+            "MethodBody,ConditionalExpression",
+            "--checker",
+            r#"case "$RMT_WORKER" in 1) exit 2 ;; 2) sleep 1.5 ;; esac"#,
+            "--reporters",
+            "progress-compact",
+            "--progress-interval",
+            "1",
+        ])
+        .output()?;
+    let log = String::from_utf8(output.stderr)?;
+    ensure!(
+        output.status.code() == Some(2) && log.contains("Project checker failed"),
+        "{log}"
+    );
+    let (_, remaining) = log
+        .split_once("phase=failure worker=1 current=lib/age.rb:3")
+        .with_context(|| log.clone())?;
+    ensure!(
+        remaining.contains("phase=mutation worker=2")
+            && !remaining.contains("phase=mutation worker=1")
+            && remaining.contains("phase=summary outcome=failed"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
 fn verbose_counts_mutations_by_execution_mode() -> Result<()> {
     let dir = project(
         "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",

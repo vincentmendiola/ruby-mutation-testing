@@ -393,6 +393,9 @@ async fn baseline(
                     let mut matched = c.matching(&contexts, &tests)?;
                     matched.retain(|id| !inactive.contains(id));
                     matched.sort();
+                    if per_test && matched.len() > 1 && site.path.ends_with(".rb") && !o.in_place {
+                        needs_probe.insert(site.index);
+                    }
                     ids = Some(matched);
                 }
             }
@@ -459,7 +462,7 @@ async fn baseline(
         let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
-        // Count switches without reliable line evidence only in the disabled
+        // Count switches with missing or broad line evidence only in the disabled
         // baseline. Keep the actual preloader source free of tracing calls.
         let disabled = if placed.iter().any(|id| needs_probe.contains(id)) {
             request["track_probes"] = json!(per_test);
@@ -567,6 +570,13 @@ async fn baseline(
                     && let Some(counts) = probes.get(&i)
                     && counts.keys().all(|id| observed.contains_key(id))
                     && counts.values().sum::<u64>() == total
+                    // A shared line already has a conservative selection. Only
+                    // refine it if the observations agree with those candidates.
+                    && site.record["coveredBy"].as_array().is_none_or(|ids| {
+                        counts.keys().all(|id| {
+                            ids.binary_search_by_key(&Some(id.as_str()), Value::as_str).is_ok()
+                        })
+                    })
                 {
                     let eligible: Vec<_> =
                         counts.keys().filter(|id| !inactive.contains(*id)).collect();
@@ -590,6 +600,10 @@ async fn baseline(
     }
     for &i in &needs_probe {
         let site = &mut project.sites[i];
+        // A missing switch leaves the original line selection intact.
+        if site.record.get("coveredBy").is_some() {
+            continue;
+        }
         ensure!(
             !o.in_place && !switch_ids.contains(&i),
             "Cannot verify expression coverage for {}:{} without a branch probe. Use a temporary copy and check instrumentation, or explicitly choose --coverage off.",

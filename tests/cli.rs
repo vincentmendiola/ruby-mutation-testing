@@ -962,6 +962,51 @@ const RECEIPT: &str =
     "def receipt(price)\n  {\n    subtotal: price,\n    total: price + 2,\n  }\nend\n";
 
 #[test]
+fn shared_line_selects_only_the_reached_arm_locally_and_on_import() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? 42 : 17\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  after(:context) { fee(false) }
+  it("other") { expect(fee(false)).to eq(17) }
+  it("target") { expect(fee(true)).to eq(42) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
+        let cases = mutants(
+            root,
+            &[&["--static", "ignore", "--no-bail"][..], extra].concat(),
+        )?;
+        let edit = cases
+            .iter()
+            .find(|m| m["replacement"] == "0" && m["location"]["start"]["column"] == 10)
+            .context("42 to 0")?;
+        assert_eq!(edit["status"], "Killed", "{edit}");
+        assert_eq!(edit["testsCompleted"], 1, "{edit}");
+        assert_eq!(
+            edit["coveredBy"],
+            serde_json::json!(["rspec:spec/fee_spec.rb[1:2]"])
+        );
+        // The other arm also ran outside an example. Keep both candidates.
+        let other = cases
+            .iter()
+            .find(|m| m["replacement"] == "0" && m["location"]["start"]["column"] == 15)
+            .context("17 to 0")?;
+        assert_eq!(other["testsCompleted"], 2, "{other}");
+        assert_eq!(
+            other["coverageReason"],
+            "Could not attribute every expression hit to a test"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn declaration_defaults_select_only_omitted_arguments_locally_and_on_import() -> Result<()> {
     let dir = project(
         "def fee(pos = true, kw: true, unused: true)\n  [pos, kw, unused]\nend\n",

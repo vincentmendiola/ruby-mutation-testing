@@ -521,6 +521,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             {
                 // No parent counter can establish how a child used the code.
                 // A fresh edit also works when a subprocess clears RMT_ACTIVE.
+                if per_test {
+                    site.record["coverageReason"] =
+                        json!("Expression reached outside the runner process");
+                }
                 switch_ids.remove(&i);
                 needs_probe.remove(&i);
                 continue;
@@ -541,6 +545,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                         site.status("NoCoverage", "Only skipped tests reached this expression");
                     }
                     site.record["coveredBy"] = json!(eligible);
+                } else if measured && per_test && total > 0 {
+                    site.record["coverageReason"] =
+                        json!("Could not attribute every expression hit to a test");
                 }
             }
             if hits == Some(0) {

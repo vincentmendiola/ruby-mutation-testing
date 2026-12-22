@@ -5,6 +5,53 @@ require "json"
 require "open3"
 require "tmpdir"
 
+require_relative "../lib/ruby_mutation_testing/runner"
+
+# Pause one start callback at the thread snapshot and start a second example.
+tracker = RubyMutationTesting::ProbeTracker.new
+paused = Queue.new
+resume = Queue.new
+example = Thread.new do
+  starting = TracePoint.new(:c_call) do |event|
+    next unless event.method_id == :list && event.self == Thread
+
+    paused << true
+    resume.pop
+  end
+  starting.enable(target_thread: Thread.current) { tracker.start }
+  RubyMutationTesting.record_probe?(1)
+  tracker.finish("first")
+end
+raise "Missing start snapshot" unless paused.pop(timeout: 5)
+
+tracker.start
+RubyMutationTesting.record_probe?(1)
+resume << true
+example.value
+tracker.finish("second")
+raise tracker.counts.inspect unless tracker.counts.empty?
+
+# Force a live child to visit the same switch and finish during aggregation.
+tracker = RubyMutationTesting::ProbeTracker.new
+tracker.start
+ready = Queue.new
+release = Queue.new
+child = Thread.new do
+  RubyMutationTesting.record_probe?(1)
+  ready << true
+  release.pop
+  RubyMutationTesting.record_probe?(1)
+end
+ready.pop
+merging = TracePoint.new(:c_call) do |event|
+  next unless event.defined_class == Hash && event.method_id == :each && child.alive?
+
+  release << true
+  child.value
+end
+merging.enable(target_thread: Thread.current) { tracker.finish("example") }
+raise tracker.counts.inspect if child.alive? || !tracker.counts.empty?
+
 runner = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
 cases = {
   "minitest" => ["test/age_test.rb", <<~'RUBY_CASE'],

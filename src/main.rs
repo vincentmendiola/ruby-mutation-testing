@@ -187,6 +187,10 @@ fn execute() -> Result<bool> {
     }
     let mut o = Options::parse_options(args)?;
     ensure!(
+        !o.share_instrumentation || o.prepare_baseline.is_some() || o.baseline_file.is_some(),
+        "--share-instrumentation requires --prepare-baseline or --baseline-file"
+    );
+    ensure!(
         o.baseline_resource.is_empty()
             || o.prepare_baseline.is_some()
             || o.baseline_file.is_some() && o.shard.is_some(),
@@ -241,6 +245,9 @@ fn execute() -> Result<bool> {
         "Unrestored edits found. Run ruby-mutation-testing recover first."
     );
     let mut project = project::discover(&mut o)?;
+    // Retain global switch IDs before hash or cost partitioning.
+    let common =
+        (o.share_instrumentation && o.baseline_file.is_some()).then(|| project.sites.clone());
     if o.shard.is_some() || o.ids_file.is_some() || o.prepare_baseline.is_some() {
         ensure!(
             action == "discover" || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
@@ -300,7 +307,7 @@ fn execute() -> Result<bool> {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            result=engine::run(o,project)=>result,
+            result=engine::run(o,project,common)=>result,
             _=tokio::signal::ctrl_c()=>bail!("Interrupted"),
             _=terminate.recv()=>bail!("Terminated"),
         }

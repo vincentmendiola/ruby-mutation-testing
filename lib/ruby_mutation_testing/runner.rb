@@ -361,7 +361,8 @@ module RubyMutationTesting
       prepare_environment
       if (slots = @request["verify_database_slots"])
         require_relative "database_slots"
-        return write(database_slots: DatabaseSlots.plan(slots, @request.fetch("shared_read_only")))
+        endpoints = DatabaseSlots.plan(slots, @request.fetch("shared_read_only"), consumers: @request["consumer_slots"])
+        return write(database_slots: endpoints)
       end
 
       load_runner

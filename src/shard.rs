@@ -15,7 +15,7 @@ use std::{
 pub struct Partition {
     // None denotes arbitrary ID lists. Numbered shards must all be present,
     // even those to which no ID hashes.
-    number: Option<u32>,
+    pub(crate) number: Option<u32>,
     total: Option<u32>,
     inputs: String,
     commit: Option<String>,

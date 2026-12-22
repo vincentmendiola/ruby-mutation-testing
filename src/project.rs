@@ -303,8 +303,11 @@ if ARGV[1] == 'shared'
   require 'digest'
   require 'rbconfig'
   puts
+  versions = %w[simplecov minitest rspec-core rspec-expectations rspec-mocks rails].map do |name|
+    (Gem.loaded_specs[name] || Gem::Specification.find_all_by_name(name).max_by(&:version))&.version.to_s
+  end
   print [RUBY_ENGINE, RUBY_ENGINE_VERSION, RUBY_PLATFORM, RUBY_REVISION, RUBY_PATCHLEVEL,
-         Digest::SHA256.file(RbConfig.ruby).hexdigest].join(' ')
+         Digest::SHA256.file(RbConfig.ruby).hexdigest, *versions].join(' ')
 end"#,
             if rails { "rails" } else { "ruby" },
             if shared { "shared" } else { "local" },

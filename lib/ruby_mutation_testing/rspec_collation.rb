@@ -6,16 +6,18 @@ module RubyMutationTesting
   class RSpecBaseline
     class << self
       def collate(paths, expected:, &)
-        provenance = identity
-        names = command_names(paths, expected)
-        workers = paths.zip(names).map { |path, name| worker(path, provenance.merge(command_name: name)) }
         SimpleCov.collate(paths, &)
         directory = SimpleCov.coverage_path
         baseline = File.join(directory, "rspec-baseline.json")
-        remove_previous_baseline(baseline)
+        manifest_path = File.join(directory, "coverage-manifest.json")
+        remove_previous(baseline)
+        remove_previous(manifest_path)
+        provenance = identity
+        names = command_names(paths, expected)
+        workers = paths.zip(names).map { |path, name| worker(path, provenance.merge(command_name: name)) }
         sha256 = coverage_digest(directory, names, provenance[:commit])
         manifest = coverage_manifest(expected, provenance, sha256)
-        File.binwrite(File.join(directory, "coverage-manifest.json"), manifest)
+        File.binwrite(manifest_path, manifest)
         return unless workers.all?
 
         write(baseline,
@@ -24,7 +26,7 @@ module RubyMutationTesting
 
       private
 
-      def remove_previous_baseline(path)
+      def remove_previous(path)
         File.delete(path)
       rescue Errno::ENOENT
         nil
@@ -47,17 +49,23 @@ module RubyMutationTesting
       end
 
       def worker(path, provenance)
-        envelope = JSON.parse(File.binread(File.join(File.dirname(path), "rspec-baseline.json")))
+        fields = provenance.transform_keys(&:to_s).merge("resultset_sha256" => Digest::SHA256.file(path).hexdigest)
+        receipt = read_payload(File.join(File.dirname(path), "rspec-worker.json"))
+        unless receipt == fields.merge("status" => "passed")
+          raise ArgumentError, "Missing or incompatible RSpec coverage shard receipt"
+        end
+
+        data = read_payload(File.join(File.dirname(path), "rspec-baseline.json"))
+        data if data && data >= fields
+      end
+
+      def read_payload(path)
+        envelope = JSON.parse(File.binread(path))
         return unless envelope.is_a?(Hash) && (payload = envelope["payload"]).is_a?(String)
         return unless Digest::SHA256.hexdigest(payload) == envelope["sha256"]
 
         data = JSON.parse(payload)
-        return unless data.is_a?(Hash)
-
-        fields = provenance.transform_keys(&:to_s).merge("resultset_sha256" => Digest::SHA256.file(path).hexdigest)
-        raise ArgumentError, "Incompatible RSpec coverage shard" unless data.slice(*fields.keys) == fields
-
-        data
+        data if data.is_a?(Hash)
       rescue SystemCallError, JSON::ParserError
         nil
       end

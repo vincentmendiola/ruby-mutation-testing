@@ -30,7 +30,7 @@ module RubyMutationTesting
       return {} unless request["baseline_discovery"]
 
       require_relative "rspec_baseline"
-      { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"]) }
+      { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")) }
     end
 
     def initialize(runner, track_hooks: false)

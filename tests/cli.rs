@@ -1269,6 +1269,69 @@ fn pr_selects_changed_lines_or_files_from_merge_base() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_start(child: &mut std::process::Child, root: &Path) -> Result<()> {
+    let start = Instant::now();
+    while !root.join("started").exists() {
+        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Ruby test never started");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn terminate(child: &mut std::process::Child) -> Result<()> {
+    // SAFETY: this PID is our own unreaped CLI child, not the Ruby process group.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(!child.wait()?.success());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_threads(child: &std::process::Child) -> std::io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    let threads = fs::read_dir(format!("/proc/{}/task", child.id())).map(|tasks| tasks.count());
+    #[cfg(target_os = "macos")]
+    let threads = Command::new("ps")
+        .args(["-M", "-p", &child.id().to_string()])
+        .output()
+        .map(|ps| String::from_utf8_lossy(&ps.stdout).lines().skip(1).count());
+    threads
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn parallel_runtime_threads_follow_concurrency_and_tokio_override() -> Result<()> {
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    for (override_threads, expected) in [(None, cpus.min(2)), (Some("3"), 3)] {
+        let marker = tempfile::tempdir()?;
+        let tests = format!(
+            "File.write(File.join(ENV.fetch('MARKER_DIR'), 'started'), '1'); sleep 15\n{MINI}"
+        );
+        let dir = project(CODE, "test/age_test.rb", &tests)?;
+        let mut cmd = cli(dir.path())?;
+        cmd.env_remove("DATABASE_URL")
+            .env_remove("TOKIO_WORKER_THREADS")
+            .env("MARKER_DIR", marker.path());
+        if let Some(value) = override_threads {
+            cmd.env("TOKIO_WORKER_THREADS", value);
+        }
+        let mut child = cmd
+            .args(["run", "--concurrency", "2", "--coverage", "off"])
+            .stdout(Stdio::null())
+            .spawn()?;
+        wait_for_start(&mut child, marker.path())?;
+        let threads = native_threads(&child);
+        terminate(&mut child)?;
+        assert_eq!(threads?, 1 + expected, "main thread plus Tokio workers");
+    }
+    Ok(())
+}
+
 #[test]
 fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -> Result<()> {
     let tests = MINI.replace(
@@ -1288,30 +1351,12 @@ fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -
         ])
         .stdout(Stdio::null())
         .spawn()?;
-    let start = Instant::now();
-    while !root.join("started").exists() {
-        if child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(15) {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("In-place mutation never started");
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    // In-place execution forces a single worker even on many-core hosts.
-    #[cfg(target_os = "linux")]
-    let threads = fs::read_dir(format!("/proc/{}/task", child.id())).map(|tasks| tasks.count());
-    #[cfg(target_os = "macos")]
-    let threads = Command::new("ps")
-        .args(["-M", "-p", &child.id().to_string()])
-        .output()
-        .map(|ps| String::from_utf8_lossy(&ps.stdout).lines().skip(1).count());
+    wait_for_start(&mut child, root)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let threads = native_threads(&child);
     let journal = fs::read(root.join(JOURNAL))?;
     let changed = fs::read_to_string(root.join(SOURCE))?;
-    // SAFETY: this PID is our own unreaped CLI child, not the Ruby process group.
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    assert!(!child.wait()?.success());
+    terminate(&mut child)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(threads?, 1);
     assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);

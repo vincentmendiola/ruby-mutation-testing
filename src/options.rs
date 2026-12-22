@@ -61,6 +61,12 @@ pub struct Options {
     /// Select test files independently of the source selection
     #[arg(short = 't', long, value_delimiter = ',')]
     pub tests: Vec<String>,
+    /// Omit an exact runner ID, e.g. rspec:spec/age_spec.rb[1:2] or minitest:AgeTest#test_age
+    #[arg(long, value_name = "ID")]
+    pub exclude_test: Vec<String>,
+    /// Omit RSpec examples with a truthy metadata tag, including inherited tags
+    #[arg(long, value_name = "TAG")]
+    pub exclude_tag: Vec<String>,
     #[arg(long,value_parser=["rspec","minitest"])]
     pub runner: Option<String>,
     /// Select edits touching the diff from the merge base of this ref
@@ -325,6 +331,8 @@ impl Options {
         }
         for list in [
             &mut o.exclude,
+            &mut o.exclude_test,
+            &mut o.exclude_tag,
             &mut o.ignore,
             &mut o.checker,
             &mut o.ruby_arg,

@@ -12,7 +12,7 @@ module RubyMutationTesting
       @runner = runner
     end
 
-    def run(files, tests, bail, locations)
+    def run(files, tests, bail, locations, excluded)
       @bail = bail
       finish_after_autorun
       require "minitest/autorun"
@@ -20,6 +20,7 @@ module RubyMutationTesting
       names = tests.map { |id| id.delete_prefix("minitest:") }
       names = names_at(locations) unless locations.empty?
       hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
+      exclude(excluded) unless excluded.empty?
       attach(hook, filter, names)
     end
 
@@ -48,19 +49,39 @@ module RubyMutationTesting
     end
 
     def record(result)
+      id = "minitest:#{result.klass}##{result.name}"
       status = if result.skipped?
-                 "skipped"
+                 @excluded&.include?(id) ? "excluded" : "skipped"
                else
                  result.passed? ? "passed" : "failed"
                end
       @runner.record(
         result.source_location, result.time, status:, message: result.failure&.message,
-                                             id: "minitest:#{result.klass}##{result.name}", name: result.name,
+                                             id:, name: result.name,
       )
       throw :rmt_bail if @bail && status == "failed"
     end
 
     private
+
+    # Observe only methods selected by Minitest, including generated tests.
+    def exclude(ids)
+      @excluded = ids
+      hook = Minitest.respond_to?(:run_all_suites) ? :run : :run_one_method
+      Minitest::Runnable.singleton_class.prepend(Module.new do
+        define_method(hook) do |klass, name, reporter|
+          id = "minitest:#{klass}##{name}"
+          next super(klass, name, reporter) unless ids.include?(id)
+
+          # Report a skip through Minitest so even an excluded-only location
+          # counts as a matched filter, without running setup or the test body.
+          result = Minitest::Result.from(klass.new(name))
+          result.time = 0
+          result.failures << Minitest::Skip.new("Excluded from mutation testing")
+          reporter.record(result)
+        end
+      end)
+    end
 
     def expected_exit?(error)
       return error.success? if @completed == true

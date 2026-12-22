@@ -209,6 +209,10 @@ impl Worker {
         let output = self.scratch.path().join(format!("{}.json", self.seq));
         request["output"] = json!(output);
         request["worker"] = json!(self.worker);
+        if self.worker == 0 && request["dry_run"] != true {
+            request["exclude_test"] = json!(self.options.exclude_test);
+            request["exclude_tag"] = json!(self.options.exclude_tag);
+        }
         request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
         request["shared_read_only"] = json!(self.options.shared_read_only);
         request["preload"] = json!(preload);

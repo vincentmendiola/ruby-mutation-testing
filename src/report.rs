@@ -332,7 +332,10 @@ pre span{{display:block}}:target{{background:#fff1a8;scroll-margin-top:4rem}}
             };
             let n = tests.len();
             tests.insert(id, n);
-            let name = html_escape(test["name"].as_str().unwrap_or(id));
+            let mut name = html_escape(test["name"].as_str().unwrap_or(id));
+            if let Some(status) = test["status"].as_str() {
+                name.push_str(&format!(" ({})", html_escape(status)));
+            }
             let line = test["location"]["start"]["line"]
                 .as_u64()
                 .map_or(String::new(), |l| format!(":{l}"));

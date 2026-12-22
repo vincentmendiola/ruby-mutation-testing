@@ -46,11 +46,12 @@ fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {
         if entry.is_null() {
             *entry = json!({"tests":[]})
         }
-        entry["tests"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":test.id,"name":test.name,
-            "location":{"start":{"line":test.line,"column":1}}}));
+        let mut definition = json!({"id":test.id,"name":test.name,
+            "location":{"start":{"line":test.line,"column":1}}});
+        if test.status != "passed" {
+            definition["status"] = json!(test.status);
+        }
+        entry["tests"].as_array_mut().unwrap().push(definition);
     }
     result
 }

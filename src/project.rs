@@ -442,6 +442,28 @@ pub fn discover(o: &mut Options) -> Result<Project> {
             _ => None,
         };
     }
+    if let Some(runner) = o.runner.as_deref() {
+        ensure!(
+            runner == "rspec" || o.exclude_tag.is_empty(),
+            "--exclude-tag requires RSpec"
+        );
+        for tag in &o.exclude_tag {
+            ensure!(
+                !tag.is_empty()
+                    && tag
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')),
+                "Expected a bare RSpec tag for --exclude-tag"
+            );
+        }
+        for id in &o.exclude_test {
+            ensure!(
+                id.split_once(':')
+                    .is_some_and(|(kind, name)| kind == runner && !name.trim().is_empty()),
+                "Expected a {runner}: test ID for --exclude-test"
+            );
+        }
+    }
     let tests = if !tests.is_empty() {
         all
     } else if o.runner.as_deref() == Some("rspec") {

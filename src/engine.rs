@@ -121,6 +121,7 @@ async fn narrow(
         .await
         && let Ok(examples) = original(response)
         && let Ok(ids) = coverage.matching(&locations, &examples)
+        && !ids.is_empty()
         && ids.iter().all(|id| {
             id.strip_prefix("rspec:")
                 .and_then(|id| id.rsplit_once('['))
@@ -149,7 +150,10 @@ fn original(response: Response) -> Result<Vec<Test>> {
         )
     }
     ensure!(
-        response.tests.iter().any(|t| t.status == "passed"),
+        response
+            .tests
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "passed" | "excluded")),
         "No passing tests were executed"
     );
     Ok(response.tests)
@@ -227,6 +231,24 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let mut timeout_ms = o
         .timeout_ms
         .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64);
+    if !tests.iter().any(|t| t.status == "passed") {
+        // A narrowed baseline can consist entirely of deliberate exclusions.
+        // Verify the original map before treating that selection as uncovered.
+        for site in project.sites.iter_mut().filter(|s| s.pending()) {
+            if let Some(c) = &imported
+                && !site.edit.static_site
+                && !ignored_fallback(o, c, site)
+            {
+                c.matching(&keys(c, site)?, &tests)?;
+            }
+            site.status("NoCoverage", "No eligible tests after exclusions");
+            site.record["coveredBy"] = json!([]);
+        }
+        return Ok(Baseline {
+            tests,
+            ..Baseline::default()
+        });
+    }
     let startup = if capture {
         Startup::load(dir.path())?
     } else {
@@ -435,7 +457,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     && per_test
                     && total > 0
                     && let Some(counts) = probes.get(&i)
-                    && counts.keys().all(|id| observed.contains_key(id))
+                    && counts
+                        .keys()
+                        .all(|id| observed.get(id).is_some_and(|s| s == "passed"))
                     && counts.values().sum::<u64>() == total
                 {
                     site.record["coveredBy"] = json!(counts.keys().collect::<Vec<_>>());
@@ -508,7 +532,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     })
 }
 
-fn classify(site: &mut Site, r: Response) {
+fn classify(site: &mut Site, mut r: Response) {
+    r.tests
+        .retain(|t| t.status != "skipped" && t.status != "excluded");
     site.record["testsCompleted"] = json!(r.tests.len());
     site.record["duration"] = json!(r.tests.iter().map(|t| t.duration_ms).sum::<u64>());
     if r.timeout {
@@ -606,7 +632,13 @@ async fn execute(
     let mut preload_failed = false;
     let mut uses = 0;
     let mut installed = HashMap::new();
-    let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
+    let all_tests = json!(
+        base.tests
+            .iter()
+            .filter(|t| t.status == "passed")
+            .map(|t| &t.id)
+            .collect::<Vec<_>>()
+    );
     let mut jobs = VecDeque::from(jobs);
     let mut confirming = false;
     while let Some(mut site) = jobs.pop_front() {
@@ -657,7 +689,7 @@ async fn execute(
         let confirm = base.fallbacks.contains(&site.index)
             && tests
                 .as_array()
-                .is_some_and(|ids| ids.len() < base.tests.len());
+                .is_some_and(|ids| ids.len() < all_tests.as_array().unwrap().len());
         if let Some(state) = &o.compact {
             state
                 .lock()

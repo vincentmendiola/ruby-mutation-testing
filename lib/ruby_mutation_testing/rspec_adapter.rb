@@ -32,6 +32,22 @@ module RubyMutationTesting
       @root = "#{Dir.pwd}/"
     end
 
+    # Scoped IDs take precedence over ordinary RSpec exclusion filters. Apply
+    # our exclusions *after* RSpec selects its examples, before any group hooks.
+    def exclude(ids, tags)
+      return if ids.empty? && tags.empty?
+
+      @excluded = {}
+      excluded = @excluded
+      tags = tags.map(&:to_sym)
+      RSpec.configuration.filter_manager.define_singleton_method(:prune) do |examples|
+        super(examples).reject do |example|
+          id = "rspec:#{example.id.delete_prefix("./")}"
+          excluded[id] = example if ids.include?(id) || tags.any? { example.metadata[it] }
+        end
+      end
+    end
+
     def run(files, tests, bail, locations)
       reporter = RSpec.configuration.reporter.extend(SuiteFailure)
       reporter.register_listener(self, :start, :example_started, :example_finished)
@@ -40,8 +56,16 @@ module RubyMutationTesting
       end
       paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
       code = run_specs(reporter, [bail ? "--fail-fast" : "--no-fail-fast", *paths])
+      record_exclusions
       raise_suite_failure(reporter.suite_failure)
       raise "RSpec failed outside an example" if RSpec.world.non_example_failure || (code != 0 && !@runner.failed?)
+    end
+
+    def record_exclusions
+      @excluded&.each do |id, example|
+        @runner.record(example.metadata.values_at(:file_path, :line_number), 0,
+                       id:, name: example.full_description, status: "excluded",)
+      end
     end
 
     def run_specs(reporter, args)

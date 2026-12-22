@@ -4,6 +4,19 @@ Start SimpleCov 1.3.2 in the normal CI job before loading application code. With
 
 Pass the [public JSON report](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Formatters.md#json-schema-for-coveragejson) with `--coverage-file coverage/coverage.json`. Use a clean checkout of the exact tested commit, including the synthetic merge if CI used one. The command checks the report's Git commit against HEAD. A report alone cannot establish whether a single test job ran every intended test or had uncommitted changes. Publish artifacts only from successful jobs on clean checkouts. Untracked gems under the app’s `vendor/bundle/` are excluded from the import check. Tracked edits anywhere and untracked application code still invalidate the report.
 
+## Exclude slow tests
+
+Keep the normal test job and its full SimpleCov report. In the mutation job, keep the same test files and declare exclusions to the runner. For example, to omit examples tagged `:slow` and one specific example, run the following.
+
+```sh
+bundle exec ruby-mutation-testing run --coverage-file coverage/coverage.json \
+  --exclude-tag slow --exclude-test 'rspec:spec/orders_spec.rb[1:2]' --reporters json,html
+```
+
+Repeat either option as needed. RSpec tags match truthy metadata, including inherited tags. Use the exact IDs from the report, such as `minitest:AgeTest#test_slow`. In configuration, use the `exclude_tag` and `exclude_test` arrays. An exclusion only applies to a test the framework actually selects. Keep application filters and `--tests` consistent with the coverage job. Unexpected missing contexts still fail validation.
+
+The test index distinguishes explicit exclusions (`excluded`) from framework skips (`skipped`). Neither counts toward completed mutation tests or appears in `coveredBy`. Edits left without eligible coverage remain visible as `NoCoverage` and count against the score. Run all shards with the same exclusions.
+
 ## Parallel CI
 
 Give every shard a unique SimpleCov command name and an empty output directory. Collect each shard's `.resultset.json`, run `SimpleCov.collate` with JSON formatting on the same revision and keep the [test contexts](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Configuration.md#tracking-which-test-covers-each-line) enabled everywhere. Collating tracked and untracked results drops the map.

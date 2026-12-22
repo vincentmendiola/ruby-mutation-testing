@@ -315,7 +315,7 @@ impl Coverage {
         }
         let mut selected: Vec<_> = tests
             .iter()
-            .filter(|t| files.contains(rerun(t)))
+            .filter(|t| t.status == "passed" && files.contains(rerun(t)))
             .map(|t| t.id.clone())
             .collect();
         selected.sort_unstable();
@@ -385,7 +385,8 @@ impl Coverage {
                     found = true;
                 }
             }
-            if found {
+            // Validate every observed identity before limiting execution to passing tests.
+            if found && test.status == "passed" {
                 ids.push(test.id.clone());
             }
         }

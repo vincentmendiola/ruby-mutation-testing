@@ -591,6 +591,41 @@ fn write_rspec_coverage(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn imported_minitest_exclusions_require_an_observed_id() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    init_project(root)?;
+    write_coverage(root)?;
+    let args = [
+        "--coverage-file",
+        "coverage.json",
+        "--exclude-test",
+        "minitest:AgeTest#test_adult",
+    ];
+    let edits = mutants(root, &args)?;
+    ensure!(
+        !edits.is_empty() && edits.iter().all(|m| m["status"] == "NoCoverage"),
+        "{edits:?}"
+    );
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert_eq!(
+        report["testFiles"]["test/age_test.rb"]["tests"][0]["status"],
+        "excluded"
+    );
+    let path = root.join("coverage.json");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace("age_test.rb:4", "age_test.rb:99"),
+    )?;
+    rejects(
+        root,
+        &[&["run"][..], &args].concat(),
+        "No Minitest tests match",
+    )?;
+    rejects(root, &["run", "--exclude-tag", "slow"], "requires RSpec")
+}
+
+#[test]
 fn imported_rspec_exclusions_preserve_uncovered_edits_and_validate_other_contexts() -> Result<()> {
     let dir = project(
         "def shared?(n)\n  n >= 5\nend\ndef slow_only?(n)\n  n >= 7\nend\n",
@@ -2503,6 +2538,27 @@ end
     );
     assert_eq!(boundary["status"], "Killed");
     assert!(results.iter().any(|m| m["testsCompleted"] == 2));
+
+    let selected = mutants(
+        root,
+        &[
+            "--mutate",
+            "lib/age.rb:2",
+            "--coverage-file",
+            "coverage.json",
+            "--exclude-test",
+            "rspec:spec/a_spec.rb[1:1]",
+        ],
+    )?;
+    let boundary = selected
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(
+        boundary["coveredBy"],
+        serde_json::json!(["rspec:spec/b_spec.rb[1:1]"])
+    );
+    assert_eq!(boundary["testsCompleted"], 1);
 
     // The unrelated example fails if a missing context forces a full baseline.
     fs::write(

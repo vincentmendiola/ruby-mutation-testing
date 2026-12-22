@@ -377,6 +377,85 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
 }
 
 #[test]
+fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
+    let mut source = CODE.to_owned();
+    for i in 0..100 {
+        source.push_str(&format!("FLAG_{i} = true\n"));
+    }
+    // Only the MethodBody mutation returns nil. Its shard depends on the site ID.
+    let tests = MINI.replace(
+        "def test_adult = assert adult?(true, 18)",
+        "def test_adult\n    result = adult?(true, 18)\n    sleep 1.5 if result.nil?\n    assert result\n  end",
+    );
+    let dir = project(&source, "test/age_test.rb", &tests)?;
+    let root = dir.path();
+    rejects(
+        root,
+        &["run", "--progress-interval", "0"],
+        "--progress-interval",
+    )?;
+    let mut heartbeat = false;
+    for shard in ["1/2", "2/2"] {
+        let execute = |reporters: &str| -> Result<_> {
+            let output = run(
+                root,
+                &[
+                    "run",
+                    "--coverage",
+                    "off",
+                    "--static",
+                    "ignore",
+                    "--concurrency",
+                    "1",
+                    "--timeout-ms",
+                    "10000",
+                    "--shard",
+                    shard,
+                    "--reporters",
+                    reporters,
+                    "--progress-interval",
+                    "1",
+                ],
+            )?;
+            let mut report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+            for mutant in report["files"][SOURCE]["mutants"].as_array_mut().unwrap() {
+                mutant.as_object_mut().unwrap().remove("duration");
+            }
+            Ok((output, report))
+        };
+        let (normal, expected) = execute("progress,json")?;
+        let (compact, actual) = execute("progress-compact,json")?;
+        assert_eq!(compact.status.code(), normal.status.code());
+        assert_eq!(actual, expected);
+        let mutants = actual["files"][SOURCE]["mutants"].as_array().unwrap();
+        let total = mutants.len();
+        let ignored = mutants.iter().filter(|m| m["status"] == "Ignored").count();
+        let log = String::from_utf8(compact.stderr)?;
+        let prefix = format!("shard {shard} ");
+        ensure!(
+            ignored > 20
+                && log.lines().count() < 20
+                && log.lines().all(|line| line.starts_with(&prefix)),
+            "{log}"
+        );
+        let summary = log.lines().last().context("Missing compact summary")?;
+        ensure!(
+            summary.contains("phase=summary")
+                && summary.contains(&format!("completed={total}/{total}"))
+                && summary.contains(&format!("Ignored={ignored}")),
+            "{log}"
+        );
+        heartbeat |= log.lines().any(|line| {
+            line.contains("phase=mutation")
+                && line.contains("elapsed=")
+                && line.contains("lib/age.rb:2")
+        });
+    }
+    ensure!(heartbeat, "Missing heartbeat for slow mutation");
+    Ok(())
+}
+
+#[test]
 fn ci_shards_skip_ignored_baseline_unless_dry_run_requested() -> Result<()> {
     let observed = tempfile::tempdir()?;
     let witness = observed.path().join("witness");

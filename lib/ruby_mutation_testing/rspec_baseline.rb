@@ -100,14 +100,14 @@ module RubyMutationTesting
       digest = Digest::SHA256.file(@resultset).hexdigest
       receipt = @metadata.except(:exclude_tag, :exclude_test).merge(status: "passed", resultset_sha256: digest)
       RSpecBaseline.write(@path.join("rspec-worker.json"), receipt)
-      export(digest) if @startup
+      export(result, digest) if @startup
     rescue StandardError => e
       warn "Skipping RSpec baseline export: #{e.message}"
     end
 
     private
 
-    def export(resultset_sha256)
+    def export(result, resultset_sha256)
       tests, elapsed_ms = records
       return unless tests.uniq { it[:id] }.size == @count
 

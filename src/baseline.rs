@@ -25,6 +25,8 @@ pub struct Original {
     pub tests: Vec<Test>,
     pub elapsed: Duration,
     pub startup: Startup,
+    #[serde(default)]
+    pub verify_startup: bool,
 }
 
 fn resource(name: &str, template: &str) -> bool {
@@ -197,6 +199,7 @@ pub fn save(
     tests: &[Test],
     elapsed: Duration,
     startup: &Startup,
+    verify_startup: bool,
 ) -> Result<()> {
     let dir = path
         .parent()
@@ -212,7 +215,7 @@ pub fn save(
     }
     let original = json!({"inputs":o.baseline_key.as_ref().context("Missing baseline inputs")?,
         "request":digest(request)?, "environment":o.baseline_environment, "shards":o.baseline_shards, "tests":tests,
-        "elapsed":elapsed, "startup":startup});
+        "elapsed":elapsed, "startup":startup,"verify_startup":verify_startup});
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
         &mut file,

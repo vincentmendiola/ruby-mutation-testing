@@ -395,6 +395,7 @@ async fn baseline(
         None => None,
     };
     let reused = shared.is_some();
+    let verify_startup = shared.as_ref().is_some_and(|s| s.verify_startup);
     let evidence = if let Some(original) = shared {
         Some((original.tests, original.elapsed, original.startup))
     } else if let Some(path) = &o.ci_baseline {
@@ -411,6 +412,7 @@ async fn baseline(
     } else {
         None
     };
+    let exported = evidence.is_some();
     let (mut tests, mut elapsed, saved_startup) = if let Some((tests, elapsed, startup)) = evidence
     {
         (tests, elapsed, Some(startup))
@@ -468,7 +470,7 @@ async fn baseline(
         Startup::default()
     };
     if let Some(path) = &o.prepare_baseline {
-        crate::baseline::save(o, path, &request, &tests, elapsed, &startup)?;
+        crate::baseline::save(o, path, &request, &tests, elapsed, &startup, exported)?;
         return Ok(Baseline {
             tests,
             ..Baseline::default()
@@ -480,6 +482,9 @@ async fn baseline(
         imported
     };
 
+    // External workers may have loaded a different first group or run suite
+    // hooks with different filters. Keep the untouched selection for fallback.
+    let initial_sites = verify_startup.then(|| project.sites.clone());
     // Keep all identities for validation, including shared example locations.
     let inactive: HashSet<_> = tests
         .iter()
@@ -702,6 +707,16 @@ async fn baseline(
         }
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
         let boot = Startup::load(branch_dir.path())?;
+        if let Some(sites) = initial_sites
+            && sites.iter().filter(|site| site.pending()).any(|site| {
+                (site.line..=site.end_line)
+                    .any(|line| startup.reached(&site.path, line) != boot.reached(&site.path, line))
+            })
+        {
+            crate::baseline::log(o, "reuse=local reason=startup")?;
+            project.sites = sites;
+            return Box::pin(baseline(o, project, None, None)).await;
+        }
         let site_count = project.sites.len();
         for (i, id, line, col) in markers.iter().flat_map(|(id, line, col)| {
             string_groups

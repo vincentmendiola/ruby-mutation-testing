@@ -31,6 +31,7 @@ struct Export {
 #[derive(Deserialize)]
 struct Producer {
     command_name: String,
+    files: Vec<String>,
     commit: String,
     run_id: String,
     attempt: String,
@@ -147,7 +148,10 @@ pub async fn load(
         "selection"
     );
     let workers = evidence(o, path)?;
+    let loaded: HashSet<_> = workers.iter().flat_map(|w| &w.files).collect();
+    ensure!(loaded == project.tests.iter().collect(), "files");
     let mut discover = request.clone();
+    discover["config_root"] = json!(env::current_dir()?);
     discover["dry_run"] = json!(true);
     discover["baseline_discovery"] = json!(true);
     let mut response = worker

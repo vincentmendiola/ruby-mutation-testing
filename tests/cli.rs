@@ -5061,7 +5061,7 @@ end
     fs::write(
         root.join("spec/setup.rb"),
         r#"require "age"
-boot(1)
+boot(1) unless File.exist?(ENV.fetch("PASSES") + ".boot")
 RSpec.configure do |config|
   config.before(:suite) do
     if ENV["RMT_WORKER"] == "0"
@@ -5080,6 +5080,8 @@ end
     )?;
     init_project(root)?;
     let passes = tempfile::NamedTempFile::new()?;
+    fs::create_dir(root.join(".bundle"))?;
+    fs::write(root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n")?;
     let configure = |mut cmd: Command, attempt: &str| {
         cmd.env_remove("GITHUB_RUN_ID")
             .env_remove("GITHUB_RUN_ATTEMPT")
@@ -5095,7 +5097,8 @@ end
             .args(args)
             .output()?;
         ensure!(
-            output.status.success(),
+            output.status.success()
+                && !String::from_utf8_lossy(&output.stderr).contains("Skipping RSpec baseline"),
             "{} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -5221,8 +5224,12 @@ end"#,
         assert_eq!(test["duration_ms"], recorded[test["id"].as_str().unwrap()]);
     }
     invoke(&consume, "1", "slow", 0, "reuse=shared")?;
-    assert!(fs::read_to_string(passes.path())?.starts_with("instrumented\n"));
+    assert_eq!(fs::read_to_string(passes.path())?, "instrumented\n");
     let imported = outcomes()?;
+    let changed = passes.path().with_added_extension("boot");
+    fs::write(&changed, "")?;
+    invoke(&consume, "1", "slow", 0, "reuse=local reason=startup")?;
+    fs::remove_file(changed)?;
     let skip = passes.path().with_added_extension("skip");
     fs::write(&skip, "")?;
     invoke(
@@ -5251,13 +5258,21 @@ end"#,
     assert_eq!(imported, outcomes()?);
     invoke(&prepare, "2", "slow", 0, "reuse=local")?;
     invoke(&prepare, "1", "other", 0, "reuse=local reason=exclusions")?;
-    for reason in ["workers", "startup", "runtime", "selection", "artifacts"] {
+    for reason in [
+        "workers",
+        "files",
+        "startup",
+        "runtime",
+        "selection",
+        "artifacts",
+    ] {
         use sha2::{Digest, Sha256};
         let mut altered = worker_data.clone();
         match reason {
             "workers" => {
                 altered["workers"].as_array_mut().unwrap().pop();
             }
+            "files" => altered["workers"][0]["files"] = serde_json::json!([]),
             "startup" => altered["workers"][1]["startup"]["lines"][SOURCE] = serde_json::json!([]),
             "runtime" => altered["workers"][0]["runtime"] = "incompatible".into(),
             "selection" => altered["workers"][0]["tests"][0]["id"] = "rspec:missing".into(),
@@ -5280,5 +5295,27 @@ end"#,
     fs::write(root.join(evidence), "{}")?;
     invoke(&prepare, "1", "slow", 0, "reuse=local")?;
     fs::remove_file(root.join(evidence))?;
-    invoke(&prepare, "1", "slow", 0, "reuse=local")
+    invoke(&prepare, "1", "slow", 0, "reuse=local")?;
+    fs::remove_file(root.join("coverage/spec-2/rspec-worker.json"))?;
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+names = %w[spec-1 spec-2]
+begin
+  RubyMutationTesting::RSpecBaseline.collate(names.map { |name| "coverage/#{name}/.resultset.json" }, expected: names) do
+    coverage_dir "coverage/retry"
+    track_tests
+    enable_coverage :branch
+    formats :json
+  end
+  abort "missing receipt was accepted"
+rescue ArgumentError => error
+  raise unless error.message.include?("receipt")
+end
+"#,
+    ])?;
+    assert!(!root.join("coverage/retry/coverage-manifest.json").exists());
+    Ok(())
 }

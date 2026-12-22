@@ -62,7 +62,7 @@ require "ruby_mutation_testing/rspec_baseline"
 RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
 ```
 
-Collect each worker's `.resultset.json` and `rspec-baseline.json` together. Include hidden files when uploading. Only collect successful jobs for this exact commit and attempt. In a fresh process, pass every resultset and the expected command names from your CI matrix. For a single job use a one-element list.
+Collect each worker's `.resultset.json`, `rspec-worker.json` receipt and `rspec-baseline.json` together. Include hidden files when uploading. Only collect successful jobs for this exact commit and attempt. In a fresh process, pass every resultset and the expected command names from your CI matrix. For a single job use a one-element list.
 
 ```ruby
 require "simplecov"
@@ -85,9 +85,9 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-t
   --ci-baseline coverage/rspec-baseline.json --prepare-baseline reports/original.json
 ```
 
-The collector verifies worker membership, revision, attempt and resultset digests. Missing exports leave the normal coverage import available. Preparation checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate uses all retained example timings plus the largest worker overhead.
+The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. Preparation checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate uses all retained example timings plus the largest worker overhead.
 
-`reuse=ci` skips the original execution. A narrowed selection, custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. They still run the disabled switches and check every outcome. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
+`reuse=ci` skips the original execution. A narrowed selection, custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. They still run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
 
 ## Share the original baseline across mutation shards
 

@@ -169,6 +169,7 @@ struct Sites<'a, 'pr> {
     fragments: Vec<ExpressionProbe>,
     erb_heredoc_lines: BTreeMap<usize, usize>,
     stack: Vec<(NodeRange, Node<'pr>)>,
+    bindings: std::collections::BTreeSet<usize>,
 }
 type NodeRange = Option<(usize, usize)>;
 
@@ -224,6 +225,11 @@ impl Sites<'_, '_> {
             _ => return None,
         };
         let (start, end) = (loc.start() as usize, loc.end() as usize);
+        // Removing a binding can change how Ruby parses later reads even
+        // in tests that never evaluate this value.
+        if self.bindings.range(start..end).next().is_some() {
+            return None;
+        }
         let &(id, _) = self
             .pending
             .get(&start)?
@@ -241,6 +247,9 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         use Node::*;
         let loc = node.location();
+        if rules::binds_local(&node) {
+            self.bindings.insert(loc.start() as usize);
+        }
         // A switch copies the enclosing expression into its alternative. A
         // second opener would consume the next heredoc even while disabled.
         if heredoc_close(&node).is_some() {

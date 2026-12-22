@@ -2278,6 +2278,31 @@ end
 }
 
 #[test]
+fn removing_a_binding_can_affect_tests_that_skip_the_keyword_value() -> Result<()> {
+    let dir = project(
+        "def emit(**args) = args\ndef save(arg = emit(payload: emit(x: (value = 1),\n y: 2)))\n value unless arg\nend\n",
+        "spec/save_spec.rb",
+        r#"require "age"
+RSpec.describe "save" do
+  it("uses the default") { save }
+  it("reads the local") { expect(save(false)).to be_nil }
+end
+"#,
+    )?;
+    let cases = mutants(
+        dir.path(),
+        &["--mutate", "lib/age.rb:2:30-2:30", "--static", "run"],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["mutatorName"] == "CallExpression" && m["location"]["start"]["column"] == 30)
+        .context("nested default call")?;
+    assert_eq!(edit["status"], "Killed", "{edit}");
+    assert!(edit.get("coveredBy").is_none(), "{edit}");
+    Ok(())
+}
+
+#[test]
 fn unprobeable_nested_call_keeps_the_full_imported_selection() -> Result<()> {
     let dir = project(
         "def prices(v)\n  [\n    v + 0,\n    [\n      v + 1,\n      v + 2,\n    ].min,\n  ]\nend\n",

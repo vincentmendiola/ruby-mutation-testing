@@ -22,25 +22,28 @@ fn arithmetic(op: &str) -> Option<&'static str> {
     })
 }
 
+// Even unreachable syntax can declare a local or set a lambda's arity.
+pub(super) fn binds_local(n: &Node) -> bool {
+    use Node::*;
+    matches!(
+        n,
+        LocalVariableWriteNode { .. }
+            | LocalVariableAndWriteNode { .. }
+            | LocalVariableOrWriteNode { .. }
+            | LocalVariableOperatorWriteNode { .. }
+            | LocalVariableTargetNode { .. }
+            | MatchWriteNode { .. }
+            | MultiWriteNode { .. }
+            | ItLocalVariableReadNode { .. }
+    ) || matches!(n, LocalVariableReadNode { .. })
+        && matches!(n.location().as_slice(), [b'_', b'1'..=b'9'])
+}
+
 impl Catalog<'_, '_> {
     pub(super) fn rules(&mut self, n: &Node) {
         use Node::*;
         let loc = n.location();
-        // Even unreachable syntax can declare a local or set a lambda's arity.
-        if !self.leading_calls.is_empty()
-            && (matches!(
-                n,
-                LocalVariableWriteNode { .. }
-                    | LocalVariableAndWriteNode { .. }
-                    | LocalVariableOrWriteNode { .. }
-                    | LocalVariableOperatorWriteNode { .. }
-                    | LocalVariableTargetNode { .. }
-                    | MatchWriteNode { .. }
-                    | MultiWriteNode { .. }
-                    | ItLocalVariableReadNode { .. }
-            ) || matches!(n, LocalVariableReadNode { .. })
-                && matches!(loc.as_slice(), [b'_', b'1'..=b'9']))
-        {
+        if !self.leading_calls.is_empty() && binds_local(n) {
             self.bindings.insert(loc.start() as usize);
         }
         if matches!(n, StringNode { .. } | InterpolatedStringNode { .. })

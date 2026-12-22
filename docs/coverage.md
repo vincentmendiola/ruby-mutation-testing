@@ -57,6 +57,16 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
 
 Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. The original durations feed automatic deadlines. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for every job and worker, including preparation.
 
+GitHub Actions gives each job and step distinct variables, including `GITHUB_JOB` and `GITHUB_ENV`. A project that only needs Ruby and the basic shell environment can use this wrapper for both preparation and consumption. Include all other variables required by your application and toolchain, especially database isolation settings.
+
+```sh
+run_mutation_job() {
+  env -i PATH="$PATH" HOME="$HOME" CI=true \
+    GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+    bundle exec ruby-mutation-testing run "$@"
+}
+```
+
 A different commit, run, attempt, runtime, source or test inputs, exclusions, mutation plan, coverage file or manifest invalidates the artifact. Use a separate preparation for each runner and repeat it after any such change. Only imported per-test runs in temporary workspaces support sharing. ID-list shards also accept `--baseline-file`. Independent runs and [merging](reporting.md#split-one-run-across-ci-jobs) require no changes.
 
 ## Selection semantics

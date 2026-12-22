@@ -158,14 +158,15 @@ pub(crate) fn project_inputs(
     };
     for file in &p.files {
         let path = Path::new(file);
-        if path == o.incremental_file
-            || Some(path) == sidecar
-            || ids_file.as_deref() == Some(path)
-            || path == o.output.join("project.json")
-            || path == json
-            || path == html
-            || path.starts_with(&events) && path.extension().is_some_and(|ext| ext == "json")
-            || o.log_file.as_deref() == Some(path)
+        if !tests.contains(file)
+            && (path == o.incremental_file
+                || Some(path) == sidecar
+                || ids_file.as_deref() == Some(path)
+                || path == o.output.join("project.json")
+                || path == json
+                || path == html
+                || path.starts_with(&events) && path.extension().is_some_and(|ext| ext == "json")
+                || o.log_file.as_deref() == Some(path))
         {
             continue;
         }
@@ -505,6 +506,19 @@ mod tests {
         cache.finish(&json!({}))?;
         drop(cache);
         assert!(Cache::open(&o, &p)?.reuse(&mut site(&p, 0)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn selected_test_bytes_always_affect_shard_inputs() -> Result<()> {
+        let (_dir, mut o, mut p) = fixture()?;
+        p.tests = vec![p.files[1].clone()];
+        o.incremental = false;
+        o.incremental_file = PathBuf::from(&p.tests[0]);
+        let snapshot = || project_inputs(Sha256::new(), &o, &p, None);
+        let before = snapshot()?.0;
+        fs::write(&p.tests[0], "require 'minitest' # changed setup")?;
+        assert_ne!(before, snapshot()?.0);
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 name: Test and package
-on:
+"on":
   pull_request:
   push:
     branches: [main]
@@ -9,6 +9,11 @@ on:
         description: Select a release tag and enter its full name to publish.
         required: true
         type: string
+      macos_runner:
+        description: GitHub-hosted Apple Silicon image for the release package
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event_name }}
@@ -75,7 +80,8 @@ jobs:
           - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-bookworm', platform: aarch64-linux-gnu }
           - { runner: ubuntu-24.04, image: 'ruby:4.0-alpine3.24', platform: x86_64-linux-musl }
           - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-alpine3.24', platform: aarch64-linux-musl }
-          - { runner: macos-15, platform: arm64-darwin }
+          - runner: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
+            platform: arm64-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -6528,3 +6528,145 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn minitest_workers_supply_only_the_original_baseline() -> Result<()> {
+    let dir = project(
+        CODE,
+        "test/age_test.rb",
+        r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  [17, 18].each do |age|
+    define_method("test_age_#{age}") do
+      File.open(ENV.fetch("PASSES"), "a") { |f| f.puts age }
+      assert_equal age == 18, adult?(true, age)
+    end
+  end
+  def test_slow = assert adult?(true, 19)
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    let configure = |mut cmd: Command, attempt: &str| {
+        cmd.env_remove("GITHUB_RUN_ID")
+            .env_remove("GITHUB_RUN_ATTEMPT")
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", attempt)
+            .env("PASSES", passes.path());
+        cmd
+    };
+    for script in [
+        r#"require "minitest/autorun"
+require "simplecov"
+SimpleCov.start do
+  command_name "mini-1"
+  coverage_dir "coverage/mini-1"
+  merging true
+  parallel_tests false
+  track_tests
+  enable_coverage :branch
+  formats :json
+end
+require "ruby_mutation_testing/minitest_baseline"
+files = %w[test/age_test.rb]
+RubyMutationTesting::MinitestBaseline.install(files: files, exclude_test: ["minitest:AgeTest#test_slow"])
+files.each { |file| require File.expand_path(file) }"#,
+        r#"require "simplecov"
+require "ruby_mutation_testing/minitest_baseline"
+RubyMutationTesting::MinitestBaseline.collate(["coverage/mini-1/.resultset.json"], expected: ["mini-1"]) do
+  coverage_dir "coverage"
+  track_tests
+  enable_coverage :branch
+  formats :json
+end"#,
+    ] {
+        let output = configure(command(root, "ruby")?, "1")
+            .args([
+                "-Ilib",
+                "-I",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/lib"),
+                "-e",
+                script,
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let baseline = "reports/original.json";
+    let invoke = |args: &[&str], attempt: &str, reuse: &str| -> Result<()> {
+        let output = configure(cli(root)?, attempt)
+            .args([
+                "run",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--coverage-manifest",
+                "coverage/coverage-manifest.json",
+                "--exclude-test",
+                "minitest:AgeTest#test_slow",
+                "--reporters",
+                "progress-compact,json",
+                "--concurrency",
+                "1",
+                "--shard",
+                "1/1",
+            ])
+            .args(args)
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.success() && log.contains(reuse),
+            "{args:?} {log}"
+        );
+        Ok(())
+    };
+    let prepare = [
+        "--prepare-baseline",
+        baseline,
+        "--ci-baseline",
+        "coverage/minitest-baseline.json",
+    ];
+    let outcomes = |attempt| -> Result<Vec<Value>> {
+        invoke(&["--baseline-file", baseline], attempt, "reuse=shared")?;
+        let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+        let edits = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("missing mutations")?;
+        assert!(edits.iter().any(|m| m["status"] == "Killed"));
+        Ok(edits
+            .iter()
+            .map(|m| serde_json::json!([m["id"], m["status"]]))
+            .collect())
+    };
+    fs::write(passes.path(), "")?;
+    invoke(&prepare, "1", "reuse=ci")?;
+    assert_eq!(fs::read_to_string(passes.path())?, "");
+    let saved: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
+    let mut ids = saved["original"]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        [
+            "minitest:AgeTest#test_age_17",
+            "minitest:AgeTest#test_age_18"
+        ]
+    );
+    let imported = outcomes("1")?;
+    fs::remove_file(root.join(baseline))?;
+    fs::write(passes.path(), "")?;
+    invoke(&prepare, "2", "reuse=local")?;
+    assert_eq!(fs::read_to_string(passes.path())?.lines().count(), 2);
+    assert_eq!(imported, outcomes("2")?);
+    Ok(())
+}

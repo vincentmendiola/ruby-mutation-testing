@@ -71,6 +71,17 @@ pub(super) fn switch_source(
         sites.pending.entry(m.start).or_default().push((id, m));
     }
     sites.visit(&parsed.node());
+    // ERB probes introduce newlines. Check source order after traversal,
+    // since a modifier condition is visited before the heredoc it guards.
+    if !sites.erb_heredoc_lines.is_empty() {
+        sites.groups.retain(|&(start, _, _)| {
+            sites
+                .erb_heredoc_lines
+                .range(..start)
+                .next_back()
+                .is_none_or(|(_, &end)| start >= end)
+        });
+    }
     sites
         .groups
         .sort_by_key(|&(a, b, _)| (a, std::cmp::Reverse(b)));
@@ -156,6 +167,7 @@ struct Sites<'a, 'pr> {
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
     fragments: Vec<StringProbe>,
+    erb_heredoc_lines: BTreeMap<usize, usize>,
     stack: Vec<(NodeRange, Node<'pr>)>,
 }
 type NodeRange = Option<(usize, usize)>;
@@ -192,6 +204,22 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         use Node::*;
         let loc = node.location();
+        // A switch copies the enclosing expression into its alternative. A
+        // second opener would consume the next heredoc even while disabled.
+        if heredoc_close(&node).is_some() {
+            for (range, _) in &mut self.stack {
+                *range = None;
+            }
+            if let Some(regions) = self.regions
+                && let Some((start, _)) =
+                    template_span(regions, loc.start() as usize, loc.end() as usize)
+            {
+                let end = self.source[start..]
+                    .find('\n')
+                    .map_or(self.source.len(), |i| start + i);
+                self.erb_heredoc_lines.insert(start, end);
+            }
+        }
         let eligible = matches!(
             node,
             CallNode { .. }

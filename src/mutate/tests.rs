@@ -766,6 +766,24 @@ fn rails_dsl_needs_evidence() {
 }
 
 #[test]
+fn switch_alternatives_never_copy_heredoc_openers() -> Result<()> {
+    for value in ["abc", "abc #{n}"] {
+        let source = format!(
+            "def check(n)\n  wrap([String(<<~SQL.strip), n << 1])\n    {value}\n  SQL\nend\ndef other\n  <<~SQL\n    next\n  SQL\nend"
+        );
+        let edits = generate("x.rb", &source, false)?;
+        let find = |op: &str| edits.iter().position(|m| m.operator == op).unwrap();
+        let strip = find("MethodExpression");
+        let shift = find("BitwiseOperator");
+        let (ruby, placed) =
+            instrument_partial(&source, &[(strip, &edits[strip]), (shift, &edits[shift])]).unwrap();
+        assert_eq!(placed, HashSet::from([shift]), "{ruby}");
+        assert_eq!(ruby.matches("<<~SQL").count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn activation_matches_isolated_mutants() {
     let src = r##"def check(x) = (x >= 18 && x < 21) && "age " "#{x + 1}""##;
     let edits = generate("a.rb", src, false).unwrap();
@@ -839,6 +857,28 @@ fn operator_switches_preserve_ruby_precedence() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn erb_switches_keep_the_heredoc_opening_line_intact() -> Result<()> {
+    for expression in ["[<<~SQL.strip, 1].join", "render(<<~SQL) if n > 1"] {
+        let src = format!("<%= {expression}\n  SELECT\nSQL\n%><%= 2 %>");
+        let edits = generate("query.html.erb", &src, true)?;
+        let numbers: Vec<_> = edits
+            .iter()
+            .filter(|m| m.operator == "NumericLiteral")
+            .enumerate()
+            .collect();
+        assert_eq!(numbers.len(), 2);
+        let (template, markers) = instrument_erb(&src, &numbers)?.unwrap();
+        assert_eq!(
+            markers.iter().map(|m| m.0).collect::<Vec<_>>(),
+            [1],
+            "{template}"
+        );
+        assert!(template.contains(expression));
+    }
     Ok(())
 }
 

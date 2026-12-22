@@ -318,29 +318,29 @@ struct Heredocs {
     pairs: std::collections::BTreeMap<usize, usize>,
 }
 
+fn heredoc_close<'pr>(node: &Node<'pr>) -> Option<Location<'pr>> {
+    if !node.location().as_slice().starts_with(b"<<") {
+        return None;
+    }
+    match node {
+        Node::StringNode { .. } => node.as_string_node()?.closing_loc(),
+        Node::InterpolatedStringNode { .. } => node.as_interpolated_string_node()?.closing_loc(),
+        Node::XStringNode { .. } => Some(node.as_x_string_node()?.closing_loc()),
+        Node::InterpolatedXStringNode { .. } => {
+            Some(node.as_interpolated_x_string_node()?.closing_loc())
+        }
+        _ => None,
+    }
+}
+
 impl<'pr> Visit<'pr> for Heredocs {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         self.visit_leaf_node_enter(node);
     }
 
     fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
-        let loc = node.location();
-        if !loc.as_slice().starts_with(b"<<") {
-            return;
-        }
-        let close = match node {
-            Node::StringNode { .. } => node.as_string_node().unwrap().closing_loc(),
-            Node::InterpolatedStringNode { .. } => {
-                node.as_interpolated_string_node().unwrap().closing_loc()
-            }
-            Node::XStringNode { .. } => Some(node.as_x_string_node().unwrap().closing_loc()),
-            Node::InterpolatedXStringNode { .. } => {
-                Some(node.as_interpolated_x_string_node().unwrap().closing_loc())
-            }
-            _ => None,
-        };
-        if let Some(close) = close {
-            let start = loc.start() as usize;
+        if let Some(close) = heredoc_close(&node) {
+            let start = node.location().start() as usize;
             let last = close.start() as usize;
             // Preserve the line ending that separates the next statement.
             self.pairs.insert(

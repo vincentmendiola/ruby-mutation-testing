@@ -13,12 +13,14 @@ Gem::Specification.new do |spec|
   spec.metadata["rubygems_mfa_required"] = "true"
 
   host = Gem::Platform.local
+  if ENV.key?("RMT_CROSS_TARGET")
+    raise "Unsupported cross target" unless ENV["RMT_CROSS_TARGET"] == "aarch64-apple-darwin"
+    raise "Unsupported builder #{host}" unless [%w[x86_64 darwin], %w[aarch64 linux]].include?([host.cpu, host.os])
+
+    host = Gem::Platform.new("arm64-darwin")
+  end
   spec.platform = case [host.cpu, host.os]
                   when %w[arm64 darwin] then "arm64-darwin"
-                  when %w[x86_64 darwin]
-                    raise "Unsupported platform #{host}" unless ENV["RMT_CROSS_TARGET"] == "aarch64-apple-darwin"
-
-                    "arm64-darwin"
                   when %w[x86_64 linux], %w[aarch64 linux]
                     "#{host.cpu}-linux-#{host.version == "musl" ? "musl" : "gnu"}"
                   else raise "Unsupported platform #{host}"

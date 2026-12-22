@@ -97,6 +97,30 @@ pub struct Options {
     pub coverage_file: Option<PathBuf>,
     #[arg(long)]
     pub coverage_manifest: Option<PathBuf>,
+    /// Run the original selection once and save evidence for sibling shards
+    #[arg(long, value_name="FILE", requires="coverage_file", conflicts_with_all=["baseline_file","ids_file","dry_run_only","in_place"])]
+    pub prepare_baseline: Option<PathBuf>,
+    /// Reuse verified original results from --prepare-baseline in this run
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "coverage_file",
+        conflicts_with = "in_place"
+    )]
+    pub baseline_file: Option<PathBuf>,
+    /// Verify an isolated test resource against slot 0 or the numbered shard
+    #[arg(long, value_name = "NAME=TEMPLATE")]
+    #[serde(skip)]
+    pub baseline_resource: Vec<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub baseline_key: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub baseline_environment: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub baseline_shards: Option<u32>,
     /// Required if load-time changes are found
     #[arg(long = "static", value_enum)]
     pub static_policy: Option<Static>,

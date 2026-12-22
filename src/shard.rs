@@ -44,7 +44,7 @@ fn owner(id: &str, total: u32) -> Result<u32> {
     Ok((u128::from_str_radix(id, 16)? % u128::from(total)) as u32 + 1)
 }
 
-fn digest(value: impl Serialize) -> Result<String> {
+pub(crate) fn digest(value: impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
 }
 
@@ -56,6 +56,7 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
         o.runner,
         o.rails,
         o.shared_read_only,
+        o.baseline_resource,
         o.exclude_test,
         o.exclude_tag,
         o.coverage,
@@ -98,7 +99,12 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
     } else {
         None
     };
-    for name in ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RMT_RUN_ID"] {
+    for name in [
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "RMT_RUN_ID",
+        "RMT_RUN_ATTEMPT",
+    ] {
         if let Ok(id) = env::var(name) {
             update(&mut h, name, id.as_bytes());
         }
@@ -153,7 +159,13 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         let (i, n) = spec.split_once('/').context("Expected --shard I/N")?;
         let (i, n) = (i.parse::<u32>()?, n.parse::<u32>()?);
         ensure!(i > 0 && i <= n, "Expected 1 <= shard number <= total");
+        ensure!(
+            o.prepare_baseline.is_none() || i == 1,
+            "Numbered baseline preparation requires --shard 1/N"
+        );
         (Some(i), Some(n))
+    } else if o.prepare_baseline.is_some() {
+        (None, None)
     } else {
         let path = o.ids_file.as_ref().context("Missing ID list")?;
         for line in fs::read_to_string(path)
@@ -178,11 +190,13 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
             .entry(site.path.clone())
             .or_insert_with(|| format!("{:x}", Sha256::digest(site.source.as_bytes())));
         selection.insert(id.to_owned(), identity(&site.path, source, &site.record)?);
-        let keep = if let Some(n) = total {
-            Some(owner(id, n)?) == number
-        } else {
-            requested.remove(id)
-        };
+        // A numbered preparation reserves slot 1 but covers the full plan.
+        let keep = o.prepare_baseline.is_some()
+            || if let Some(n) = total {
+                Some(owner(id, n)?) == number
+            } else {
+                requested.remove(id)
+            };
         if keep {
             site.index = selected.len();
             selected.push(site);
@@ -193,7 +207,42 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         "ID file contains mutations outside the selection"
     );
     p.sites = selected;
+    o.baseline_resource.sort();
     let (inputs, commit, run) = inputs(o, p)?;
+    if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
+        let present = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
+        ensure!(
+            commit.is_some()
+                && (present("GITHUB_RUN_ID") && present("GITHUB_RUN_ATTEMPT")
+                    || present("RMT_RUN_ID") && present("RMT_RUN_ATTEMPT")),
+            "Shared baselines require a Git commit and both a run ID and attempt (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT or RMT_RUN_ID and RMT_RUN_ATTEMPT)"
+        );
+        o.baseline_shards = total;
+        o.baseline_environment = Some(crate::baseline::environment(
+            &o.baseline_resource,
+            number.unwrap_or(0),
+            total,
+        )?);
+        // Bind to discovery before partitioning. The actual test request
+        // is compared separately after coverage narrows each shard.
+        o.baseline_key = Some(digest((
+            env!("CARGO_PKG_VERSION"),
+            &inputs,
+            &p.ruby_build,
+            &o.baseline_resource,
+            &selection,
+            &o.concurrency,
+            &o.temp_dir,
+            o.runner_log.is_some(),
+        ))?);
+        if o.prepare_baseline.is_some() {
+            return Ok(());
+        }
+    }
+    let mut h = Sha256::new();
+    update(&mut h, "project", inputs.as_bytes());
+    crate::cache::environment_inputs(&mut h, p, true)?;
+    let inputs = format!("{:x}", h.finalize());
     let mut partition = Partition {
         number,
         total,

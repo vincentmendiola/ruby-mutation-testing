@@ -3529,3 +3529,222 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
     shard("rspec", "lib/extra.rb", "reports/spec")?;
     rejects(root, &combine, "same Git commit")
 }
+
+#[test]
+fn ci_shards_share_only_the_original_counterless_baseline() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\ndef tax(v)\n  v + 2\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.configure do |config|
+  config.before(:suite) do
+    if ENV["RMT_WORKER"] == "0"
+      original = File.binread("lib/age.rb") == File.binread(ENV.fetch("ORIGINAL_SOURCE"))
+      File.open(ENV.fetch("PASSES"), "a") { |f| f.puts(original ? "original" : "instrumented") }
+    end
+  end
+end
+RSpec.describe "prices" do
+  it("adds fees") { expect(prices(3)).to eq([4, 5, 6, 7]) }
+  it("adds tax") do
+    skip if ENV["PASSES"] && File.exist?(ENV["PASSES"] + ".skip")
+    expect(tax(2)).to eq(4)
+  end
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    let baseline = "reports/base.json";
+    let invoke = |args: &[&str],
+                  attempt: &str,
+                  rack_env: &str,
+                  resources: Option<(u8, &str)>,
+                  expected: i32|
+     -> Result<()> {
+        let mut cmd = cli(root)?;
+        if let Some((slot, host)) = resources {
+            cmd.env("TEST_ENV_NUMBER", if slot == 1 { "" } else { "2" })
+                .env("SIDEKIQ_URL", format!("redis://{host}:6379/{}", slot + 1))
+                .env(
+                    "CACHE_REDIS_URL",
+                    format!("redis://127.0.0.1:6379/{}", slot + 65),
+                )
+                .env("AWS_BUCKET", format!("local-test-{slot}"))
+                .env("CACHE_NAMESPACE", format!("test_{slot}"));
+        }
+        let output = cmd
+            .env_remove("GITHUB_RUN_ID")
+            .env_remove("GITHUB_RUN_ATTEMPT")
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", attempt)
+            .env("RACK_ENV", rack_env)
+            .env("PASSES", passes.path())
+            .env("ORIGINAL_SOURCE", root.join(SOURCE))
+            .args([
+                "run",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--exclude",
+                "MethodBody,ArrayDeclaration",
+                "--reporters",
+                "progress-compact,json",
+                "--concurrency",
+                "1",
+            ])
+            .args(if resources.is_some() {
+                &[
+                    "--baseline-resource",
+                    "TEST_ENV_NUMBER={parallel_tests}",
+                    "--baseline-resource",
+                    "SIDEKIQ_URL=redis://127.0.0.1:6379/{shard+1}",
+                    "--baseline-resource",
+                    "CACHE_REDIS_URL=redis://127.0.0.1:6379/{shard+65}",
+                    "--baseline-resource",
+                    "AWS_BUCKET=local-test-{shard}",
+                    "--baseline-resource",
+                    "CACHE_NAMESPACE=test_{shard}",
+                ][..]
+            } else {
+                &[]
+            })
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.code() == Some(expected),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if expected == 0 && args.contains(&"--baseline-file") {
+            let diagnostic = if rack_env != "test" {
+                "reuse=local reason=environment"
+            } else if args.contains(&"--ids-file") {
+                "reuse=local reason=selection"
+            } else {
+                "reuse=shared"
+            };
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(log.contains(diagnostic), "{log}");
+        }
+        Ok(())
+    };
+    let local = |slot| Some((slot, "127.0.0.1"));
+    let prepare = ["--prepare-baseline", baseline, "--shard", "1/2"];
+    invoke(&prepare, "", "test", local(1), 2)?;
+    invoke(&prepare, "1", "test", local(1), 0)?;
+    let saved: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
+    assert!(saved["original"]["startup"]["lines"].is_object());
+    assert!(saved["original"]["tests"][0]["duration_ms"].is_number());
+    assert_eq!(fs::read_to_string(passes.path())?, "original\n");
+    let shard = |number, output| {
+        [
+            "--baseline-file",
+            baseline,
+            "--shard",
+            number,
+            "--output",
+            output,
+        ]
+    };
+    for (slot, number, output) in [(1, "1/2", "reports/one"), (2, "2/2", "reports/two")] {
+        invoke(&shard(number, output), "1", "test", local(slot), 0)?;
+        let report: Value =
+            serde_json::from_slice(&fs::read(root.join(output).join("mutation.json"))?)?;
+        let edits = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("Missing shard mutations")?;
+        assert!(
+            edits.iter().any(|edit| (4..=6)
+                .contains(&edit["location"]["start"]["line"].as_u64().unwrap())
+                && edit["status"] == "Killed")
+                && edits
+                    .iter()
+                    .all(|edit| edit["status"] == "Killed" || edit["status"] == "Ignored"),
+            "{edits:?}"
+        );
+    }
+    run(
+        root,
+        &[
+            "merge",
+            "reports/one/mutation.json",
+            "reports/two/mutation.json",
+            "--reporters",
+            "json",
+        ],
+    )?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "original\ninstrumented\ninstrumented\n"
+    );
+    let retry = shard("1/2", "reports/retry");
+    invoke(&shard("1/3", "reports/retry"), "1", "test", local(1), 2)?;
+    invoke(&retry, "1", "test", local(2), 2)?;
+    invoke(&retry, "1", "test", Some((1, "127.0.0.2")), 2)?;
+    invoke(&retry, "1", "development", local(1), 0)?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "original\ninstrumented\ninstrumented\noriginal\ninstrumented\n"
+    );
+    // A shard covering only tax narrows to one test and must run its own original.
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let tax = report["files"][SOURCE]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["location"]["start"]["line"] == 10 && m["mutatorName"] == "NumericLiteral")
+        .context("Missing tax edit")?;
+    // Keep the list in the checkout so preparation fingerprints it.
+    fs::write(root.join("tax.ids"), tax["id"].as_str().unwrap())?;
+    let plain = "reports/plain.json";
+    invoke(&["--prepare-baseline", plain], "1", "test", None, 0)?;
+    fs::write(passes.path(), "")?;
+    invoke(
+        &["--baseline-file", plain, "--ids-file", "tax.ids"],
+        "1",
+        "test",
+        None,
+        0,
+    )?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "original\ninstrumented\n"
+    );
+
+    fs::write(
+        root.join("tax.ids"),
+        format!("{}\n", tax["id"].as_str().unwrap()),
+    )?;
+    invoke(
+        &["--baseline-file", plain, "--ids-file", "tax.ids"],
+        "1",
+        "test",
+        None,
+        2,
+    )?;
+    fs::remove_file(root.join("tax.ids"))?;
+    // The local, disabled switches must still confirm the saved outcomes.
+    let skip = passes.path().with_added_extension("skip");
+    fs::write(&skip, "")?;
+    invoke(&retry, "1", "test", local(1), 2)?;
+    fs::remove_file(skip)?;
+    invoke(&retry, "2", "test", local(1), 2)?;
+    invoke(
+        &[&retry[..], &["--exclude-tag", "slow"]].concat(),
+        "1",
+        "test",
+        local(1),
+        2,
+    )?;
+    let coverage = root.join("coverage/coverage.json");
+    let bytes = fs::read_to_string(&coverage)?;
+    fs::write(&coverage, format!("{bytes} "))?;
+    invoke(&retry, "1", "test", local(1), 2)?;
+    fs::write(coverage, bytes)?;
+    let mut corrupt = saved;
+    corrupt["original"]["tests"][0]["duration_ms"] = 999999.into();
+    fs::write(root.join(baseline), corrupt.to_string())?;
+    invoke(&retry, "1", "test", local(1), 2)
+}

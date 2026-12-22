@@ -233,7 +233,11 @@ fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
     Ok(())
 }
 
-async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
+async fn baseline(
+    o: &Options,
+    project: &mut Project,
+    saved: Option<crate::baseline::Original>,
+) -> Result<Baseline> {
     let per_test = o.coverage == CoverageMode::PerTest;
     let imported = o
         .coverage_file
@@ -260,7 +264,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let dir = tempfile::tempdir()?;
     let capture = o.coverage != CoverageMode::Off;
     // Coverage and successful switch placement decide whether a second pass runs.
-    let pass = if !capture
+    let pass = if o.prepare_baseline.is_some()
+        || !capture
         || o.in_place
         || !project
             .sites
@@ -271,24 +276,37 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     } else {
         "1/2"
     };
-    let start = Instant::now();
-    let mut tests = original(
-        worker
-            .baseline(
-                phase,
-                pass,
-                request.clone(),
-                capture.then_some(dir.path()),
-                None,
-            )
-            .await?,
-        imported.is_some(),
-    )?;
-    let mut elapsed = start.elapsed();
+    let shared = match saved {
+        Some(saved) => saved.for_request(o, &request)?,
+        None => None,
+    };
+    let reused = shared.is_some();
+    let (mut tests, mut elapsed, saved_startup) = if let Some(original) = shared {
+        (original.tests, original.elapsed, Some(original.startup))
+    } else {
+        let start = Instant::now();
+        let tests = original(
+            worker
+                .baseline(
+                    phase,
+                    pass,
+                    request.clone(),
+                    capture.then_some(dir.path()),
+                    None,
+                )
+                .await?,
+            imported.is_some(),
+        )?;
+        (tests, start.elapsed(), None)
+    };
     let mut timeout_ms = o
         .timeout_ms
         .saturating_add((elapsed.as_secs_f64() * 1000. * o.timeout_factor) as u64);
     if !tests.iter().any(|t| t.status == "passed") {
+        ensure!(
+            o.prepare_baseline.is_none(),
+            "Cannot share a baseline without passing tests"
+        );
         // Imported locations may resolve only to excluded or skipped examples.
         // Verify the original map before treating that selection as uncovered.
         for site in project.sites.iter_mut().filter(|s| s.pending()) {
@@ -307,11 +325,20 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             ..Baseline::default()
         });
     }
-    let startup = if capture {
+    let startup = if let Some(startup) = saved_startup {
+        startup
+    } else if capture {
         Startup::load(dir.path())?
     } else {
         Startup::default()
     };
+    if let Some(path) = &o.prepare_baseline {
+        crate::baseline::save(o, path, &request, &tests, elapsed, &startup)?;
+        return Ok(Baseline {
+            tests,
+            ..Baseline::default()
+        });
+    }
     let coverage = if capture && imported.is_none() {
         Some(Coverage::load(dir.path(), per_test, false, None)?)
     } else {
@@ -468,7 +495,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         }
         switched.insert(path, code);
     }
-    if !markers.is_empty() {
+    // Even when no switch fits, verify the saved outcomes on this shard.
+    if !markers.is_empty() || reused {
         let mut response = worker
             .baseline(
                 "instrumented",
@@ -493,7 +521,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         };
         let observed = outcomes(&probe);
         ensure!(
-            outcomes(&tests) == observed,
+            outcomes(&tests) == observed
+                && (!reused || tests.len() == observed.len() && probe.len() == observed.len()),
             "Instrumented baseline ran different tests"
         );
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
@@ -926,6 +955,7 @@ pub async fn run(mut o: Options, project: Project) -> Result<bool> {
 }
 
 async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
+    let saved = crate::baseline::load(&o)?;
     ensure!(
         o.partition.is_some() || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
         "No matching mutations. Check --mutate or use --allow-empty"
@@ -937,7 +967,10 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
     {
         static_policy(&o, site)?
     }
-    if project.sites.is_empty() && (!o.dry_run_only || o.partition.is_some()) {
+    if project.sites.is_empty()
+        && o.prepare_baseline.is_none()
+        && (!o.dry_run_only || o.partition.is_some())
+    {
         return report::finish(&o, &document(&o, &[], &[]));
     }
     ensure!(
@@ -957,10 +990,10 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
         if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
             Baseline::default()
         } else {
-            baseline(&o, &mut project).await?
+            baseline(&o, &mut project, saved).await?
         },
     );
-    if o.dry_run_only {
+    if o.dry_run_only || o.prepare_baseline.is_some() {
         if !o.quiet {
             let passed = base.tests.iter().filter(|t| t.status == "passed").count();
             crate::stderr_line(if passed == 0 {

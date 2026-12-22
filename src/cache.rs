@@ -95,7 +95,38 @@ fn fingerprint(
         o.database_urls
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
+    environment_inputs(&mut h, p, false)?;
     project_inputs(h, o, p, Some(sidecar))
+}
+
+// Shared baseline evidence compares its environment separately so a mismatch
+// can run the original locally. Normal shard and incremental checks stay strict.
+pub(crate) fn environment_inputs(
+    h: &mut Sha256,
+    p: &Project,
+    normalize_bundle: bool,
+) -> Result<()> {
+    for name in [
+        "RUBYOPT",
+        "RUBYLIB",
+        "BUNDLE_GEMFILE",
+        "BUNDLE_WITHOUT",
+        "RAILS_ENV",
+        "RACK_ENV",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            if normalize_bundle
+                && name == "BUNDLE_GEMFILE"
+                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
+                && p.files.iter().any(|file| Path::new(file) == local)
+            {
+                update(h, name, local.as_os_str().as_encoded_bytes());
+            } else {
+                update(h, name, value.as_bytes())
+            }
+        }
+    }
+    Ok(())
 }
 
 // Include fixtures, configuration and plugin contents in both cache and shard
@@ -107,26 +138,6 @@ pub(crate) fn project_inputs(
     sidecar: Option<&Path>,
 ) -> Result<(String, HashMap<String, usize>)> {
     let mut offsets = HashMap::new();
-    for name in [
-        "RUBYOPT",
-        "RUBYLIB",
-        "BUNDLE_GEMFILE",
-        "BUNDLE_WITHOUT",
-        "RAILS_ENV",
-        "RACK_ENV",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            if sidecar.is_none()
-                && name == "BUNDLE_GEMFILE"
-                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
-                && p.files.iter().any(|file| Path::new(file) == local)
-            {
-                update(&mut h, name, local.as_os_str().as_encoded_bytes());
-            } else {
-                update(&mut h, name, value.as_bytes())
-            }
-        }
-    }
     let tests: HashSet<_> = p.tests.iter().collect();
     let json = o
         .json_file
@@ -140,7 +151,10 @@ pub(crate) fn project_inputs(
         .event_dir
         .clone()
         .unwrap_or_else(|| o.output.join("events"));
+    // Preparation fingerprints every in-tree ID list before shard selection.
+    // Consumers must include those same files, even their own list.
     let ids_file = if sidecar.is_none()
+        && o.baseline_file.is_none()
         && let Some(ids) = &o.ids_file
     {
         let root = std::env::current_dir()?;
@@ -158,14 +172,15 @@ pub(crate) fn project_inputs(
     };
     for file in &p.files {
         let path = Path::new(file);
-        if path == o.incremental_file
-            || Some(path) == sidecar
-            || ids_file.as_deref() == Some(path)
-            || path == o.output.join("project.json")
-            || path == json
-            || path == html
-            || path.starts_with(&events) && path.extension().is_some_and(|ext| ext == "json")
-            || o.log_file.as_deref() == Some(path)
+        if !tests.contains(file)
+            && (path == o.incremental_file
+                || Some(path) == sidecar
+                || ids_file.as_deref() == Some(path)
+                || path == o.output.join("project.json")
+                || path == json
+                || path == html
+                || path.starts_with(&events) && path.extension().is_some_and(|ext| ext == "json")
+                || o.log_file.as_deref() == Some(path))
         {
             continue;
         }
@@ -464,6 +479,7 @@ mod tests {
             tests: vec!["test.rb".into()],
             sites: vec![],
             runtime: "4.0".to_owned(),
+            ruby_build: String::new(),
             merge_base: None,
         };
         Ok((dir, o, p))
@@ -505,6 +521,19 @@ mod tests {
         cache.finish(&json!({}))?;
         drop(cache);
         assert!(Cache::open(&o, &p)?.reuse(&mut site(&p, 0)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn selected_test_bytes_always_affect_shard_inputs() -> Result<()> {
+        let (_dir, mut o, mut p) = fixture()?;
+        p.tests = vec![p.files[1].clone()];
+        o.incremental = false;
+        o.incremental_file = PathBuf::from(&p.tests[0]);
+        let snapshot = || project_inputs(Sha256::new(), &o, &p, None);
+        let before = snapshot()?.0;
+        fs::write(&p.tests[0], "require 'minitest' # changed setup")?;
+        assert_ne!(before, snapshot()?.0);
         Ok(())
     }
 

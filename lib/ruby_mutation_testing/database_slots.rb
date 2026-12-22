@@ -1,0 +1,74 @@
+# frozen_string_literal: true
+
+require "rails"
+require "active_record"
+require "active_record/database_configurations"
+
+module RubyMutationTesting
+  # Render the same ERB, shared settings, URL overrides and hidden connections
+  # that Rails uses. Do this before booting any parallel suite.
+  module DatabaseSlots
+    ENDPOINT = %i[adapter database host hostaddr port socket service username].freeze
+    TEST_NAME = /(?:\A|[_.-])test(?:[_.-]|[0-9]|\z)/
+
+    def self.current(shared)
+      raw = Rails::Application::Configuration.new(Pathname.pwd).database_configuration
+      configs = ActiveRecord::DatabaseConfigurations.new(raw).configs_for(env_name: "test", include_hidden: true)
+      endpoints = configs.to_h do |config|
+        [config.name, config.configuration_hash.values_at(*ENDPOINT)]
+      end
+      raise "Missing Rails database configuration" unless endpoints.key?("primary") && endpoints.size == configs.size
+
+      shared.each { |name| check_reader(endpoints.fetch(name)) }
+      WorkerDatabase.new(ENV["DATABASE_URL"], []).check(configs.find { it.name == "primary" }) if ENV["DATABASE_URL"]
+      endpoints
+    rescue StandardError, SyntaxError
+      raise "Cannot verify Rails test connections. Check database.yml and --shared-read-only names.", cause: nil
+    end
+
+    def self.check_reader(endpoint)
+      adapter, database, *, user = endpoint
+      return if adapter == "postgresql" && !user.to_s.empty? && test_database?(database)
+
+      raise "Expected a named PostgreSQL test database and login"
+    end
+
+    def self.test_database?(database)
+      database.is_a?(String) && database.match?(TEST_NAME) && database.match?(/\A[A-Za-z0-9_.-]{1,63}\z/)
+    end
+
+    # Only this disposable planning process changes its slot environment.
+    # Return just endpoint fields for the pool guard, never passwords.
+    def self.plan(slots, shared)
+      endpoints = slots.map.with_index(1) do |values, id|
+        ENV.update(values.to_h)
+        ENV["RMT_WORKER"] = id.to_s
+        current(shared)
+      end
+      return "database-configuration" unless endpoints.all? { it.keys.sort == endpoints.first.keys.sort }
+      return "database-overlap" unless isolated?(endpoints, shared)
+
+      endpoints
+    rescue StandardError, SyntaxError
+      "database-configuration"
+    end
+
+    def self.test_name(adapter, database)
+      return unless %w[postgresql mysql2 trilogy sqlite3].include?(adapter)
+
+      name = adapter == "sqlite3" ? File.basename(database) : database
+      name.downcase if test_database?(name)
+    end
+
+    def self.isolated?(slots, shared)
+      readers = slots.first.slice(*shared)
+      owners = readers.values.to_h { |endpoint| [endpoint[1].downcase, :shared] }
+      slots.each_with_index.all? do |endpoints, index|
+        endpoints.slice(*shared) == readers && endpoints.except(*shared).values.all? do |adapter, database, *|
+          name = test_name(adapter, database)
+          name && (owners[name] ||= index) == index
+        end
+      end
+    end
+  end
+end

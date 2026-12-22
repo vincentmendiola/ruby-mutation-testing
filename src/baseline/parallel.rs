@@ -67,6 +67,7 @@ pub async fn run(
         count = count.min(o.baseline_shards.unwrap_or(count));
     }
     if o.fixed_database()
+        && !o.rails_slots()
         && !o
             .baseline_resource
             .iter()
@@ -104,7 +105,34 @@ pub async fn run(
         log(o, "workers=1 reason=selection")?;
         return Ok(None);
     }
-    log(o, &format!("reuse=local workers={}", batches.len()))?;
+    let count = batches.len();
+    let bindings = (1..=count)
+        .map(|id| resources(o, id as u32, count))
+        .collect::<Result<Vec<_>>>()?;
+    let mut databases = Value::Null;
+    if o.rails_slots() {
+        let result = worker
+            .run(
+                json!({"verify_database_slots": bindings}),
+                None,
+                o.baseline_timeout.saturating_mul(1000),
+            )
+            .await?;
+        databases = result.database_slots;
+        if !databases
+            .as_array()
+            .is_some_and(|slots| slots.len() == count && slots.iter().all(Value::is_object))
+        {
+            let reason = if databases == "database-overlap" {
+                "database-overlap (isolate every writable database, including hidden connections)"
+            } else {
+                "database-configuration (check test names, URL overrides and shared readers in database.yml)"
+            };
+            log(o, &format!("workers=1 reason={reason}"))?;
+            return Ok(None);
+        }
+    }
+    log(o, &format!("reuse=local workers={count}"))?;
     let progress = tempfile::tempdir()?;
     if let Some(state) = &o.compact {
         state.lock().unwrap().baseline = Some(BaselineProgress::parallel(
@@ -115,11 +143,13 @@ pub async fn run(
     }
     let mut tasks = JoinSet::new();
     let files = Arc::new(project.files.clone());
-    let count = batches.len();
-    for (index, ids) in batches.into_iter().enumerate() {
+    for (index, (ids, resources)) in batches.into_iter().zip(bindings).enumerate() {
         let id = index + 1;
         let mut batch = json!({"files":request["files"], "tests":ids, "full_suite":true,
             "bail":false,"track_tests":false,"exclude_test":o.exclude_test,"exclude_tag":o.exclude_tag});
+        if !databases.is_null() {
+            batch["slot_databases"] = databases[index].take();
+        }
         if o.compact.is_some() {
             batch["progress"] = json!(progress.path().join(id.to_string()));
         }
@@ -132,7 +162,7 @@ pub async fn run(
                 Ok::<_, anyhow::Error>((ws, child, options))
             })
             .await??;
-            child.baseline_resources = resources(&options, id as u32, count)?;
+            child.baseline_resources = resources;
             prepare(&options, &mut child).await?;
             let dir = tempfile::tempdir()?;
             let start = Instant::now();

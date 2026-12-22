@@ -5550,7 +5550,12 @@ end
 
 #[test]
 fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result<()> {
-    let spec = SPEC.replace("expect(", r#"record_worker if ENV["WORKERS"]; expect("#);
+    let spec = SPEC
+        .replace(
+            "require \"age\"",
+            "require \"age\"\nrequire_relative \"../config/environment\"",
+        )
+        .replace("expect(", r#"record_worker if ENV["WORKERS"]; expect("#);
     let dir = project(CODE, "spec/age_spec.rb", &spec)?;
     let root = dir.path();
     fs::write(root.join("spec/other_spec.rb"), spec)?;

@@ -34,6 +34,8 @@ pub struct Summary {
 pub struct Response {
     pub summary: Option<Summary>,
     pub baseline_runtime: Option<String>,
+    #[serde(default)]
+    pub database_slots: Value,
     pub tests: Vec<Test>,
     #[serde(default)]
     pub probes: std::collections::HashMap<usize, std::collections::BTreeMap<String, u64>>,
@@ -321,6 +323,11 @@ impl Worker {
         }
         request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
         request["shared_read_only"] = json!(self.options.shared_read_only);
+        if request.get("slot_databases").is_some()
+            || (!self.options.shared_read_only.is_empty() && self.options.rails_slots())
+        {
+            request["rails_slots"] = json!(true);
+        }
         request["preload"] = json!(preload);
         request["runner_log"] = json!(self.options.runner_output.is_some());
         if !self.options.plugin.is_empty() {

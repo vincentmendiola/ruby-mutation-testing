@@ -108,6 +108,32 @@ module RubyMutationTesting
   # The connection notification fires after Rails caches the pool configuration
   # and is skipped on retries. Check the exact configuration before registration.
   WorkerDatabase = Data.define(:urls, :shared) do
+    def self.install_for(request)
+      shared = request.fetch("shared_read_only", [])
+      if request["rails_slots"]
+        require_relative "database_slots"
+        endpoints = request.fetch("slot_databases") { DatabaseSlots.current(shared) }
+      else
+        endpoints = worker_urls(request.fetch("database_names", []))
+      end
+      return unless endpoints
+
+      require "active_support"
+      new(endpoints, shared).install
+    end
+
+    def self.worker_urls(names)
+      if names.size <= 1
+        url = ENV["RMT_DATABASE_URL"]&.sub("{worker}", ENV.fetch("RMT_WORKER"))
+        return url || ENV.fetch("DATABASE_URL", nil)
+      end
+
+      names.to_h do |name|
+        key = name == "primary" ? "RMT_DATABASE_URL" : "RMT_#{name.upcase}_DATABASE_URL"
+        [name, ENV.fetch(key).sub("{worker}", ENV.fetch("RMT_WORKER"))]
+      end
+    end
+
     def install
       guard = self
       hook = Module.new do
@@ -127,11 +153,8 @@ module RubyMutationTesting
 
     def check(config)
       url = urls.is_a?(Hash) ? named_url(config) : urls
-      expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
-      endpoint = %i[adapter database host hostaddr port socket service]
       read_only = shared.include?(config.name)
-      endpoint << :username if read_only
-      unless config.configuration_hash.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
+      unless matches?(config, url, read_only)
         raise "Active Record did not select the worker database. Check database.yml and named database URLs."
       end
       return unless read_only
@@ -141,6 +164,15 @@ module RubyMutationTesting
     end
 
     private
+
+    def matches?(config, url, read_only)
+      return config.configuration_hash.values_at(*DatabaseSlots::ENDPOINT) == url if url.is_a?(Array)
+
+      expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
+      endpoint = %i[adapter database host hostaddr port socket service]
+      endpoint << :username if read_only
+      config.configuration_hash.values_at(*endpoint) == expected.configuration_hash.values_at(*endpoint)
+    end
 
     def named_url(config)
       return urls.fetch(config.name) if config.env_name == "test" && urls.key?(config.name)
@@ -320,16 +352,13 @@ module RubyMutationTesting
     end
 
     def run
-      ENV["RAILS_ENV"] = ENV["RACK_ENV"] = "test"
-      ENV["MT_CPU"] = ENV["PARALLEL_WORKERS"] = "1"
-      ENV["RMT_WORKER"] = @request.fetch("worker", 0).to_s
-      $LOAD_PATH.unshift(*%w[lib test spec].map { |dir| File.expand_path(dir) })
-
-      case @request.fetch("runner")
-      when "minitest" then require "minitest"
-      when "rspec" then require "rspec/core"
-      else raise "Expected minitest or rspec"
+      prepare_environment
+      if (slots = @request["verify_database_slots"])
+        require_relative "database_slots"
+        return write(database_slots: DatabaseSlots.plan(slots, @request.fetch("shared_read_only")))
       end
+
+      load_runner
       # SimpleCov installs its RSpec around hook only when RSpec is already loaded.
       start_coverage if @request["coverage_dir"]
       guard_database
@@ -436,6 +465,21 @@ module RubyMutationTesting
 
     private
 
+    def prepare_environment
+      ENV["RAILS_ENV"] = ENV["RACK_ENV"] = "test"
+      ENV["MT_CPU"] = ENV["PARALLEL_WORKERS"] = "1"
+      ENV["RMT_WORKER"] = @request.fetch("worker", 0).to_s
+      $LOAD_PATH.unshift(*%w[lib test spec].map { |dir| File.expand_path(dir) })
+    end
+
+    def load_runner
+      case @request.fetch("runner")
+      when "minitest" then require "minitest"
+      when "rspec" then require "rspec/core"
+      else raise "Expected minitest or rspec"
+      end
+    end
+
     def run_rspec(files, tests, locations)
       require_relative "rspec_adapter"
       RSpec.configuration.dry_run = true if @request["dry_run"]
@@ -472,20 +516,7 @@ module RubyMutationTesting
     end
 
     def guard_database
-      return unless @request["rails"]
-
-      url = ENV["RMT_DATABASE_URL"]&.sub("{worker}", ENV.fetch("RMT_WORKER")) || ENV.fetch("DATABASE_URL", nil)
-      return unless url
-
-      names = @request.fetch("database_names", [])
-      if names.size > 1
-        url = names.to_h do |name|
-          key = name == "primary" ? "RMT_DATABASE_URL" : "RMT_#{name.upcase}_DATABASE_URL"
-          [name, ENV.fetch(key).sub("{worker}", ENV.fetch("RMT_WORKER"))]
-        end
-      end
-      require "active_support"
-      WorkerDatabase.new(url, @request.fetch("shared_read_only", [])).install
+      WorkerDatabase.install_for(@request) if @request["rails"]
     end
   end
 end

@@ -409,7 +409,7 @@ module RubyMutationTesting
       adapter.fast_first(@request["fast_first"]) if @request["fast_first"]
       only = tests.to_set if @request["full_suite"]
       adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)
-      adapter.run(files, only ? [] : tests, @request["bail"], locations)
+      adapter.run(files, tests, @request["bail"], locations)
       @context_groups = adapter.context_groups if @probes
     end
 

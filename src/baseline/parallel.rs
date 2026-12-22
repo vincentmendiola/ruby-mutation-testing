@@ -123,8 +123,13 @@ async fn database_slots(
     }
     let reason = if databases == "database-overlap" {
         "database-overlap (isolate every writable database, including hidden connections)"
+            .to_owned()
+    } else if let Some(name) = databases["invalid_connection"].as_str()
+        && regex::Regex::new(r"^[a-z][a-z0-9_]{0,62}$")?.is_match(name)
+    {
+        format!("database-configuration ({name} expected a test database on a supported adapter)")
     } else {
-        "database-configuration (check test names, URL overrides and shared readers in database.yml)"
+        "database-configuration (check test names, URL overrides and shared readers in database.yml)".to_owned()
     };
     let status = if consumers {
         "instrumentation=local"

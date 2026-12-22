@@ -384,7 +384,9 @@ async fn baseline(
     let dir = tempfile::tempdir()?;
     let capture = o.coverage != CoverageMode::Off;
     // Coverage and successful switch placement decide whether a second pass runs.
-    let eligible = o.share_instrumentation
+    // A local retry has already reported why it discarded the common plan.
+    let requested = o.share_instrumentation && (o.prepare_baseline.is_some() || common.is_some());
+    let eligible = requested
         && !narrowed
         && o.pr.is_none()
         && o.plugin.is_empty()
@@ -399,6 +401,9 @@ async fn baseline(
     let slots = if eligible {
         crate::baseline::parallel::consumer_slots(o, &mut worker).await?
     } else {
+        if requested {
+            crate::baseline::log(o, "instrumentation=local reason=selection-or-settings")?;
+        }
         None
     };
     let share = slots.is_some();
@@ -517,9 +522,6 @@ async fn baseline(
     if let Some(path) = &o.prepare_baseline
         && !share
     {
-        if o.share_instrumentation {
-            crate::baseline::log(o, "instrumentation=local reason=selection-or-settings")?;
-        }
         save(path, None)?;
         return Ok(Baseline {
             tests,
@@ -545,7 +547,7 @@ async fn baseline(
         }
         Some(std::mem::replace(&mut project.sites, full))
     } else {
-        if o.share_instrumentation && o.baseline_file.is_some() {
+        if share && common.is_some() {
             crate::baseline::log(o, "instrumentation=local reason=no-matching-plan")?;
         }
         None

@@ -19,6 +19,7 @@ module RubyMutationTesting
       end
       raise "Missing Rails database configuration" unless endpoints.key?("primary") && endpoints.size == configs.size
 
+      yield endpoints if block_given?
       validate_readers(endpoints, shared)
       WorkerDatabase.new(ENV["DATABASE_URL"], []).check(configs.find { it.name == "primary" }) if ENV["DATABASE_URL"]
       endpoints
@@ -60,10 +61,11 @@ module RubyMutationTesting
         ENV.update(values.to_h)
         # Each numbered consumer starts its worker IDs over at one.
         ENV["RMT_WORKER"] = consumers ? "1" : id.to_s
-        slot = current(shared)
-        return "database-configuration" unless slot.values.all? { |adapter, db, *| test_name(adapter, db) }
-
-        slot
+        current(shared) do |connections|
+          connections.each do |name, (adapter, database, *)|
+            return { invalid_connection: name } unless test_name(adapter, database)
+          end
+        end
       end
       return "database-configuration" unless endpoints.all? { it.keys.sort == endpoints.first.keys.sort }
       return "database-overlap" unless isolated?(endpoints, shared)

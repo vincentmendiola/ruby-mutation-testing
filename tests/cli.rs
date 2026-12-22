@@ -3765,6 +3765,58 @@ fn shared_read_only_database_config_checks_names() -> Result<()> {
 }
 
 #[test]
+fn shared_baseline_allows_for_a_slower_consumer_pass() -> Result<()> {
+    let dir = project(
+        "def fee(n)\n  n + 1\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it "accepts either arithmetic result" do
+    sleep 1.3 if File.file?(ENV.fetch("SAVED_ORIGINAL", ""))
+    expect(fee(3)).to be_a(Integer)
+  end
+end"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let saved = "reports/original.json";
+    for flag in ["--prepare-baseline", "--baseline-file"] {
+        let output = cli(root)?
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .env("SAVED_ORIGINAL", root.join(saved))
+            .args([
+                "run",
+                "--shard",
+                "1/1",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--exclude",
+                "MethodBody,NumericLiteral",
+                "--timeout-ms",
+                "300",
+                "--example-timeout-ms",
+                "auto",
+                "--reporters",
+                "progress-compact,json",
+                flag,
+                saved,
+            ])
+            .output()?;
+        let log = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{log}");
+        if flag == "--baseline-file" {
+            assert!(
+                log.contains("reuse=shared") && log.contains("Survived=1"),
+                "{log}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn selected_timeout_accounts_for_slow_covering_tests() -> Result<()> {
     for (file, tests, status) in [
         (

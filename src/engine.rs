@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinSet};
 
@@ -201,6 +201,7 @@ struct Baseline {
     tests: Vec<Test>,
     files: Vec<String>,
     timeout_ms: u64,
+    shared_probe_timeout_ms: u64,
     overhead_ms: u64,
     durations: HashMap<String, u64>,
     switched: HashMap<String, String>,
@@ -209,6 +210,16 @@ struct Baseline {
 }
 
 impl Baseline {
+    fn timeout_for(&self, o: &Options, tests: &Value, eligible_count: usize) -> u64 {
+        if tests
+            .as_array()
+            .is_some_and(|ids| ids.len() == eligible_count)
+        {
+            return self.timeout_ms.max(self.shared_probe_timeout_ms);
+        }
+        self.selected_timeout(o, tests).unwrap_or(self.timeout_ms)
+    }
+
     fn selected_timeout(&self, o: &Options, tests: &Value) -> Option<u64> {
         let floor = o.selected_timeout_floor_ms?;
         let ids = tests.as_array()?;
@@ -365,9 +376,12 @@ async fn baseline(
         )?;
         (tests, start.elapsed(), None)
     };
-    let mut timeout_ms = o
-        .timeout_ms
-        .saturating_add((elapsed.as_secs_f64() * 1000. * o.timeout_factor) as u64);
+    let suite_timeout = |duration: Duration| {
+        o.timeout_ms
+            .saturating_add((duration.as_secs_f64() * 1000. * o.timeout_factor) as u64)
+    };
+    let mut timeout_ms = suite_timeout(elapsed);
+    let mut shared_probe_timeout_ms = 0;
     if !tests.iter().any(|t| t.status == "passed") {
         ensure!(
             o.prepare_baseline.is_none(),
@@ -573,6 +587,7 @@ async fn baseline(
     }
     // Even when no switch fits, verify the saved outcomes on this shard.
     if !markers.is_empty() || reused {
+        let start = Instant::now();
         let mut response = worker
             .baseline(
                 "instrumented",
@@ -582,6 +597,7 @@ async fn baseline(
                 Some(&tests),
             )
             .await?;
+        let probe_elapsed = start.elapsed();
         ensure!(
             response.timeout.is_none(),
             "Instrumented baseline timed out"
@@ -602,6 +618,10 @@ async fn baseline(
                 && (!reused || tests.len() == observed.len() && probe.len() == observed.len()),
             "Instrumented baseline ran different tests"
         );
+        // Only the local pass measures contention among consumers of a shared run.
+        if reused {
+            shared_probe_timeout_ms = suite_timeout(probe_elapsed);
+        }
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
         let boot = Startup::load(branch_dir.path())?;
         for (i, line, col) in markers {
@@ -789,10 +809,9 @@ async fn baseline(
             false,
         )?;
         elapsed = start.elapsed();
-        timeout_ms = timeout_ms.max(
-            o.timeout_ms
-                .saturating_add((elapsed.as_secs_f64() * 1000. * o.timeout_factor) as u64),
-        );
+        timeout_ms = timeout_ms.max(suite_timeout(elapsed));
+        // This local rerun replaced the narrower shared selection.
+        shared_probe_timeout_ms = 0;
     }
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
     let mut durations = HashMap::new();
@@ -821,6 +840,7 @@ async fn baseline(
         files,
         tests,
         timeout_ms,
+        shared_probe_timeout_ms,
         switched,
         switch_ids,
         fallbacks,
@@ -975,7 +995,7 @@ async fn execute(
         } else {
             site.record.get("coveredBy").unwrap_or(&all_tests)
         };
-        let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
+        let timeout_ms = base.timeout_for(&o, tests, eligible_count);
         let files = site
             .file_scope
             .as_ref()
@@ -1398,6 +1418,29 @@ mod tests {
             .collect();
         assert_eq!(weights, [2, 90, 92, 92]);
         Ok(())
+    }
+
+    #[test]
+    fn shared_probe_extends_only_the_full_selection_deadline() {
+        let mut base = Baseline {
+            timeout_ms: 5000,
+            shared_probe_timeout_ms: 8000,
+            ..Default::default()
+        };
+        let mut o = Options::try_parse_from(["run", "--timeout-ms", "250"]).unwrap();
+        let full = json!(["fast", "slow"]);
+        let subset = json!(["fast"]);
+        assert_eq!(base.timeout_for(&o, &full, 2), 8000);
+        assert_eq!(base.timeout_for(&o, &subset, 2), 5000);
+
+        base.durations = HashMap::from([("fast".into(), 1), ("slow".into(), 2001)]);
+        o.selected_timeout_floor_ms = Some(800);
+        assert_eq!(base.timeout_for(&o, &subset, 2), 800);
+        assert_eq!(base.timeout_for(&o, &full, 2), 8000);
+        o.selected_timeout_floor_ms = Some(9000);
+        assert_eq!(base.timeout_for(&o, &subset, 2), 5000);
+        base.shared_probe_timeout_ms = 4000;
+        assert_eq!(base.timeout_for(&o, &full, 2), 5000);
     }
 
     #[test]

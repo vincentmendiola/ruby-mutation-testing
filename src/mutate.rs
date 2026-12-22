@@ -23,6 +23,8 @@ pub struct Mutation {
     pub static_site: bool,
     #[serde(skip)]
     pub array_entry: Option<usize>,
+    #[serde(skip)]
+    pub default_definition_line: Option<usize>,
 }
 
 // (compiled start, template start, length), in bytes
@@ -325,6 +327,19 @@ impl Catalog<'_, '_> {
             .map(|first| first.location())
             .filter(|loc| loc.start_line() == loc.end_line())
             .map(|loc| loc.start_line() as usize);
+        // A mutation within method parameters edits a default expression.
+        let default_definition_line = self
+            .parents
+            .iter()
+            .rev()
+            .find_map(|node| node.as_def_node())
+            .filter(|def| {
+                def.parameters().is_some_and(|params| {
+                    let loc = params.location();
+                    loc.start() as usize <= start && end <= loc.end() as usize
+                })
+            })
+            .map(|def| def.location().start_line() as usize);
         self.edits.push(Mutation {
             start,
             end,
@@ -333,6 +348,7 @@ impl Catalog<'_, '_> {
             ignored: None,
             static_site,
             array_entry,
+            default_definition_line,
         });
     }
 }

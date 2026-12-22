@@ -139,8 +139,7 @@ module RubyMutationTesting
     end
 
     def diagnostic_text(text)
-      text.encode("UTF-8", invalid: :replace, undef: :replace)
-          .gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
+      @runner.utf8_message(text).gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
     end
 
     def start(notification)

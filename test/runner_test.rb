@@ -7,16 +7,28 @@ require "tmpdir"
 
 require_relative "../lib/ruby_mutation_testing/runner"
 
-# Overlapping test lifetimes make even a joined child ambiguous.
+# Pause one start callback at the thread snapshot and start a second example.
 tracker = RubyMutationTesting::ProbeTracker.new
+paused = Queue.new
+resume = Queue.new
+example = Thread.new do
+  starting = TracePoint.new(:c_call) do |event|
+    next unless event.method_id == :list && event.self == Thread
+
+    paused << true
+    resume.pop
+  end
+  starting.enable(target_thread: Thread.current) { tracker.start }
+  RubyMutationTesting.record_probe?(1)
+  tracker.finish("first")
+end
+raise "Missing start snapshot" unless paused.pop(timeout: 5)
+
 tracker.start
 RubyMutationTesting.record_probe?(1)
-Thread.new do
-  tracker.start
-  RubyMutationTesting.record_probe?(1)
-  tracker.finish("second")
-end.value
-tracker.finish("first")
+resume << true
+example.value
+tracker.finish("second")
 raise tracker.counts.inspect unless tracker.counts.empty?
 
 # Force a live child to visit the same switch and finish during aggregation.

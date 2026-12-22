@@ -23,12 +23,15 @@ module RubyMutationTesting
   class ProbeTracker
     def initialize
       @counts = Hash.new { |sites, id| sites[id] = Hash.new(0) }
+      @lifecycle = Mutex.new
     end
 
     def start
-      @overlap = true if @current
+      @lifecycle.synchronize do
+        @overlap = true if @current
+        @current = Fiber[:rmt_probe_hits] = {}
+      end
       @existing = Thread.list
-      @current = Fiber[:rmt_probe_hits] = {}
     end
 
     def finish(test_id)
@@ -40,9 +43,11 @@ module RubyMutationTesting
       candidates = scope.dup
       outside = @existing + Thread.list
       Fiber[:rmt_probe_hits] = nil
-      return unless scope.equal?(@current)
+      @lifecycle.synchronize do
+        return unless scope.equal?(@current)
 
-      @current = nil
+        @current = nil
+      end
       candidates.each do |thread, hits|
         next if thread != Thread.current && outside.include?(thread)
 

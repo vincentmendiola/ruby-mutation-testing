@@ -313,6 +313,48 @@ fn costs(
     Ok(estimates)
 }
 
+// One baseline-only wrapper for all counterless parts of a continued string.
+// Keep the string itself (and its line numbers) intact. Ruby evaluates array
+// elements left to right, so an exception or nonlocal exit skips the second hit.
+fn probe_strings(
+    code: &str,
+    fragments: Vec<mutate::StringProbe>,
+    needs_probe: &BTreeSet<usize>,
+    sites: &[Site],
+    groups: &mut HashMap<usize, Vec<usize>>,
+) -> Option<String> {
+    let mut insertions = vec![];
+    for mut fragment in fragments {
+        fragment
+            .ids
+            .retain(|id| needs_probe.contains(id) && sites[*id].record.get("coveredBy").is_none());
+        let Some(&id) = fragment.ids.first() else {
+            continue;
+        };
+        // Completion counters follow the real site IDs in the runner response.
+        let done = sites.len() + id;
+        insertions.push((
+            fragment.start,
+            format!("(::ENV['RMT_ACTIVE'] == '{id}' ? nil : ([("),
+        ));
+        insertions.push((fragment.end, format!("), (defined?(::RubyMutationTesting.record_probe?) && ::RubyMutationTesting.record_probe?({done}))][0]))")));
+        groups.insert(id, fragment.ids);
+    }
+    if insertions.is_empty() {
+        return None;
+    }
+    insertions.sort_by_key(|(offset, _)| *offset);
+    let mut output = String::new();
+    let mut cursor = 0;
+    for (offset, snippet) in insertions {
+        output.push_str(&code[cursor..offset]);
+        output.push_str(&snippet);
+        cursor = offset;
+    }
+    output.push_str(&code[cursor..]);
+    Some(output)
+}
+
 async fn baseline(
     o: &Options,
     project: &mut Project,
@@ -525,6 +567,7 @@ async fn baseline(
     let mut switched = HashMap::new();
     let mut switch_ids = HashSet::new();
     let mut markers = vec![];
+    let mut string_groups = HashMap::new();
     let branch_dir = tempfile::tempdir()?;
     // Quote the absolute path for Ruby, including interpolation characters.
     let probe_dir =
@@ -546,14 +589,31 @@ async fn baseline(
             }
             continue;
         }
-        let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
+        let mut fragments = vec![];
+        let Some((code, placed)) = mutate::instrument_with_strings(source, &edits, &mut fragments)
+        else {
             continue;
         };
+        let strings = if per_test {
+            probe_strings(
+                &code,
+                fragments,
+                &needs_probe,
+                &project.sites,
+                &mut string_groups,
+            )
+        } else {
+            None
+        };
+        if placed.is_empty() && strings.is_none() {
+            continue;
+        }
+        let baseline_code = strings.as_deref().unwrap_or(&code);
         // Count switches with missing or broad line evidence only in the disabled
         // baseline. Keep the actual preloader source free of tracing calls.
-        let disabled = if placed.iter().any(|id| needs_probe.contains(id)) {
+        let disabled = if strings.is_some() || placed.iter().any(|id| needs_probe.contains(id)) {
             request["track_probes"] = json!(per_test);
-            pattern.replace_all(&code, |m: &regex::Captures| {
+            pattern.replace_all(baseline_code, |m: &regex::Captures| {
                 if let Ok(id) = m[1].parse::<usize>()
                     && needs_probe.contains(&id)
                 {
@@ -577,13 +637,15 @@ async fn baseline(
             workspace.restore(&path, source)?;
             continue;
         }
-        switch_ids.extend(placed);
         for (n, line) in disabled.lines().enumerate() {
             for m in pattern.captures_iter(line) {
                 markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
             }
         }
-        switched.insert(path, code);
+        if !placed.is_empty() {
+            switch_ids.extend(placed);
+            switched.insert(path, code);
+        }
     }
     // Even when no switch fits, verify the saved outcomes on this shard.
     if !markers.is_empty() || reused {
@@ -624,7 +686,15 @@ async fn baseline(
         }
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
         let boot = Startup::load(branch_dir.path())?;
-        for (i, line, col) in markers {
+        let site_count = project.sites.len();
+        for (i, id, line, col) in markers.iter().flat_map(|(id, line, col)| {
+            string_groups
+                .get(id)
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(id))
+                .iter()
+                .map(move |&i| (i, *id, *line, *col))
+        }) {
             let site = &mut project.sites[i];
             let hits = branches.branch_hits(&site.path, line, col);
             ensure!(
@@ -642,7 +712,7 @@ async fn baseline(
             if needs_probe.contains(&i)
                 && branch_dir
                     .path()
-                    .join(format!("outside-{i}"))
+                    .join(format!("outside-{id}"))
                     .try_exists()?
             {
                 // No parent counter can establish how a child used the code.
@@ -657,10 +727,16 @@ async fn baseline(
                 needs_probe.remove(&i);
                 continue;
             }
+            if string_groups.contains_key(&id) && probes.get(&id) != probes.get(&(site_count + id))
+            {
+                site.record["coverageReason"] = json!("Continued string did not finish evaluating");
+                needs_probe.remove(&i);
+                continue;
+            }
             // A known conflicting visit invalidates line evidence even when
             // a hook or another thread prevents a complete attribution.
             if let Some(ids) = site.record["coveredBy"].as_array()
-                && let Some(counts) = probes.get(&i)
+                && let Some(counts) = probes.get(&id)
                 && counts.keys().any(|id| {
                     !inactive.contains(id)
                         && ids
@@ -685,7 +761,7 @@ async fn baseline(
                 if measured
                     && per_test
                     && total > 0
-                    && let Some(counts) = probes.get(&i)
+                    && let Some(counts) = probes.get(&id)
                     && counts.keys().all(|id| observed.contains_key(id))
                     && counts.values().sum::<u64>() == total
                 {

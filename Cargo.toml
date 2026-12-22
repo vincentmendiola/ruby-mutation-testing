@@ -1,6 +1,6 @@
 [package]
 name = "ruby-mutation-testing"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "Mutation testing for Ruby and Rails with Minitest and RSpec"
 repository = "https://github.com/yknx4/ruby-mutation-testing"

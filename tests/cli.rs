@@ -338,13 +338,22 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
                 "--shard",
                 number,
                 "--reporters",
-                "json",
+                if number == "1/2" {
+                    "progress,json"
+                } else {
+                    "progress-append-only,json"
+                },
             ])
             .output()?;
+        let log = String::from_utf8(out.stderr)?;
+        ensure!(out.status.success(), "{log}");
+        let prefix = format!("shard {number} ");
         ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            log.ends_with('\n')
+                && log.lines().all(|line| line.starts_with(&prefix))
+                && log.contains(&format!("{prefix}baseline original"))
+                && log.contains(&format!("{prefix}[1/")),
+            "{log}"
         );
         Ok(())
     };

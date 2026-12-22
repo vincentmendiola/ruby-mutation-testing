@@ -734,10 +734,10 @@ pub async fn run(o: Options, mut project: Project) -> Result<bool> {
     );
     if o.dry_run_only {
         if !o.quiet {
-            eprintln!(
+            crate::stderr_line(format!(
                 "Original suite passed ({} tests). No mutations executed.",
                 base.tests.len()
-            );
+            ))?;
         }
         return Ok(true);
     }

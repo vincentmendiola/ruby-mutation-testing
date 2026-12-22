@@ -65,6 +65,13 @@ pub fn event(o: &Options, index: usize, name: &str, payload: &Value) -> Result<(
     Ok(())
 }
 
+fn inline_progress(o: &Options) -> bool {
+    o.shard.is_none()
+        && o.reporter("progress")
+        && !o.reporter("progress-append-only")
+        && io::stderr().is_terminal()
+}
+
 pub fn progress(
     o: &Options,
     file: &str,
@@ -94,10 +101,17 @@ pub fn progress(
             }
         );
     }
-    if o.reporter("progress-append-only") || o.reporter("progress") && !io::stderr().is_terminal() {
-        eprintln!("[{completed}/{total}] {status} {}", file.escape_default());
-    } else if o.reporter("progress") {
+    if inline_progress(o) {
         eprint!("\r[{completed}/{total}] mutations tested");
+    } else if o.reporter("progress") || o.reporter("progress-append-only") {
+        let prefix = o
+            .shard
+            .as_ref()
+            .map_or_else(String::new, |s| format!("shard {s} "));
+        crate::stderr_line(format!(
+            "{prefix}[{completed}/{total}] {status} {}",
+            file.escape_default()
+        ))?;
     }
     Ok(())
 }
@@ -279,7 +293,7 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
     let passed = o
         .threshold
         .is_none_or(|threshold| value.is_some_and(|v| v >= threshold));
-    if !o.quiet && (o.reporter("dots") || o.reporter("progress") && io::stderr().is_terminal()) {
+    if !o.quiet && (o.reporter("dots") || inline_progress(o)) {
         eprintln!();
     }
     if o.reporter("json") {

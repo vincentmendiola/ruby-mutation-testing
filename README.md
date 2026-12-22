@@ -78,7 +78,7 @@ To distribute mutations across CI jobs, use [numbered shards or ID lists](docs/r
 | Check code | `--build-command` prepares the copy. Repeat `--checker` with project commands. Exit 0 is clean, 1 emits stable line diagnostics, other failures abort. New diagnostics become CompileError. |
 | Extend | [Ruby plugins](docs/plugins.md) support ignore, checker, runner and reporter hooks. |
 
-With `progress`, `progress-append-only` or `--verbose`, stderr shows each baseline phase, shard, elapsed time and completed tests every 10 seconds. The selected count stays `?` until known. Full-suite fallbacks explain why imported coverage could not narrow the run. On timeout, look for the last RSpec scoped ID or Minitest source location when available. Generated test names can contain arguments, so progress omits them.
+With `progress`, `progress-append-only` or `--verbose`, stderr shows each baseline phase, shard, elapsed time and completed tests every 10 seconds. Numbered shards write one line per mutation, such as `shard 2/4 [3/10] Killed lib/age.rb`, so each counter belongs to a specific shard even in a shared CI log. The selected count stays `?` until known. Full-suite fallbacks explain why imported coverage could not narrow the run. On timeout, look for the last RSpec scoped ID or Minitest source location when available. Generated test names can contain arguments, so progress omits them.
 
 Use `--verbose` to see up to eight blocking thread names or Ruby source basenames for unnamed threads. The execution summary counts each mutation once by its final attempt, including fresh retries. Baseline runs, cached results and mutations rejected before the runner starts are excluded.
 

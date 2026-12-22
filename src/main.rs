@@ -17,6 +17,13 @@ use ruby_mutation_testing::Test;
 use serde_json::{Value, json};
 use std::{env, fs, io::Write, path::Path, process::ExitCode};
 
+// Format before writing so concurrent shards sharing a pipe cannot interleave
+// fragments of a short line. Writes larger than PIPE_BUF may still interleave.
+fn stderr_line(mut line: String) -> std::io::Result<()> {
+    line.push('\n');
+    std::io::stderr().write_all(line.as_bytes())
+}
+
 fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {
     let mut result = json!({"schemaVersion":"2.0","thresholds":{"high":o.high,"low":o.low},
         "framework":{"name":"ruby-mutation-testing","version":env!("CARGO_PKG_VERSION")},
@@ -260,7 +267,7 @@ async fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("ruby-mutation-testing: {e:#}");
+            let _ = stderr_line(format!("ruby-mutation-testing: {e:#}"));
             ExitCode::from(2)
         }
     }

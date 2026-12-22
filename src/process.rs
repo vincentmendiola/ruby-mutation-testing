@@ -33,7 +33,15 @@ pub struct Response {
     #[serde(default)]
     pub compile_error: bool,
     #[serde(skip)]
-    pub timeout: Option<(Duration, ExampleProgress)>,
+    pub timeout: Option<Timeout>,
+}
+
+#[derive(Debug)]
+pub struct Timeout {
+    pub elapsed: Duration,
+    pub progress: ExampleProgress,
+    pub deadline: &'static str,
+    pub limit_ms: u64,
 }
 
 // Guard the whole group, including when the waiting future is cancelled.
@@ -504,7 +512,16 @@ impl Worker {
                         None => format!("Mutation exceeded time limit during {id}"),
                     });
                     Response {
-                        timeout: Some((elapsed, snapshot)),
+                        timeout: Some(Timeout {
+                            elapsed,
+                            progress: snapshot,
+                            deadline: if deadline.is_some() {
+                                "example"
+                            } else {
+                                "mutation"
+                            },
+                            limit_ms: deadline.unwrap_or(timeout_ms),
+                        }),
                         error,
                         ..Response::default()
                     }
@@ -679,8 +696,10 @@ mod tests {
         let response = worker
             .run(json!({"active":"1","files":["job_spec.rb"]}), None, 2000)
             .await?;
-        let (elapsed, snapshot) = response.timeout.context("Expected outer timeout")?;
-        assert!(elapsed >= Duration::from_secs(2));
+        let timeout = response.timeout.context("Expected outer timeout")?;
+        assert_eq!((timeout.deadline, timeout.limit_ms), ("mutation", 2000));
+        assert!(timeout.elapsed >= Duration::from_secs(2));
+        let snapshot = timeout.progress;
         assert_eq!(snapshot.completed, 1);
         assert!(snapshot.duration_ms >= 45);
         assert_eq!(snapshot.id, None);

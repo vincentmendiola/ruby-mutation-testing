@@ -636,10 +636,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
 }
 
 fn classify(site: &mut Site, mut r: Response) {
-    if let Some((elapsed, progress)) = r.timeout {
+    if let Some(timeout) = r.timeout {
+        let progress = timeout.progress;
         site.record["testsCompleted"] = json!(progress.completed);
         site.record["duration"] = json!(progress.duration_ms);
-        site.record["elapsed"] = json!(elapsed.as_millis());
+        site.record["elapsed"] = json!(timeout.elapsed.as_millis());
+        site.record["timeoutDeadline"] = json!(timeout.deadline);
+        site.record["timeoutLimitMs"] = json!(timeout.limit_ms);
         if let Some(id) = progress.id {
             site.record["timedOutTest"] = json!(id);
         }

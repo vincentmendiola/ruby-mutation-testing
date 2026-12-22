@@ -26,7 +26,9 @@ During mutation execution, `progress-compact` shows the oldest active mutationâ€
 
 ### Timeouts
 
-For a timed-out mutation, `testsCompleted` and `duration` retain the completed tests and their combined runtime in milliseconds. They exclude skipped, excluded and unfinished tests. The additional `elapsed` field measures the whole timed-out runner attempt in milliseconds, including startup and the time spent waiting for the hung test. With `--example-timeout-ms`, the report also records `timedOutTest` when a test was active. The immediate `progress-compact` failure line shows the same ID as `example=...`.
+The immediate compact failure line identifies the timer that fired. For example, `deadline=mutation limit_ms=2250 attempt_elapsed_ms=2252` means the whole attempt ran out of time. An active `example=` identifies where the suite stopped. Only `deadline=example` means that example exceeded its individual limit. The limit includes any automatic adjustment, including `--example-timeout-ms auto`. The separate `elapsed=` clock measures the shard.
+
+The JSON report records the deadline and resolved limit as `timeoutDeadline` and `timeoutLimitMs`. For a timed-out mutation, `testsCompleted` and `duration` retain the completed tests and their combined runtime in milliseconds. They exclude skipped, excluded and unfinished tests. The additional `elapsed` field measures the whole timed-out runner attempt in milliseconds, including startup and the time spent waiting for the hung test. With `--example-timeout-ms`, the report also records `timedOutTest` when a test was active. The immediate `progress-compact` failure line shows the same ID as `example=...`.
 
 ## Split one run across CI jobs
 

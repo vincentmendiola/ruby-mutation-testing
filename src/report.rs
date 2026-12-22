@@ -259,8 +259,20 @@ pub fn progress(
                 .map_or_else(String::new, |id| {
                     format!(" example={}", id.escape_default())
                 });
+            let deadline = match (
+                mutant["timeoutDeadline"].as_str(),
+                mutant["timeoutLimitMs"].as_u64(),
+                mutant["elapsed"].as_u64(),
+            ) {
+                (Some(kind @ ("example" | "mutation")), Some(limit), Some(elapsed))
+                    if status == "Timeout" =>
+                {
+                    format!(" deadline={kind} limit_ms={limit} attempt_elapsed_ms={elapsed}")
+                }
+                _ => String::new(),
+            };
             state.print(&format!(
-                "failure status={status} current={}:{line}{example}",
+                "failure status={status} current={}:{line}{example}{deadline}",
                 file.escape_default()
             ))?;
         }

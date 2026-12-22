@@ -332,6 +332,23 @@ impl Catalog<'_, '_> {
         if c.is_attribute_write() {
             return;
         }
+        if c.is_safe_navigation()
+            && c.arguments().is_none()
+            && c.block().is_none()
+            && !self
+                .parents
+                .iter()
+                .any(|p| matches!(p, Node::DefinedNode { .. }))
+            && let Some(receiver) = c.receiver()
+            && receiver.as_call_node().is_some()
+        {
+            let loc = c.location();
+            self.safe_calls.push((
+                loc.start() as usize,
+                loc.end() as usize,
+                receiver.location().as_slice().len(),
+            ));
+        }
         if c.receiver().is_some() && c.call_operator_loc().is_none() {
             if c.arguments().is_none() && matches!(name, "!" | "not" | "~" | "+" | "-") {
                 self.edit(

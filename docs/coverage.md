@@ -57,6 +57,31 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
 
 Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. The original durations feed automatic deadlines. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for every job and worker, including preparation.
 
+### Isolate resources on one machine
+
+For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the actual environment without setting it. Preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
+
+```sh
+run_slot() {
+  slot=$1
+  shift
+  TEST_ENV_NUMBER="$slot" REDIS_URL="redis://127.0.0.1:6379/$slot" CACHE_NAMESPACE="test_$slot" \
+    bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+      --coverage-file coverage/coverage.json --reporters progress-compact,json \
+      --baseline-resource 'TEST_ENV_NUMBER={shard}' \
+      --baseline-resource 'REDIS_URL=redis://127.0.0.1:6379/{shard}' \
+      --baseline-resource 'CACHE_NAMESPACE=test_{shard}' "$@"
+}
+run_slot 0 --prepare-baseline reports/original.json
+run_slot "$INDEX" --baseline-file reports/original.json --shard "$INDEX/8" --output "reports/shard-$INDEX"
+```
+
+Each template has one `{shard}`. Supported names include `TEST_ENV_NUMBER`, `REDIS_DB`, `VALKEY_DB`, Redis and Valkey URLs with a numeric database path, `TMPDIR`, and names ending in `_NAMESPACE`, `_TMPDIR`, `_TMP_DIR`, `_CACHE_DIR` or `_STORAGE_ROOT`. A database URL may vary its database name, for example `RMT_DATABASE_URL=postgresql://localhost/store_test_{shard}_{worker}`. Retain the normal worker isolation and read-only database requirements. Templates verify the assigned resource names. Ensure every slot has equivalent fixtures.
+
+Wrong slots, changed endpoints and altered templates fail. Other environment differences trigger a local run. Compact output prints `reuse=shared`, `reuse=local reason=selection` or `reuse=local reason=environment`.
+
+### Keep the CI environment consistent
+
 GitHub Actions gives each job and step distinct variables, including `GITHUB_JOB` and `GITHUB_ENV`. A project that only needs Ruby and the basic shell environment can use this wrapper for both preparation and consumption. Include all other variables required by your application and toolchain, especially database isolation settings.
 
 ```sh

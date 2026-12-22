@@ -22,15 +22,75 @@ pub struct Original {
     pub startup: Startup,
 }
 
-// Include application variables and database templates without serializing
-// their values. Different environments run the ordinary local baseline.
-fn environment() -> String {
+fn resource(name: &str, template: &str) -> bool {
+    if template.matches("{shard}").count() != 1
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
+    {
+        return false;
+    }
+    match name {
+        "TEST_ENV_NUMBER" | "REDIS_DB" | "VALKEY_DB" => template == "{shard}",
+        "REDIS_URL" | "VALKEY_URL" => redis_slot(template),
+        _ if name.ends_with("_REDIS_URL") || name.ends_with("_VALKEY_URL") => redis_slot(template),
+        _ if name == "DATABASE_URL"
+            || name.starts_with("RMT_") && name.ends_with("_DATABASE_URL") =>
+        {
+            // The normal database URL checks still apply, including {worker}.
+            let path = template.split(['?', '#']).next().unwrap();
+            path.rsplit_once('/')
+                .is_some_and(|(_, db)| db.contains("{shard}"))
+                && !path.contains("{shard}{worker}")
+                && !path.contains("{worker}{shard}")
+        }
+        _ => {
+            name == "TMPDIR"
+                || [
+                    "_NAMESPACE",
+                    "_TMPDIR",
+                    "_TMP_DIR",
+                    "_CACHE_DIR",
+                    "_STORAGE_ROOT",
+                ]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        }
+    }
+}
+
+fn redis_slot(template: &str) -> bool {
+    matches!(template.split_once("://"),
+        Some(("redis" | "rediss" | "valkey" | "valkeys", address))
+        if address.split_once('/').is_some_and(|(endpoint, db)|
+            !endpoint.is_empty() && !endpoint.contains(['?', '#']) && db == "{shard}"))
+}
+
+pub fn environment(resources: &[String], slot: u32) -> Result<String> {
+    let mut variables = env::vars_os().collect::<BTreeMap<_, _>>();
+    for entry in resources {
+        let (name, template) = entry
+            .split_once('=')
+            .context("Expected --baseline-resource NAME=TEMPLATE")?;
+        ensure!(
+            resource(name, template),
+            "Expected a supported test resource with one {{shard}} slot"
+        );
+        let expected = template.replace("{shard}", &slot.to_string());
+        ensure!(
+            variables.remove(std::ffi::OsStr::new(name)).as_deref()
+                == Some(std::ffi::OsStr::new(&expected)),
+            "Missing, duplicate or incorrect {name} for baseline slot {slot}"
+        );
+    }
+    // The verified templates are part of the hard input fingerprint. Every
+    // other environment difference requires an independent original run.
     let mut hash = Sha256::new();
-    for (name, value) in env::vars_os().collect::<BTreeMap<_, _>>() {
+    for (name, value) in variables {
         update(&mut hash, "key", name.as_encoded_bytes());
         update(&mut hash, "value", value.as_encoded_bytes());
     }
-    format!("{:x}", hash.finalize())
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn save(
@@ -54,7 +114,7 @@ pub fn save(
         );
     }
     let original = json!({"inputs":o.baseline_key.as_ref().context("Missing baseline inputs")?,
-        "request":digest(request)?, "environment":environment(), "tests":tests,
+        "request":digest(request)?, "environment":o.baseline_environment, "tests":tests,
         "elapsed":elapsed, "startup":startup});
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
@@ -109,14 +169,42 @@ pub fn load(o: &Options) -> Result<Option<Original>> {
 
 impl Original {
     pub fn for_request(self, o: &Options, request: &Value) -> Result<Option<Self>> {
-        if self.request != digest(request)? || self.environment != environment() {
-            o.log(
-                Level::Info,
-                "Baseline selection or environment changed, running original locally",
-            )?;
-            return Ok(None);
+        let (reuse, status) = if self.request != digest(request)? {
+            (false, "reuse=local reason=selection")
+        } else if Some(&self.environment) != o.baseline_environment.as_ref() {
+            (false, "reuse=local reason=environment")
+        } else {
+            (true, "reuse=shared")
+        };
+        if o.compact.is_some() {
+            crate::stderr_line(format!(
+                "shard {} phase=baseline {status}",
+                o.shard.as_deref().unwrap_or("1/1")
+            ))?;
+        } else {
+            o.log(Level::Info, &format!("Original baseline {status}"))?;
         }
-        o.log(Level::Info, "Reusing verified original baseline")?;
-        Ok(Some(self))
+        Ok(reuse.then_some(self))
+    }
+}
+
+#[test]
+fn only_resource_slots_can_vary() {
+    assert!(resource(
+        "RMT_DATABASE_URL",
+        "postgresql://localhost/test_{shard}_{worker}"
+    ));
+    assert!(resource("TMPDIR", "/tmp/test-{shard}"));
+    for (name, template) in [
+        ("RUBYOPT", "-r{shard}"),
+        ("CACHE_NAMESPACE", "fixed"),
+        ("TEST_ENV_NUMBER", "{shard}{shard}"),
+        ("RMT_DATABASE_URL", "postgresql://host{shard}/test_{worker}"),
+        ("RMT_DATABASE_URL", "postgresql://host/test_{worker}{shard}"),
+        ("REDIS_URL", "redis://host:{shard}/1"),
+        ("REDIS_URL", "redis://host/1?slot={shard}"),
+        ("REDIS_URL", "redis://host/{shard}?db=0"),
+    ] {
+        assert!(!resource(name, template), "{name}");
     }
 }

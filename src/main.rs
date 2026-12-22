@@ -185,6 +185,12 @@ fn execute() -> Result<bool> {
         _ => bail!("Unknown subcommand {action}"),
     }
     let mut o = Options::parse_options(args)?;
+    ensure!(
+        o.baseline_resource.is_empty()
+            || o.prepare_baseline.is_some()
+            || o.baseline_file.is_some() && o.shard.is_some(),
+        "--baseline-resource requires --prepare-baseline or --baseline-file with numbered shards"
+    );
     if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
         ensure!(
             action == "run" && o.coverage == options::CoverageMode::PerTest,

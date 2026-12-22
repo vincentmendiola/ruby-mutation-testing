@@ -56,6 +56,7 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
         o.runner,
         o.rails,
         o.shared_read_only,
+        o.baseline_resource,
         o.exclude_test,
         o.exclude_tag,
         o.coverage,
@@ -200,6 +201,7 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         "ID file contains mutations outside the selection"
     );
     p.sites = selected;
+    o.baseline_resource.sort();
     let (inputs, commit, run) = inputs(o, p)?;
     if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
         let present = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
@@ -209,12 +211,17 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
                     || present("RMT_RUN_ID") && present("RMT_RUN_ATTEMPT")),
             "Shared baselines require a Git commit and both a run ID and attempt (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT or RMT_RUN_ID and RMT_RUN_ATTEMPT)"
         );
+        o.baseline_environment = Some(crate::baseline::environment(
+            &o.baseline_resource,
+            number.unwrap_or(0),
+        )?);
         // Bind to discovery before partitioning. The actual test request
         // is compared separately after coverage narrows each shard.
         o.baseline_key = Some(digest((
             env!("CARGO_PKG_VERSION"),
             &inputs,
             &p.ruby_build,
+            &o.baseline_resource,
             &selection,
             &o.concurrency,
             &o.temp_dir,

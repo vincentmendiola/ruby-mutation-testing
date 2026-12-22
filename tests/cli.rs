@@ -3585,7 +3585,7 @@ end
                 "--exclude",
                 "MethodBody,ArrayDeclaration",
                 "--reporters",
-                "json",
+                "progress-compact,json",
                 "--concurrency",
                 "1",
             ])
@@ -3608,6 +3608,17 @@ end
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if expected == 0 && args.contains(&"--baseline-file") {
+            let diagnostic = if rack_env != "test" {
+                "reuse=local reason=environment"
+            } else if args.contains(&"--ids-file") {
+                "reuse=local reason=selection"
+            } else {
+                "reuse=shared"
+            };
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(log.contains(diagnostic), "{log}");
+        }
         Ok(())
     };
     let local = |slot| Some((slot, "127.0.0.1"));

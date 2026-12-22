@@ -108,9 +108,16 @@ pub struct Options {
         conflicts_with = "in_place"
     )]
     pub baseline_file: Option<PathBuf>,
+    /// Verify an isolated test resource against slot 0 or the numbered shard
+    #[arg(long, value_name = "NAME=TEMPLATE")]
+    #[serde(skip)]
+    pub baseline_resource: Vec<String>,
     #[arg(skip)]
     #[serde(skip)]
     pub baseline_key: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub baseline_environment: Option<String>,
     /// Required if load-time changes are found
     #[arg(long = "static", value_enum)]
     pub static_policy: Option<Static>,

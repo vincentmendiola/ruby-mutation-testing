@@ -37,6 +37,9 @@ fi
 
 if [ "$1" = test ]; then
   cargo test --locked
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo '✓ Rust unit, CLI and editor tests passed (`cargo test --locked`).' >> "$GITHUB_STEP_SUMMARY"
+  fi
 else
   cargo test --locked --release
   export RMT_CLI="$PWD/target/release/ruby-mutation-testing"

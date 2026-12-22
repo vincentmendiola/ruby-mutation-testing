@@ -144,6 +144,17 @@ impl<'pr> Context<'pr> {
 }
 
 impl Catalog<'_, '_> {
+    fn edit_keyword(&mut self, pair: &ruby_prism::AssocNode, replacement: &str, operator: &str) {
+        let value = pair.value();
+        if value.as_implicit_node().is_some() {
+            let key = pair.key().location();
+            let expanded = format!("{} {replacement}", text(&key));
+            self.edit(key, &expanded, operator)
+        } else {
+            self.edit(value.location(), replacement, operator)
+        }
+    }
+
     pub(super) fn rails_call(&mut self, c: &CallNode, name: &str) {
         let current = self.context.stack.last().map(|(_, scope)| scope);
         let component = current.map_or(Unknown, |s| s.component);
@@ -374,21 +385,21 @@ impl Catalog<'_, '_> {
                                 )
                             }
                             "constraints:" if routes && implicit => {
-                                self.edit(pair.value().location(), "{}", "RailsRouteConstraints")
+                                self.edit_keyword(&pair, "{}", "RailsRouteConstraints")
                             }
                             "attempts:" if job && declaration && name == "retry_on" => {
-                                self.edit(pair.value().location(), "1", "RailsRetryAttempts")
+                                self.edit_keyword(&pair, "1", "RailsRetryAttempts")
                             }
                             "wait:" if job && declaration && name == "retry_on" => {
-                                self.edit(pair.value().location(), "0", "RailsRetryWait")
+                                self.edit_keyword(&pair, "0", "RailsRetryWait")
                             }
                             "status:"
                                 if controller
                                     && implicit
                                     && matches!(name, "render" | "redirect_to") =>
                             {
-                                self.edit(
-                                    pair.value().location(),
+                                self.edit_keyword(
+                                    &pair,
                                     ":internal_server_error",
                                     "RailsResponseStatus",
                                 )
@@ -398,11 +409,11 @@ impl Catalog<'_, '_> {
                                     && declaration
                                     && matches!(name, "has_many" | "has_one" | "belongs_to") =>
                             {
-                                self.edit(pair.value().location(), ":nullify", "RailsDependent")
+                                self.edit_keyword(&pair, ":nullify", "RailsDependent")
                             }
                             "optional:" if model && declaration && name == "belongs_to" => self
-                                .edit(
-                                    pair.value().location(),
+                                .edit_keyword(
+                                    &pair,
                                     if text(&value) == "true" {
                                         "false"
                                     } else {
@@ -426,8 +437,8 @@ impl Catalog<'_, '_> {
                                     && declaration
                                     && name == "validates" =>
                             {
-                                self.edit(
-                                    pair.value().location(),
+                                self.edit_keyword(
+                                    &pair,
                                     if text(&value) == "true" {
                                         "false"
                                     } else {
@@ -442,8 +453,8 @@ impl Catalog<'_, '_> {
                             && matches!(name, "order" | "reorder")
                             && matches!(text(&value), ":asc" | ":desc")
                         {
-                            self.edit(
-                                pair.value().location(),
+                            self.edit_keyword(
+                                &pair,
                                 if text(&value) == ":asc" {
                                     ":desc"
                                 } else {

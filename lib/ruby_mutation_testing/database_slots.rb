@@ -19,25 +19,34 @@ module RubyMutationTesting
       end
       raise "Missing Rails database configuration" unless endpoints.key?("primary") && endpoints.size == configs.size
 
-      validate(endpoints, shared)
+      validate_readers(endpoints, shared)
       WorkerDatabase.new(ENV["DATABASE_URL"], []).check(configs.find { it.name == "primary" }) if ENV["DATABASE_URL"]
       endpoints
     rescue StandardError, SyntaxError
       raise "Cannot verify Rails test connections. Check database.yml and --shared-read-only names.", cause: nil
     end
 
-    def self.validate(endpoints, shared)
+    def self.validate_readers(endpoints, shared)
       readers = shared.map do |name|
         adapter, database, *, user = endpoints.fetch(name)
-        raise "Expected a PostgreSQL login" unless adapter == "postgresql" && !user.to_s.empty?
+        unless adapter == "postgresql" && test_database?(database) && !user.to_s.empty?
+          raise "Expected a PostgreSQL test database and login"
+        end
 
         database.downcase
       end
-      endpoints.each do |name, (adapter, database, *)|
-        id = test_name(adapter, database)
-        raise "Expected a named test database" unless id
-        raise "Writable database overlaps a shared reader" if readers.include?(id) && !shared.include?(name)
+      endpoints.except(*shared).each_value do |_, database, *|
+        raise "Writable database overlaps a shared reader" if readers.include?(database.to_s.downcase)
       end
+    end
+
+    # Serial discovery can use an in-memory connection. Parallel preparation
+    # requires a named test database for every slot, including unused pools.
+    def self.matches?(config, expected)
+      adapter, database = expected
+      return false unless test_name(adapter, database) || (adapter == "sqlite3" && database == ":memory:")
+
+      config.configuration_hash.values_at(*ENDPOINT) == expected
     end
 
     def self.test_database?(database)
@@ -50,7 +59,10 @@ module RubyMutationTesting
       endpoints = slots.map.with_index(1) do |values, id|
         ENV.update(values.to_h)
         ENV["RMT_WORKER"] = id.to_s
-        current(shared)
+        slot = current(shared)
+        return "database-configuration" unless slot.values.all? { |adapter, db, *| test_name(adapter, db) }
+
+        slot
       end
       return "database-configuration" unless endpoints.all? { it.keys.sort == endpoints.first.keys.sort }
       return "database-overlap" unless isolated?(endpoints, shared)

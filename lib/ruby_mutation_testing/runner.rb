@@ -166,7 +166,7 @@ module RubyMutationTesting
     private
 
     def matches?(config, url, read_only)
-      return config.configuration_hash.values_at(*DatabaseSlots::ENDPOINT) == url if url.is_a?(Array)
+      return DatabaseSlots.matches?(config, url) if url.is_a?(Array)
 
       expected = ActiveRecord::DatabaseConfigurations::UrlConfig.new("test", "primary", url)
       endpoint = %i[adapter database host hostaddr port socket service]

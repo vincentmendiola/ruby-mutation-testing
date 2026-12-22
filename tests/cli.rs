@@ -5576,7 +5576,8 @@ fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result
     database_tasks: false
   events:
     adapter: sqlite3
-    database: events_test<%= ENV["TEST_ENV_NUMBER"] %>.sqlite3
+    database: "<%= ENV["MEMORY_EVENTS"] ? ":memory:" : "events_test#{ENV['TEST_ENV_NUMBER']}.sqlite3" %>"
+    database_tasks: false
 <% if ENV["CATALOG"] %>
   catalog:
     adapter: postgresql
@@ -5608,11 +5609,16 @@ end
     )?;
     init_project(root)?;
     write_rspec_coverage(root)?;
-    for (catalog, url, overlap) in [
-        (false, false, false),
-        (false, true, false),
-        (true, true, false),
-        (true, false, true),
+    for (catalog, url, fallback) in [
+        (false, false, None),
+        (false, true, None),
+        (true, true, None),
+        (true, false, Some(("OVERLAP", "database-overlap"))),
+        (
+            true,
+            true,
+            Some(("MEMORY_EVENTS", "database-configuration")),
+        ),
     ] {
         let workers = tempfile::tempdir()?;
         let mut cmd = cli(root)?;
@@ -5622,6 +5628,7 @@ end
             .env("RMT_RUN_ID", "123")
             .env("RMT_RUN_ATTEMPT", "1")
             .env_remove("OVERLAP")
+            .env_remove("MEMORY_EVENTS")
             .env_remove("CATALOG")
             .args([
                 "run",
@@ -5652,23 +5659,23 @@ end
                     "DATABASE_URL=postgresql://localhost/shop_test{parallel_tests}",
                 ]);
         }
-        if overlap {
-            cmd.env("OVERLAP", "1");
+        if let Some((variable, _)) = fallback {
+            cmd.env(variable, "1");
         }
         let output = cmd.output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         ensure!(output.status.success(), "{stderr}");
         let ran = |id: &str| workers.path().join(id).exists();
-        if overlap {
+        if let Some((_, reason)) = fallback {
             assert!(
-                stderr.contains("workers=1 reason=database-overlap"),
+                stderr.contains(&format!("workers=1 reason={reason}")),
                 "{stderr}"
             );
             assert!(ran("0") && !ran("1") && !ran("2"));
         } else {
             assert!(!ran("0") && ran("1") && ran("2"), "{stderr}");
-            fs::remove_file(root.join("reports/original.json"))?;
         }
+        fs::remove_file(root.join("reports/original.json"))?;
     }
     Ok(())
 }

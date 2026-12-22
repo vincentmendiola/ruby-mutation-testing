@@ -67,14 +67,14 @@ cases = {
     require "minitest/autorun"
     require "age"
     class AgeTest < Minitest::Test
-      [18, 21].each { |age| define_method("test_#{age}") { assert adult?(age) } }
+      [18, 21].each { |age| define_method("test_#{age}") { assert adult?(age), "adult #{age}" } }
       def test_skipped = skip("pending")
     end
   RUBY_CASE
-  "rspec" => ["spec/age_spec.rb", <<~RUBY_CASE],
+  "rspec" => ["spec/age_spec.rb", <<~'RUBY_CASE'],
     require "age"
     RSpec.describe "age" do
-      [18, 21].each { |age| it(age.to_s) { expect(adult?(age)).to be(true) } }
+      [18, 21].each { |age| it(age.to_s) { expect(adult?(age)).to be(true), "adult #{age}" } }
       xit("pending") {}
     end
   RUBY_CASE
@@ -113,11 +113,16 @@ def verify_summary_selection(invoke, id)
   raise partial.inspect unless partial.fetch("error").include?("Missing tests: #{[missing]}")
 end
 
+def verify_failures(failed, ids)
+  raise failed.inspect if failed["error"]
+  raise failed.inspect unless outcome(failed).sort == ids.sort.map { [it, "failed"] }
+  raise failed.inspect unless failed.fetch("tests").map { it.fetch("message") }.sort == ["adult 18", "adult 21"]
+end
+
 def verify_summary(invoke, baseline, ids)
   verify_summary_selection(invoke, ids.first)
   failed = invoke.call(active: "bad", failures_only: true, tests: baseline.map { it["id"] })
-  raise failed.inspect if failed["error"]
-  raise failed.inspect unless outcome(failed).sort == ids.sort.map { [it, "failed"] }
+  verify_failures(failed, ids)
 
   duration = failed["tests"].sum { it.fetch("duration_ms") }
   summary = failed.fetch("summary")
@@ -183,8 +188,8 @@ cases.each do |framework, (file, source)|
     File.write(File.join(dir, file), source)
     File.write(File.join(dir, "lib/age.rb"), <<~CODE)
       def adult?(age)
-        raise "state leaked" if ENV["RMT_ACTIVE"] && $visited
-        $visited = true
+        raise "state leaked" if ENV["RMT_ACTIVE"] && $visited == age
+        $visited = age
         ENV["RMT_ACTIVE"] != "bad" && (if self; nil; else; nil; end; age >= 18)
       end
       raise "worker number lost" unless ENV["TEST_ENV_NUMBER"] == "2"

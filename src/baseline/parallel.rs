@@ -42,7 +42,7 @@ fn split(tests: &[Test], count: u32) -> Vec<Vec<String>> {
     batches
 }
 
-fn resources(o: &Options, slot: u32, count: usize) -> Result<Vec<(String, String)>> {
+fn resources(o: &Options, slot: u32, count: Option<usize>) -> Result<Vec<(String, String)>> {
     let mut values = Vec::new();
     let mut redis = Vec::new();
     for entry in &o.baseline_resource {
@@ -53,7 +53,9 @@ fn resources(o: &Options, slot: u32, count: usize) -> Result<Vec<(String, String
             continue;
         }
         let value = resource_value(name, template, slot, o.baseline_shards, &mut redis)?;
-        if name == "TEST_ENV_NUMBER" {
+        if name == "TEST_ENV_NUMBER"
+            && let Some(count) = count
+        {
             values.push(("PARALLEL_TEST_GROUPS".into(), count.to_string()));
         }
         if name == "DATABASE_URL" {
@@ -62,6 +64,58 @@ fn resources(o: &Options, slot: u32, count: usize) -> Result<Vec<(String, String
         values.push((name.to_owned(), value));
     }
     Ok(values)
+}
+
+// Preparation workers and mutation consumers need not have the same
+// topology. Validate all consumer slots with the actual consumer environment.
+pub async fn consumer_slots(o: &Options, worker: &mut Worker) -> Result<Option<Value>> {
+    let count = o.baseline_shards.context("Missing numbered shards")? as usize;
+    if !o.rails_slots() {
+        return Ok(Some(Value::Null));
+    }
+    if count > 1024 {
+        log(o, "instrumentation=local reason=database-slot-count")?;
+        return Ok(None);
+    }
+    let bindings = (1..=count)
+        .map(|id| resources(o, id as u32, None))
+        .collect::<Result<Vec<_>>>()?;
+    database_slots(o, worker, &bindings, true).await
+}
+
+async fn database_slots(
+    o: &Options,
+    worker: &mut Worker,
+    bindings: &[Vec<(String, String)>],
+    consumers: bool,
+) -> Result<Option<Value>> {
+    let count = bindings.len();
+    let result = worker
+        .run(
+            json!({"verify_database_slots": bindings, "consumer_slots": consumers}),
+            None,
+            o.baseline_timeout.saturating_mul(1000),
+        )
+        .await?;
+    let databases = result.database_slots;
+    if databases
+        .as_array()
+        .is_some_and(|slots| slots.len() == count && slots.iter().all(Value::is_object))
+    {
+        return Ok(Some(databases));
+    }
+    let reason = if databases == "database-overlap" {
+        "database-overlap (isolate every writable database, including hidden connections)"
+    } else {
+        "database-configuration (check test names, URL overrides and shared readers in database.yml)"
+    };
+    let status = if consumers {
+        "instrumentation=local"
+    } else {
+        "workers=1"
+    };
+    log(o, &format!("{status} reason={reason}"))?;
+    Ok(None)
 }
 
 pub async fn run(
@@ -114,7 +168,7 @@ pub async fn instrumented(
         project,
         worker,
         request,
-        Some(plan),
+        Some(plan.clone()),
         move |_, result, dir, elapsed| probe.measure(result, dir, elapsed),
     )
     .await?
@@ -122,7 +176,7 @@ pub async fn instrumented(
         return Ok(None);
     };
     let passes = workers.into_values().collect();
-    match super::instrumented::combine(project, tests, passes) {
+    match super::instrumented::combine(&plan, project, tests, passes) {
         Ok(merged) => Ok(Some(merged)),
         Err(reason) => {
             log(
@@ -187,31 +241,16 @@ async fn collect<T: Send + 'static>(
     }
     let count = batches.len();
     let bindings = (1..=count)
-        .map(|id| resources(o, id as u32, count))
+        .map(|id| resources(o, id as u32, Some(count)))
         .collect::<Result<Vec<_>>>()?;
-    let mut databases = Value::Null;
-    if o.rails_slots() {
-        let result = worker
-            .run(
-                json!({"verify_database_slots": bindings}),
-                None,
-                o.baseline_timeout.saturating_mul(1000),
-            )
-            .await?;
-        databases = result.database_slots;
-        if !databases
-            .as_array()
-            .is_some_and(|slots| slots.len() == count && slots.iter().all(Value::is_object))
-        {
-            let reason = if databases == "database-overlap" {
-                "database-overlap (isolate every writable database, including hidden connections)"
-            } else {
-                "database-configuration (check test names, URL overrides and shared readers in database.yml)"
-            };
-            log(o, &format!("workers=1 reason={reason}"))?;
+    let mut databases = if o.rails_slots() {
+        let Some(slots) = database_slots(o, worker, &bindings, false).await? else {
             return Ok(None);
-        }
-    }
+        };
+        slots
+    } else {
+        Value::Null
+    };
     let (phase, pass) = if plan.is_some() {
         log(o, &format!("instrumented workers={count} pass=2/2"))?;
         ("instrumented", "2/2")

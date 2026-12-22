@@ -55,10 +55,11 @@ module RubyMutationTesting
 
     # Only this disposable planning process changes its slot environment.
     # Return just endpoint fields for the pool guard, never passwords.
-    def self.plan(slots, shared)
+    def self.plan(slots, shared, consumers: false)
       endpoints = slots.map.with_index(1) do |values, id|
         ENV.update(values.to_h)
-        ENV["RMT_WORKER"] = id.to_s
+        # Each numbered consumer starts its worker IDs over at one.
+        ENV["RMT_WORKER"] = consumers ? "1" : id.to_s
         slot = current(shared)
         return "database-configuration" unless slot.values.all? { |adapter, db, *| test_name(adapter, db) }
 

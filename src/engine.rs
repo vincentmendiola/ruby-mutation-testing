@@ -1,4 +1,5 @@
 use crate::{
+    baseline::instrumented::{Plan, Verified},
     document,
     options::{CoverageMode, IgnoredCoverage, Level, Options, Preload, Static},
     plugins,
@@ -207,6 +208,7 @@ struct Baseline {
     shared_probe_timeout_ms: u64,
     overhead_ms: u64,
     durations: HashMap<String, u64>,
+    slot_databases: Value,
     switched: HashMap<String, String>,
     switch_ids: HashSet<usize>,
     fallbacks: HashSet<usize>,
@@ -358,6 +360,7 @@ async fn baseline(
     project: &mut Project,
     saved: Option<crate::baseline::Original>,
     imported: Option<Coverage>,
+    common: Option<Vec<Site>>,
 ) -> Result<Baseline> {
     let per_test = o.coverage == CoverageMode::PerTest;
     let imported = match imported {
@@ -381,7 +384,25 @@ async fn baseline(
     let dir = tempfile::tempdir()?;
     let capture = o.coverage != CoverageMode::Off;
     // Coverage and successful switch placement decide whether a second pass runs.
-    let pass = if o.prepare_baseline.is_some()
+    let eligible = o.share_instrumentation
+        && !narrowed
+        && o.pr.is_none()
+        && o.plugin.is_empty()
+        && o.ruby_arg.is_empty()
+        && o.checker.is_empty()
+        && o.build_command.is_none()
+        && (!o.fixed_database()
+            || o.rails_slots()
+            || o.baseline_resource
+                .iter()
+                .any(|r| r.starts_with("DATABASE_URL=")));
+    let slots = if eligible {
+        crate::baseline::parallel::consumer_slots(o, &mut worker).await?
+    } else {
+        None
+    };
+    let share = slots.is_some();
+    let pass = if o.prepare_baseline.is_some() && !share
         || !capture
         || o.in_place
         || !project
@@ -393,12 +414,17 @@ async fn baseline(
     } else {
         "1/2"
     };
-    let shared = match saved {
+    let mut shared = match saved {
         Some(saved) => saved.for_request(o, &request)?,
         None => None,
     };
     let reused = shared.is_some();
     let verify_startup = shared.as_ref().is_some_and(|s| s.verify_startup);
+    let verified = if share && common.is_some() {
+        shared.as_mut().and_then(|s| s.instrumented.take())
+    } else {
+        None
+    };
     let evidence = if let Some(original) = shared {
         Some((original.tests, original.elapsed, original.startup))
     } else if let Some(path) = &o.ci_baseline {
@@ -477,8 +503,24 @@ async fn baseline(
     } else {
         Startup::default()
     };
-    if let Some(path) = &o.prepare_baseline {
-        crate::baseline::save(o, path, &request, &tests, elapsed, &startup, exported)?;
+    let original_request = request.clone();
+    let save = |path: &std::path::Path, instrumented: Option<&Verified>| {
+        crate::baseline::save(
+            o,
+            path,
+            &original_request,
+            (&tests, elapsed, &startup),
+            exported,
+            instrumented,
+        )
+    };
+    if let Some(path) = &o.prepare_baseline
+        && !share
+    {
+        if o.share_instrumentation {
+            crate::baseline::log(o, "instrumentation=local reason=selection-or-settings")?;
+        }
+        save(path, None)?;
         return Ok(Baseline {
             tests,
             ..Baseline::default()
@@ -492,7 +534,22 @@ async fn baseline(
 
     // External workers may have loaded a different first group or run suite
     // hooks with different filters. Keep the untouched selection for fallback.
-    let initial_sites = verify_startup.then(|| project.sites.clone());
+    let initial_sites = (verify_startup && verified.is_none()).then(|| project.sites.clone());
+    let owned = if verified.is_some() {
+        let mut full = common.context("Missing common instrumentation selection")?;
+        for site in full
+            .iter_mut()
+            .filter(|s| s.pending() && s.edit.static_site)
+        {
+            static_policy(o, site)?;
+        }
+        Some(std::mem::replace(&mut project.sites, full))
+    } else {
+        if o.share_instrumentation && o.baseline_file.is_some() {
+            crate::baseline::log(o, "instrumentation=local reason=no-matching-plan")?;
+        }
+        None
+    };
     // Keep all identities for validation, including shared example locations.
     let inactive: HashSet<_> = tests
         .iter()
@@ -598,9 +655,19 @@ async fn baseline(
     let mut markers = vec![];
     let mut probe_groups = HashMap::new();
     let branch_dir = tempfile::tempdir()?;
-    // Quote the absolute path for Ruby, including interpolation characters.
-    let probe_dir =
-        serde_json::to_string(&std::path::absolute(branch_dir.path())?)?.replace('#', r"\#");
+    let sharing = verified.is_some() || o.prepare_baseline.is_some();
+    let mut slot_databases = Value::Null;
+    let mut plan = Plan {
+        track_tests: per_test && track_tests,
+        ..Plan::default()
+    };
+    // Only the producer executes the disabled bytes. A consumer rebuilds them
+    // in memory, including the original literal used by fork/exec markers.
+    let marker_dir = match &verified {
+        Some(saved) => saved.probe_dir.clone(),
+        None => std::path::absolute(branch_dir.path())?,
+    };
+    let probe_dir = serde_json::to_string(&marker_dir)?.replace('#', r"\#");
     let pattern = regex::Regex::new(r"::ENV\['RMT_ACTIVE'\] == '([0-9]+)'")?;
     for (path, indices) in groups {
         let source = &project.sites[indices[0]].source;
@@ -613,7 +680,12 @@ async fn baseline(
             .collect();
         if path.ends_with(".erb") {
             if let Some((template, probes)) = mutate::instrument_erb(source, &edits)? {
-                workspace.edit(&path, source, &template)?;
+                if verified.is_none() {
+                    workspace.edit(&path, source, &template)?;
+                }
+                if sharing {
+                    plan.sources.insert(path, (source.clone(), template));
+                }
                 markers.extend(probes);
             }
             continue;
@@ -659,83 +731,195 @@ async fn baseline(
         } else {
             std::borrow::Cow::Borrowed(code.as_str())
         };
-        workspace.edit(&path, source, &disabled)?;
-        // Latest Prism can accept syntax an older target Ruby rejects.
-        let escaped = path.replace('\'', "'\\''");
-        if !worker.shell(&format!("ruby -c './{escaped}'")).await? {
-            workspace.restore(&path, source)?;
-            continue;
+        if verified.is_none() {
+            workspace.edit(&path, source, &disabled)?;
+            // Latest Prism can accept syntax an older target Ruby rejects.
+            let escaped = path.replace('\'', "'\\''");
+            if !worker.shell(&format!("ruby -c './{escaped}'")).await? {
+                workspace.restore(&path, source)?;
+                if let Some(path) = &o.prepare_baseline {
+                    crate::baseline::log(o, "instrumentation=local reason=syntax")?;
+                    save(path, None)?;
+                    return Ok(Baseline {
+                        tests,
+                        ..Baseline::default()
+                    });
+                }
+                continue;
+            }
         }
         for (n, line) in disabled.lines().enumerate() {
             for m in pattern.captures_iter(line) {
                 markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
             }
         }
+        if sharing {
+            plan.sources
+                .insert(path.clone(), (source.clone(), disabled.into_owned()));
+        }
         if !placed.is_empty() {
             switch_ids.extend(placed);
             switched.insert(path, code);
         }
     }
-    // Even when no switch fits, verify the saved outcomes on this shard.
-    if !markers.is_empty() || reused {
-        let start = Instant::now();
-        let mut response = worker
-            .baseline(
-                "instrumented",
-                "2/2",
-                request,
-                Some(branch_dir.path()),
-                Some(&tests),
-            )
-            .await?;
-        let probe_elapsed = start.elapsed();
-        ensure!(
-            response.timeout.is_none(),
-            "Instrumented baseline timed out"
-        );
-        let probes = std::mem::take(&mut response.probes);
-        let context_groups = std::mem::take(&mut response.context_groups);
-        let probe =
-            original(response, false).context("Disabled mutation switches changed behavior")?;
+    // A full preparation verifies even the case where no switch fits.
+    if !markers.is_empty() || reused || sharing {
+        plan.locations = markers
+            .iter()
+            .map(|&(id, line, col)| (project.sites[id].path.clone(), line, col))
+            .collect();
+        let plan = Arc::new(plan);
+        let fingerprint = if sharing {
+            crate::shard::digest((
+                plan.fingerprint(
+                    project,
+                    &request,
+                    &markers,
+                    &probe_groups,
+                    &switched,
+                    &switch_ids,
+                )?,
+                &slots,
+            ))?
+        } else {
+            String::new()
+        };
+        let (observation, outside) = if let Some(saved) = verified {
+            if saved.fingerprint != fingerprint || saved.observation.hits.len() != markers.len() {
+                crate::baseline::log(o, "instrumentation=local reason=plan")?;
+                project.sites = owned.context("Missing shard sites")?;
+                return Box::pin(baseline(o, project, crate::baseline::load(o)?, None, None)).await;
+            }
+            (saved.observation, saved.outside)
+        } else {
+            let parallel = if sharing && o.baseline_workers.unwrap_or(1) > 1 {
+                crate::baseline::parallel::instrumented(
+                    o,
+                    project,
+                    &mut worker,
+                    &request,
+                    plan.clone(),
+                )
+                .await?
+            } else {
+                None
+            };
+            let measured = if let Some(observation) = parallel {
+                observation
+            } else {
+                let start = Instant::now();
+                let response = worker
+                    .baseline(
+                        "instrumented",
+                        "2/2",
+                        request,
+                        Some(branch_dir.path()),
+                        Some(&tests),
+                    )
+                    .await?;
+                plan.measure(response, branch_dir.path(), start.elapsed())?
+            };
+            let mut outside = BTreeSet::new();
+            for entry in std::fs::read_dir(branch_dir.path())? {
+                if let Some(id) = entry?
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("outside-"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    outside.insert(id);
+                }
+            }
+            (measured, outside)
+        };
+        let probe = &observation.tests;
         let outcomes = |suite: &[Test]| {
             suite
                 .iter()
                 .map(|t| (t.id.clone(), t.status.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
-        let observed = outcomes(&probe);
+        let observed = outcomes(probe);
         ensure!(
             outcomes(&tests) == observed
-                && (!reused || tests.len() == observed.len() && probe.len() == observed.len()),
+                && (!(reused || sharing)
+                    || tests.len() == observed.len() && probe.len() == observed.len()),
             "Instrumented baseline ran different tests"
         );
-        // Only the local pass measures contention among consumers of a shared run.
-        if reused {
-            shared_probe_timeout_ms = suite_timeout(probe_elapsed);
+        let boot = &observation.startup;
+        let startup_changed = (verify_startup || sharing)
+            && project
+                .sites
+                .iter()
+                .filter(|site| site.pending())
+                .any(|site| {
+                    (site.line..=site.end_line).any(|line| {
+                        startup.reached(&site.path, line) != boot.reached(&site.path, line)
+                    })
+                });
+        if let Some(path) = &o.prepare_baseline {
+            if startup_changed {
+                crate::baseline::log(o, "instrumentation=local reason=startup")?;
+                save(path, None)?;
+            } else {
+                save(
+                    path,
+                    Some(&Verified {
+                        fingerprint,
+                        probe_dir: marker_dir,
+                        observation,
+                        outside,
+                    }),
+                )?;
+                crate::baseline::log(o, "instrumentation=verified")?;
+            }
+            return Ok(Baseline {
+                tests,
+                ..Baseline::default()
+            });
         }
-        let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
-        let boot = Startup::load(branch_dir.path())?;
-        if let Some(sites) = initial_sites
-            && sites.iter().filter(|site| site.pending()).any(|site| {
-                (site.line..=site.end_line)
-                    .any(|line| startup.reached(&site.path, line) != boot.reached(&site.path, line))
-            })
-        {
+        if startup_changed {
+            let sites = owned
+                .or(initial_sites)
+                .context("Missing original selection")?;
             crate::baseline::log(o, "reuse=local reason=startup")?;
             project.sites = sites;
-            return Box::pin(baseline(o, project, None, None)).await;
+            return Box::pin(baseline(o, project, None, None, None)).await;
         }
+        if sharing {
+            if let Some(Value::Array(slots)) = slots {
+                let number = o
+                    .partition
+                    .as_ref()
+                    .and_then(|p| p.number)
+                    .context("Missing shard number")?;
+                slot_databases = slots
+                    .into_iter()
+                    .nth(number as usize - 1)
+                    .context("Missing worker databases")?;
+            }
+            crate::baseline::log(o, "instrumentation=shared")?;
+        }
+        if reused {
+            shared_probe_timeout_ms = suite_timeout(observation.elapsed);
+        }
+        let probes = observation.probes;
+        let context_groups = observation.context_groups;
         let site_count = project.sites.len();
-        for (i, id, line, col) in markers.iter().flat_map(|(id, line, col)| {
-            probe_groups
-                .get(id)
-                .map(Vec::as_slice)
-                .unwrap_or(std::slice::from_ref(id))
+        for (i, id, line, col, hits) in
+            markers
                 .iter()
-                .map(move |&i| (i, *id, *line, *col))
-        }) {
+                .zip(&observation.hits)
+                .flat_map(|((id, line, col), hits)| {
+                    probe_groups
+                        .get(id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(std::slice::from_ref(id))
+                        .iter()
+                        .map(move |&i| (i, *id, *line, *col, *hits))
+                })
+        {
             let site = &mut project.sites[i];
-            let hits = branches.branch_hits(&site.path, line, col);
             ensure!(
                 hits.is_some() || !site.path.ends_with(".erb"),
                 "Unresolved ERB expression coverage in {} at line {}. Check cover_views and branch coverage.",
@@ -748,12 +932,7 @@ async fn baseline(
             } else if hits.is_some() {
                 uncertain.remove(&i);
             }
-            if needs_probe.contains(&i)
-                && branch_dir
-                    .path()
-                    .join(format!("outside-{id}"))
-                    .try_exists()?
-            {
+            if needs_probe.contains(&i) && outside.contains(&id) {
                 // No parent counter can establish how a child used the code.
                 // A fresh edit also works when a subprocess clears RMT_ACTIVE.
                 if per_test {
@@ -875,6 +1054,19 @@ async fn baseline(
             switch_ids.remove(&index);
         }
     }
+    if let Some(owned) = owned {
+        let selected: HashSet<_> = owned
+            .iter()
+            .map(|site| site.record["id"].as_str().unwrap())
+            .collect();
+        project
+            .sites
+            .retain(|s| selected.contains(s.record["id"].as_str().unwrap()));
+        ensure!(
+            project.sites.len() == owned.len(),
+            "Missing common instrumentation sites"
+        );
+    }
     // Minitest requires files before filtering names. RSpec also needs setup-only
     // files when the original candidates span the entire verified selection.
     // Preserve that scope before any unrelated site widens the baseline.
@@ -961,6 +1153,7 @@ async fn baseline(
         tests,
         timeout_ms,
         shared_probe_timeout_ms,
+        slot_databases,
         switched,
         switch_ids,
         fallbacks,
@@ -1113,6 +1306,7 @@ async fn execute(
 ) -> Result<(usize, usize)> {
     let ws = Workspace::new(&o, &files)?;
     let mut worker = Worker::new(&o, &ws.root, id)?;
+    worker.slot_databases = base.slot_databases.clone();
     if let Some(cmd) = &o.build_command {
         ensure!(worker.shell(cmd).await?, "Worker build failed")
     }
@@ -1337,7 +1531,7 @@ fn imported_coverage(o: &Options) -> Result<Option<Coverage>> {
     Ok(imported)
 }
 
-pub async fn run(mut o: Options, mut project: Project) -> Result<bool> {
+pub async fn run(mut o: Options, mut project: Project, common: Option<Vec<Site>>) -> Result<bool> {
     let saved = crate::baseline::load(&o)?;
     let mut imported = None;
     if o.shard_strategy == "cost" {
@@ -1357,7 +1551,7 @@ pub async fn run(mut o: Options, mut project: Project) -> Result<bool> {
         )?;
     }
     if o.quiet || !o.reporter("progress-compact") {
-        return run_inner(o, project, saved, imported).await;
+        return run_inner(o, project, saved, imported, common).await;
     }
     let state = Arc::new(std::sync::Mutex::new(report::Compact::new(
         &o,
@@ -1365,7 +1559,7 @@ pub async fn run(mut o: Options, mut project: Project) -> Result<bool> {
     )));
     o.compact = Some(state.clone());
     let interval = std::time::Duration::from_secs(o.progress_interval.get().into());
-    let run = run_inner(o, project, saved, imported);
+    let run = run_inner(o, project, saved, imported, common);
     tokio::pin!(run);
     loop {
         tokio::select! {
@@ -1383,6 +1577,7 @@ async fn run_inner(
     mut project: Project,
     saved: Option<crate::baseline::Original>,
     imported: Option<Coverage>,
+    common: Option<Vec<Site>>,
 ) -> Result<bool> {
     ensure!(
         o.partition.is_some() || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
@@ -1418,7 +1613,7 @@ async fn run_inner(
         if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
             Baseline::default()
         } else {
-            baseline(&o, &mut project, saved, imported).await?
+            baseline(&o, &mut project, saved, imported, common).await?
         },
     );
     if o.dry_run_only || o.prepare_baseline.is_some() {
@@ -1485,9 +1680,21 @@ async fn run_inner(
     drop(tx);
     while let Some(site) = rx.recv().await {
         done += 1;
-        cache.record(&site, &project.sites[site.index])?;
+        // Common switch IDs stay global even after filtering to one shard.
+        let i = if project
+            .sites
+            .get(site.index)
+            .is_some_and(|s| s.index == site.index)
+        {
+            site.index
+        } else {
+            project
+                .sites
+                .binary_search_by_key(&site.index, |s| s.index)
+                .map_err(|_| anyhow::anyhow!("Unknown mutation result"))?
+        };
+        cache.record(&site, &project.sites[i])?;
         progress(&o, &site, done, total, start)?;
-        let i = site.index;
         project.sites[i] = site;
     }
     let (mut preloaded, mut fresh) = (0, 0);

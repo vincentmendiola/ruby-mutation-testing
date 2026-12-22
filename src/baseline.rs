@@ -1,6 +1,6 @@
-//! Share just the original pass of a trusted CI run. Each shard still
-//! measures its own disabled switches and verifies the resulting test IDs.
+//! Share verified evidence from a trusted CI run.
 pub mod ci;
+pub mod instrumented;
 pub mod parallel;
 
 use crate::{
@@ -34,6 +34,7 @@ pub struct Original {
     pub startup: Startup,
     #[serde(default)]
     pub verify_startup: bool,
+    pub instrumented: Option<instrumented::Verified>,
 }
 
 fn resource(name: &str, template: &str) -> bool {
@@ -285,10 +286,9 @@ pub fn save(
     o: &Options,
     path: &Path,
     request: &Value,
-    tests: &[Test],
-    elapsed: Duration,
-    startup: &Startup,
+    (tests, elapsed, startup): (&[Test], Duration, &Startup),
     verify_startup: bool,
+    instrumented: Option<&instrumented::Verified>,
 ) -> Result<()> {
     let dir = path
         .parent()
@@ -302,9 +302,12 @@ pub fn save(
             "Save baseline evidence under reports/, tmp/ or outside the checkout"
         );
     }
-    let original = json!({"inputs":o.baseline_key.as_ref().context("Missing baseline inputs")?,
+    let mut original = json!({"inputs":o.baseline_key.as_ref().context("Missing baseline inputs")?,
         "request":digest(request)?, "environment":o.baseline_environment, "shards":o.baseline_shards, "tests":tests,
         "elapsed":elapsed, "startup":startup,"verify_startup":verify_startup});
+    if let Some(verified) = instrumented {
+        original["instrumented"] = serde_json::to_value(verified)?;
+    }
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
         &mut file,

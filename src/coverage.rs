@@ -66,12 +66,18 @@ impl Startup {
             .get(path)
             .is_some_and(|lines| lines.contains(&line))
     }
+    pub fn branch_hits(&self, path: &str, line: usize, column: usize) -> u64 {
+        self.branches
+            .get(path)
+            .and_then(|branches| {
+                branches
+                    .iter()
+                    .find(|b| b.line == line && b.column == column && b.hits > 0)
+            })
+            .map_or(0, |b| b.hits)
+    }
     pub fn entered(&self, path: &str, line: usize, column: usize) -> bool {
-        self.branches.get(path).is_some_and(|branches| {
-            branches
-                .iter()
-                .any(|b| b.line == line && b.column == column && b.hits > 0)
-        })
+        self.branch_hits(path, line, column) > 0
     }
 }
 

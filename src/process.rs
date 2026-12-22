@@ -213,6 +213,7 @@ async fn example_deadline(path: &Path, limit: Option<u64>) -> ExampleProgress {
 pub struct Worker {
     options: Options,
     pub baseline_resources: Vec<(String, String)>,
+    pub slot_databases: Value,
     root: PathBuf,
     worker: usize,
     scratch: TempDir,
@@ -254,6 +255,7 @@ impl Worker {
             bundle_path,
             options: o.clone(),
             baseline_resources: Vec::new(),
+            slot_databases: Value::Null,
             root: root.canonicalize()?,
             worker,
             scratch,
@@ -323,6 +325,9 @@ impl Worker {
         }
         request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
         request["shared_read_only"] = json!(self.options.shared_read_only);
+        if !self.slot_databases.is_null() {
+            request["slot_databases"] = self.slot_databases.clone();
+        }
         if request.get("slot_databases").is_some()
             || ((!self.options.shared_read_only.is_empty()
                 || env::var_os("DATABASE_URL").is_some())

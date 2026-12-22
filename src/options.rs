@@ -103,7 +103,10 @@ pub struct Options {
     pub coverage_file: Option<PathBuf>,
     #[arg(long)]
     pub coverage_manifest: Option<PathBuf>,
-    /// Maximum isolated processes for the original pass during preparation
+    /// Verify one common disabled switch plan across numbered baseline shards
+    #[arg(long, requires = "shard")]
+    pub share_instrumentation: bool,
+    /// Maximum isolated processes for each pass during preparation
     #[arg(long, requires = "prepare_baseline", value_parser=clap::value_parser!(u32).range(1..=1024))]
     pub baseline_workers: Option<u32>,
     /// Use verified RSpec CI evidence during preparation, or run locally on mismatch

@@ -151,6 +151,13 @@ pub fn generate_with_options(
     };
     catalog.visit(&result.node());
     let mut edits = catalog.edits;
+    if code.contains("<<") {
+        let mut heredocs = Heredocs::default();
+        heredocs.visit(&result.node());
+        if !heredocs.pairs.is_empty() {
+            edits.retain_mut(|m| heredocs.adjust(code, m));
+        }
+    }
     if let Some((_, regions)) = &compiled {
         edits.retain_mut(|m| {
             let Some((start, end)) = template_span(regions, m.start, m.end) else {
@@ -223,6 +230,88 @@ pub fn generate_with_options(
         }
     }
     Ok(edits)
+}
+
+// Prism locates a heredoc expression on its opening line. Its body may be
+// outside every enclosing expression, even the method's statements node.
+#[derive(Default)]
+struct Heredocs {
+    // Opener -> end of terminator, terminator -> opener.
+    pairs: std::collections::BTreeMap<usize, usize>,
+}
+
+impl<'pr> Visit<'pr> for Heredocs {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        self.visit_leaf_node_enter(node);
+    }
+
+    fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+        let loc = node.location();
+        if !loc.as_slice().starts_with(b"<<") {
+            return;
+        }
+        let close = match node {
+            Node::StringNode { .. } => node.as_string_node().unwrap().closing_loc(),
+            Node::InterpolatedStringNode { .. } => {
+                node.as_interpolated_string_node().unwrap().closing_loc()
+            }
+            Node::XStringNode { .. } => Some(node.as_x_string_node().unwrap().closing_loc()),
+            Node::InterpolatedXStringNode { .. } => {
+                Some(node.as_interpolated_x_string_node().unwrap().closing_loc())
+            }
+            _ => None,
+        };
+        if let Some(close) = close {
+            let start = loc.start() as usize;
+            let last = close.start() as usize;
+            // Preserve the line ending that separates the next statement.
+            self.pairs.insert(
+                start,
+                last + text(&close).trim_end_matches(['\r', '\n']).len(),
+            );
+            self.pairs.insert(last, start);
+        }
+    }
+}
+
+impl Heredocs {
+    fn adjust(&self, code: &str, edit: &mut Mutation) -> bool {
+        let original = &code[edit.start..edit.end];
+        // A wrapper retains the whole expression. Removing a method call
+        // can likewise retain a receiver that contains the opener.
+        if edit.replacement.contains(original) {
+            return true;
+        }
+        let start = if original.starts_with(&edit.replacement) {
+            edit.start + edit.replacement.len()
+        } else {
+            edit.start
+        };
+        let end = self
+            .pairs
+            .range(start..edit.end)
+            .map(|(_, &mate)| mate)
+            .max()
+            .unwrap_or(0);
+        if end > edit.end {
+            // Never extend across a sibling argument, closing delimiter or comment.
+            if !code[edit.end..]
+                .split('\n')
+                .next()
+                .unwrap()
+                .trim()
+                .is_empty()
+            {
+                return false;
+            }
+            edit.end = end;
+        }
+        // A neighboring or retained opener still owns this terminator.
+        !self
+            .pairs
+            .range(start..edit.end)
+            .any(|(_, &mate)| mate < start)
+    }
 }
 
 // Trim the common suffix, then the common prefix, of source and edited source.

@@ -3091,8 +3091,9 @@ end
             "spec/age_spec.rb",
             r#"require "age"
 RSpec.describe "age", order: :defined do
-  it("first") { sleep 0.22 }
+  it("first") { adult?(true, 18); sleep 0.22 }
   it("second") { sleep 5 if adult?(true, 18).nil? }
+  it("third") { adult?(true, 18) }
 end
 "#,
             "rspec:spec/age_spec.rb[1:2]",
@@ -3117,9 +3118,14 @@ end
             root.join("ids"),
             doc["files"][SOURCE]["mutants"][0]["id"].as_str().unwrap(),
         )?;
-        let results = mutants(
+        let output = run(
             root,
             &[
+                "run",
+                "--reporters",
+                "progress-compact,json",
+                "--concurrency",
+                "1",
                 "--coverage",
                 if id.is_empty() { "off" } else { "per-test" },
                 "--ids-file",
@@ -3128,12 +3134,32 @@ end
                 "450",
             ],
         )?;
-        let m = &results[0];
+        let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+        let m = &report["files"][SOURCE]["mutants"][0];
         if id.is_empty() {
             assert_eq!(m["status"], "Survived", "{m}");
+            assert!(m.get("elapsed").is_none());
         } else {
             assert_eq!(m["status"], "Timeout", "{m}");
             assert_eq!(m["statusReason"], format!("Example {id} exceeded 450 ms"));
+            if id.starts_with("rspec:") {
+                assert_eq!(m["testsCompleted"], 1, "{m}");
+                assert!(m["duration"].as_u64().unwrap() >= 200, "{m}");
+            } else {
+                assert_eq!(m["testsCompleted"], 0, "{m}");
+                assert_eq!(m["duration"], 0, "{m}");
+            }
+            assert!(
+                m["elapsed"].as_u64().unwrap() >= m["duration"].as_u64().unwrap() + 450,
+                "{m}"
+            );
+            let log = String::from_utf8(output.stderr)?;
+            assert!(
+                log.lines()
+                    .any(|line| line.contains("phase=failure status=Timeout")
+                        && line.contains(&format!("example={id}"))),
+                "{log}"
+            );
         }
     }
     Ok(())

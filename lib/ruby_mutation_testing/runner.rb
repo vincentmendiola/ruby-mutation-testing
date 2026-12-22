@@ -198,6 +198,34 @@ module RubyMutationTesting
     end
   end
 
+  # Keep one complete snapshot even if the supervisor kills the process mid-test.
+  class ExampleProgress
+    def initialize(output)
+      @file = File.new("#{output}.active", "w", 0o600)
+      @sequence = @completed = @duration_ms = 0
+    end
+
+    def start(id)
+      @sequence += 1
+      write(id)
+    end
+
+    def finish(test, duration_ms)
+      unless %w[skipped excluded].include?(test[:status])
+        @completed += 1
+        @duration_ms += duration_ms
+      end
+      write(nil)
+    end
+
+    private
+
+    def write(id)
+      snapshot = { sequence: @sequence, id:, completed: @completed, duration_ms: @duration_ms }
+      @file.pwrite("#{JSON.generate(snapshot)}\n", 0)
+    end
+  end
+
   # Runs one request, or forks a fresh child for each Linux preload job.
   class Runner
     include Preloader
@@ -251,6 +279,7 @@ module RubyMutationTesting
     def execute
       return if plugin_rejected?
 
+      @attempt = ExampleProgress.new(@output) if @request["active"]
       files = @request.fetch("files")
       raise "No test files" if files.empty?
 
@@ -277,8 +306,7 @@ module RubyMutationTesting
     end
 
     def start_example
-      @active ||= File.new("#{@output}.active", "w", 0o600) if @request["example_timeout_ms"]
-      @active&.pwrite("#{JSON.generate([@results.size, yield])}\n", 0)
+      @attempt.start(yield) if @request["example_timeout_ms"]
       Thread.current[:rmt_probe_hits] = Hash.new(0) if @probes
       return if @captured_startup || !@request["coverage_dir"]
 
@@ -287,7 +315,8 @@ module RubyMutationTesting
     end
 
     def record(source, seconds, **test)
-      @active&.pwrite("\n", 0)
+      duration_ms = (seconds * 1000).round
+      @attempt&.finish(test, duration_ms)
       if @probes
         counters = Thread.current[:rmt_probe_hits]
         Thread.current[:rmt_probe_hits] = nil
@@ -296,7 +325,7 @@ module RubyMutationTesting
       file, line = source
       path = Pathname(file).expand_path.relative_path_from(@root).to_s
       test[:message] = test[:message]&.scrub
-      @results << test.merge(file: path, line:, duration_ms: (seconds * 1000).round).compact
+      @results << test.merge(file: path, line:, duration_ms:).compact
       progress(result: test) if @progress
     end
 

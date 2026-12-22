@@ -207,8 +207,13 @@ pub fn progress(
         *state.counts.entry(status.to_owned()).or_default() += 1;
         if matches!(status, "Timeout" | "CompileError" | "RuntimeError") {
             let line = &mutant["location"]["start"]["line"];
+            let example = mutant["timedOutTest"]
+                .as_str()
+                .map_or_else(String::new, |id| {
+                    format!(" example={}", id.escape_default())
+                });
             state.print(&format!(
-                "failure status={status} current={}:{line}",
+                "failure status={status} current={}:{line}{example}",
                 file.escape_default()
             ))?;
         }

@@ -105,6 +105,8 @@ run_numbered "$INDEX" --baseline-file reports/original.json --output "reports/sh
 
 Set `TEST_ENV_NUMBER` to the empty string for slot 1 and to the slot number thereafter. The Redis ranges here are 2–65 and 66–129. Use nonnegative offsets and provision enough databases. Numbered preparation is required for offsets or multiple Redis resources. The CLI rejects overlaps across all declared Redis and Valkey ranges because endpoints can alias the same server.
 
+For Rails apps that use `SIDEKIQ_URL` and `AWS_BUCKET`, substitute those names for `QUEUE_REDIS_URL` and `S3_BUCKET` in both the environment and the templates. The same validation applies.
+
 Use dedicated disposable buckets on your local test object store. Bucket templates must include a `test` component separated by hyphens, use lowercase letters, digits and hyphens, and end in `-{shard}`. The CLI verifies names only. It does not create resources or verify the object store endpoint.
 
 ### Keep the CI environment consistent

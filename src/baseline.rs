@@ -31,6 +31,7 @@ fn resource(name: &str, template: &str) -> bool {
         "TEST_ENV_NUMBER" => template == "{shard}",
         "S3_BUCKET"
         | "S3_BUCKET_NAME"
+        | "AWS_BUCKET"
         | "AWS_S3_BUCKET"
         | "AWS_S3_BUCKET_NAME"
         | "STORAGE_BUCKET"
@@ -96,8 +97,7 @@ fn resource_value(
     }
     let redis_db = match name {
         "REDIS_DB" | "VALKEY_DB" => Some(template),
-        _ if name == "REDIS_URL"
-            || name == "VALKEY_URL"
+        _ if matches!(name, "REDIS_URL" | "VALKEY_URL" | "SIDEKIQ_URL")
             || name.ends_with("_REDIS_URL")
             || name.ends_with("_VALKEY_URL") =>
         {
@@ -352,6 +352,8 @@ fn isolated_resources_cover_every_slot_without_overlap() -> Result<()> {
         ("REDIS_DB", "{shard+4294967295}"),
         ("REDIS_DB", "{shard+-1}"),
         ("S3_BUCKET", "production-{shard}"),
+        ("AWS_BUCKET", "production-{shard}"),
+        ("SIDEKIQ_URL", "redis://host{shard+1}/0"),
         ("CACHE_REDIS_URL", "redis://host{shard+1}/0"),
     ] {
         assert!(resource_value(name, template, 1, Some(64), &mut offsets).is_err());

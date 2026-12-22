@@ -3567,15 +3567,12 @@ end
         let mut cmd = cli(root)?;
         if let Some((slot, host)) = resources {
             cmd.env("TEST_ENV_NUMBER", if slot == 1 { "" } else { "2" })
-                .env(
-                    "QUEUE_REDIS_URL",
-                    format!("redis://{host}:6379/{}", slot + 1),
-                )
+                .env("SIDEKIQ_URL", format!("redis://{host}:6379/{}", slot + 1))
                 .env(
                     "CACHE_REDIS_URL",
                     format!("redis://127.0.0.1:6379/{}", slot + 65),
                 )
-                .env("S3_BUCKET", format!("local-test-{slot}"))
+                .env("AWS_BUCKET", format!("local-test-{slot}"))
                 .env("CACHE_NAMESPACE", format!("test_{slot}"));
         }
         let output = cmd
@@ -3602,11 +3599,11 @@ end
                     "--baseline-resource",
                     "TEST_ENV_NUMBER={parallel_tests}",
                     "--baseline-resource",
-                    "QUEUE_REDIS_URL=redis://127.0.0.1:6379/{shard+1}",
+                    "SIDEKIQ_URL=redis://127.0.0.1:6379/{shard+1}",
                     "--baseline-resource",
                     "CACHE_REDIS_URL=redis://127.0.0.1:6379/{shard+65}",
                     "--baseline-resource",
-                    "S3_BUCKET=local-test-{shard}",
+                    "AWS_BUCKET=local-test-{shard}",
                     "--baseline-resource",
                     "CACHE_NAMESPACE=test_{shard}",
                 ][..]

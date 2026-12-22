@@ -109,8 +109,8 @@ module RubyMutationTesting
     end
 
     def example_started(notification)
-      @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }
       @runner.progress { "rspec:#{notification.example.id.delete_prefix("./")}" }
+      @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }
     end
 
     def example_finished(notification)

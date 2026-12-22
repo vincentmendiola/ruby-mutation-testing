@@ -16,6 +16,8 @@ Choose one or more reporters with `--reporters clear-text,progress,html,json`. T
 
 Override the output directory with `--output` or choose individual paths with `--html-file` and `--json-file`. Use `--quiet` to suppress terminal reporters. Treat artifacts as source code. HTML, JSON and full dashboard reports include the project's source.
 
+During mutation execution, `progress-compact` shows the oldest active mutation’s elapsed time and completed examples out of those selected for this attempt. Each retry or full-suite confirmation starts its own count. The heartbeat shows the current example’s elapsed time and, when safe, its RSpec ID or Minitest source location. Between examples it shows `example=between`, with `startup` and `teardown` before and after the selection.
+
 ### Timeouts
 
 For a timed-out mutation, `testsCompleted` and `duration` retain the completed tests and their combined runtime in milliseconds. They exclude skipped, excluded and unfinished tests. The additional `elapsed` field measures the whole timed-out runner attempt in milliseconds, including startup and the time spent waiting for the hung test. With `--example-timeout-ms`, the report also records `timedOutTest` when a test was active. The immediate `progress-compact` failure line shows the same ID as `example=...`.

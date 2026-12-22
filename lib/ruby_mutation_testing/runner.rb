@@ -205,9 +205,9 @@ module RubyMutationTesting
       @sequence = @completed = @duration_ms = 0
     end
 
-    def start(id)
+    def start(id, example)
       @sequence += 1
-      write(id)
+      write(id, example)
     end
 
     def finish(test, duration_ms)
@@ -220,8 +220,12 @@ module RubyMutationTesting
 
     private
 
-    def write(id)
+    def write(id, example = nil)
       snapshot = { sequence: @sequence, id:, completed: @completed, duration_ms: @duration_ms }
+      if example
+        snapshot[:example] = example
+        snapshot[:started_ms] = Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
+      end
       @file.pwrite("#{JSON.generate(snapshot)}\n", 0)
     end
   end
@@ -296,17 +300,18 @@ module RubyMutationTesting
     end
 
     def progress(selected = nil, result: nil)
+      @last_test = yield if block_given? && (@progress || @request["compact"])
       return unless @progress
 
       @completed += 1 if result && result[:status] != "excluded"
       @selected = selected if selected
-      @last_test = yield if block_given?
       # Overwrite one bounded line. Readers ignore any tail from a longer ID.
       @progress.pwrite("#{@completed} #{@selected} #{@last_test.to_s.byteslice(0, 512)}\n", 0)
     end
 
     def start_example
-      @attempt.start(yield) if @request["example_timeout_ms"]
+      id = yield if @request["example_timeout_ms"]
+      @attempt&.start(id, @last_test) if id || @request["compact"]
       Thread.current[:rmt_probe_hits] = Hash.new(0) if @probes
       return if @captured_startup || !@request["coverage_dir"]
 

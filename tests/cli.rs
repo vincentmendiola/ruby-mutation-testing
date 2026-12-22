@@ -2298,6 +2298,57 @@ fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache()
 }
 
 #[test]
+fn compact_progress_tracks_examples_without_example_deadlines() -> Result<()> {
+    let dir = project(
+        CODE,
+        "spec/age_spec.rb",
+        r#"require "age"
+RSpec.describe "age", order: :defined do
+  2.times { it("private value") { sleep 1.3 if ENV["RMT_ACTIVE"] } }
+end
+"#,
+    )?;
+    let root = dir.path();
+    let doc: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+    fs::write(
+        root.join("ids"),
+        doc["files"][SOURCE]["mutants"][0]["id"].as_str().unwrap(),
+    )?;
+    let output = run(
+        root,
+        &[
+            "run",
+            "--coverage",
+            "off",
+            "--ids-file",
+            "ids",
+            "--timeout-ms",
+            "10000",
+            "--reporters",
+            "progress-compact,json",
+            "--progress-interval",
+            "1",
+        ],
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    for n in 0..2 {
+        ensure!(
+            log.contains(&format!(
+                "examples={n}/2 example=rspec:spec/age_spec.rb[1:{}] example_elapsed=",
+                n + 1
+            )),
+            "{log}"
+        );
+    }
+    assert!(!log.contains("private value"));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let mutant = &report["files"][SOURCE]["mutants"][0];
+    assert_eq!(mutant["status"], "Survived");
+    assert_eq!(mutant["testsCompleted"], 2);
+    Ok(())
+}
+
+#[test]
 fn compact_progress_drops_failed_workers_while_siblings_finish() -> Result<()> {
     let dir = project(
         "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",

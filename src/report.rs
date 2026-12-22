@@ -75,6 +75,38 @@ struct Active {
     file: Arc<str>,
     line: usize,
     confirming: bool,
+    attempt: Option<(std::path::PathBuf, usize)>,
+}
+
+impl Active {
+    fn examples(&self) -> String {
+        let Some((path, total)) = &self.attempt else {
+            return String::new();
+        };
+        let snapshot = crate::process::example_progress(path).unwrap_or_default();
+        let state = if let (Some(example), Some(start)) = (snapshot.example, snapshot.started_ms) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let elapsed = now.saturating_sub(std::time::Duration::from_millis(start));
+            format!(
+                "{} example_elapsed={:.1}s",
+                if crate::process::safe_example(&example) {
+                    &example
+                } else {
+                    "running"
+                },
+                elapsed.as_secs_f64()
+            )
+        } else if snapshot.sequence == 0 {
+            "startup".into()
+        } else if snapshot.sequence >= *total {
+            "teardown".into()
+        } else {
+            "between".into()
+        };
+        format!(" examples={}/{total} example={state}", snapshot.completed)
+    }
 }
 
 // One clock per shard. The oldest active job stays visible even while other
@@ -118,8 +150,15 @@ impl Compact {
                 file: site.path.clone(),
                 line: site.line,
                 confirming,
+                attempt: None,
             },
         );
+    }
+
+    pub fn attempt(&mut self, id: usize, path: std::path::PathBuf, total: usize) {
+        if let Some(job) = self.active.get_mut(&id) {
+            job.attempt = Some((path, total));
+        }
     }
 
     pub fn end(&mut self, id: usize) {
@@ -150,11 +189,12 @@ impl Compact {
         {
             let confirmation = if job.confirming { "full-suite" } else { "no" };
             format!(
-                "{} worker={worker} current={}:{} active={:.1}s confirmation={confirmation}",
+                "{} worker={worker} current={}:{} active={:.1}s confirmation={confirmation}{}",
                 job.phase,
                 job.file.escape_default(),
                 job.line,
-                job.since.elapsed().as_secs_f64()
+                job.since.elapsed().as_secs_f64(),
+                job.examples()
             )
         } else {
             "preparing".into()

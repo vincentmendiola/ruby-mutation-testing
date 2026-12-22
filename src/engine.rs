@@ -64,6 +64,11 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
     Ok(vec!["*".into()])
 }
 
+fn rspec_path(id: &str) -> Option<&str> {
+    let (path, scope) = id.strip_prefix("rspec:")?.rsplit_once('[')?;
+    scope.ends_with(']').then_some(path)
+}
+
 async fn narrow(
     project: &Project,
     coverage: &Coverage,
@@ -138,14 +143,17 @@ async fn narrow(
         && let Ok(examples) = original(response, true)
         && let Ok(ids) = coverage.matching(&locations, &examples)
         && !ids.is_empty()
-        && ids.iter().all(|id| {
-            id.strip_prefix("rspec:")
-                .and_then(|id| id.rsplit_once('['))
-                .is_some_and(|(path, scope)| known.contains(path) && scope.ends_with(']'))
-        })
+        && let Some(consumers) = ids
+            .iter()
+            .map(|id| rspec_path(id))
+            .collect::<Option<BTreeSet<_>>>()
+        && consumers.iter().all(|path| known.contains(path))
     {
         request["tests"] = json!(ids);
-        return Ok((project.tests.clone(), "original (discovered examples)"));
+        return Ok((
+            consumers.into_iter().map(str::to_owned).collect(),
+            "original (discovered examples)",
+        ));
     }
     Ok((
         project.tests.clone(),
@@ -669,6 +677,24 @@ async fn baseline(
             switch_ids.remove(&index);
         }
     }
+    // A full selection can include setup-only files. Preserve that exact
+    // scope before an unrelated site widens the original baseline below.
+    if o.runner.as_deref() == Some("rspec") {
+        let count = tests.iter().filter(|t| t.status == "passed").count();
+        let scope = Arc::new(crate::project::RSpecScope {
+            digest: crate::shard::digest(&files)?,
+            files: files.clone(),
+        });
+        for site in project.sites.iter_mut().filter(|s| s.pending()) {
+            let ids = site
+                .line_candidates
+                .as_deref()
+                .unwrap_or(&site.record["coveredBy"]);
+            if ids.as_array().is_some_and(|ids| ids.len() == count) {
+                site.rspec_scope = Some(scope.clone());
+            }
+        }
+    }
     // Boot-time values or conflicting probes may affect tests outside the imported selection.
     // Verify the full suite on the original sources.
     if narrowed
@@ -881,31 +907,21 @@ async fn execute(
         let candidates = site.line_candidates.as_deref();
         // Load the same spec files as the line selection, including suite hooks,
         // while filtering execution down to the measured example IDs.
-        if o.runner.as_deref() == Some("rspec")
-            && let Some(ids) = candidates.and_then(Value::as_array)
-        {
-            if ids.len() < eligible_count {
+        if o.runner.as_deref() == Some("rspec") {
+            if site.edit.static_site || site.record.get("coveredBy").is_none() {
+                req["full_suite"] = json!(true);
+            } else if let Some(scope) = &site.rspec_scope {
+                req["files"] = json!(scope.files);
+                req["full_suite"] = json!(true);
+            } else if let Some(ids) = candidates.and_then(Value::as_array) {
                 let paths = ids
                     .iter()
-                    .map(|id| {
-                        id.as_str()?
-                            .strip_prefix("rspec:")?
-                            .rsplit_once('[')
-                            .map(|(path, _)| path)
-                    })
+                    .map(|id| rspec_path(id.as_str()?))
                     .collect::<Option<BTreeSet<_>>>()
                     .context("Invalid RSpec example ID")?;
                 req["files"] = json!(paths);
+                req["full_suite"] = json!(true);
             }
-            req["full_suite"] = json!(true);
-        }
-        // Files with no runnable examples can still register suite hooks.
-        if o.runner.as_deref() == Some("rspec")
-            && tests
-                .as_array()
-                .is_some_and(|ids| ids.len() == eligible_count)
-        {
-            req["full_suite"] = json!(true);
         }
         if let Some(ms) = example_timeout {
             req["example_timeout_ms"] = json!(ms);

@@ -34,6 +34,8 @@ struct Entry {
     fallback_candidates: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line_candidates: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rspec_files: Option<String>,
     record: Value,
 }
 struct State {
@@ -354,6 +356,7 @@ impl Cache {
         let record = &old.record;
         if old.path != site.path.as_ref()
             || old.line_candidates.as_ref() != site.line_candidates.as_deref()
+            || old.rspec_files.as_ref() != site.rspec_scope.as_ref().map(|scope| &scope.digest)
             || record["static"] != site.record["static"]
             || old
                 .fallback_candidates
@@ -400,6 +403,7 @@ impl Cache {
                     .copied()
                     .unwrap_or_default(),
                 line_candidates: plan.line_candidates.as_deref().cloned(),
+                rspec_files: plan.rspec_scope.as_ref().map(|scope| scope.digest.clone()),
                 fallback_candidates: plan
                     .record
                     .get("coveredBy")
@@ -505,6 +509,7 @@ mod tests {
             end_line: line,
             diagnostic: None,
             line_candidates: None,
+            rspec_scope: None,
             index,
             record: json!({"id":format!("{index}-{line}"),"status":"Pending","coveredBy":["a"],"line":line}),
         })

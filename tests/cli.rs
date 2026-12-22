@@ -4734,6 +4734,63 @@ end
 }
 
 #[test]
+fn heredoc_argument_preserves_the_next_method() -> Result<()> {
+    let dir = project(
+        r#"class Check
+  def self.query
+    String(<<~SQL.strip)
+      SELECT 1
+    SQL
+  end
+
+  def self.other
+    sql = <<~SQL
+      SELECT 2
+    SQL
+    sql
+  end
+end
+"#,
+        "spec/check_spec.rb",
+        r#"require "age"
+RSpec.describe Check do
+  it("strips") { expect(Check.query).to eq("SELECT 1") }
+  it("keeps the newline") { expect(Check.other).to eq("SELECT 2\n") }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let cases = mutants(
+        root,
+        &[
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--static",
+            "ignore",
+        ],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["mutatorName"] == "MethodExpression" && m["replacement"] == "<<~SQL")
+        .context("remove strip")?;
+    assert_eq!(edit["status"], "Killed", "{edit}");
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/check_spec.rb[1:1]"])
+    );
+    assert!(
+        edit["statusReason"]
+            .as_str()
+            .unwrap()
+            .contains(r#""SELECT 1\n""#),
+        "{edit}"
+    );
+    Ok(())
+}
+
+#[test]
 fn heredoc_body_uses_verified_opener_visits() -> Result<()> {
     let dir = project(
         "def label\n  result = <<~TEXT.strip\n    abc\n    def\n  TEXT\n  result\nend\n",

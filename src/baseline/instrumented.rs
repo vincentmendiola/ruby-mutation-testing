@@ -130,6 +130,25 @@ impl Plan {
     }
 }
 
+// A fork or exec can report a hit even during discovery or a discarded
+// parallel pass. Drain only its markers at each measurement boundary.
+pub fn take_outside(dir: &Path) -> Result<BTreeSet<usize>> {
+    let mut outside = BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix("outside-"))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            outside.insert(id);
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(outside)
+}
+
 // Combine disjoint example batches only when the startup snapshot agrees.
 // Boot counters occur once in the serial suite, not once per worker.
 pub fn combine(

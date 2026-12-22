@@ -178,6 +178,7 @@ pub async fn instrumented(
     worker: &mut Worker,
     request: &Value,
     plan: Arc<Plan>,
+    dir: &std::path::Path,
 ) -> Result<Option<Observation>> {
     let probe = plan.clone();
     let Some((tests, workers)) = collect(
@@ -185,7 +186,7 @@ pub async fn instrumented(
         project,
         worker,
         request,
-        Some(plan.clone()),
+        Some((plan.clone(), dir)),
         move |_, result, dir, elapsed| probe.measure(result, dir, elapsed, true),
     )
     .await?
@@ -210,7 +211,7 @@ async fn collect<T: Send + 'static>(
     project: &Project,
     worker: &mut Worker,
     request: &Value,
-    plan: Option<Arc<Plan>>,
+    plan: Option<(Arc<Plan>, &std::path::Path)>,
     measure: impl Fn(usize, Response, &std::path::Path, Duration) -> Result<T> + Clone + Send + 'static,
 ) -> Result<Option<(Vec<Test>, BTreeMap<usize, T>)>> {
     let mut count = o.baseline_workers.unwrap_or(1);
@@ -251,6 +252,12 @@ async fn collect<T: Send + 'static>(
             .await?,
         true,
     )?;
+    let plan = if let Some((plan, dir)) = plan {
+        super::instrumented::take_outside(dir)?;
+        Some(plan)
+    } else {
+        None
+    };
     let batches = split(&tests, count);
     if batches.len() < 2 {
         log(o, "workers=1 reason=selection")?;

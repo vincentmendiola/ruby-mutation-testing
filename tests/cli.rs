@@ -5031,6 +5031,8 @@ end
 fn ci_shards_reuse_parallel_counterless_verification() -> Result<()> {
     let source = "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\n";
     let spec = r#"require "age"
+# A discovery-only subprocess must not widen the real measurement.
+Process.wait(fork { prices(1); exit! }) if RSpec.configuration.dry_run
 RSpec.describe "prices" do
   it "adds fees" do
     if ENV["PASSES"] && Dir["lib/*.rb"].any? { |path| File.read(path).include?("record_probe?") }
@@ -5090,6 +5092,11 @@ end
         ],
         true,
     )?;
+    let data: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
+    assert_eq!(
+        data["original"]["instrumented"]["outside"],
+        serde_json::json!([])
+    );
     let recorded = fs::read_to_string(passes.path())?;
     let mut runs = recorded
         .lines()

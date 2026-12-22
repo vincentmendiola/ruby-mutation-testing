@@ -1,5 +1,5 @@
 use crate::{
-    baseline::instrumented::{Plan, Verified},
+    baseline::instrumented::{Plan, Verified, take_outside},
     document,
     options::{CoverageMode, IgnoredCoverage, Level, Options, Preload, Static},
     plugins,
@@ -799,6 +799,7 @@ async fn baseline(
                     &mut worker,
                     &request,
                     plan.clone(),
+                    branch_dir.path(),
                 )
                 .await?
             } else {
@@ -807,6 +808,9 @@ async fn baseline(
             let measured = if let Some(observation) = parallel {
                 observation
             } else {
+                if sharing && o.baseline_workers.unwrap_or(1) > 1 {
+                    take_outside(branch_dir.path())?;
+                }
                 let start = Instant::now();
                 let response = worker
                     .baseline(
@@ -819,18 +823,7 @@ async fn baseline(
                     .await?;
                 plan.measure(response, branch_dir.path(), start.elapsed(), false)?
             };
-            let mut outside = BTreeSet::new();
-            for entry in std::fs::read_dir(branch_dir.path())? {
-                if let Some(id) = entry?
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("outside-"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    outside.insert(id);
-                }
-            }
-            (measured, outside)
+            (measured, take_outside(branch_dir.path())?)
         };
         let probe = &observation.tests;
         let outcomes = |suite: &[Test]| {

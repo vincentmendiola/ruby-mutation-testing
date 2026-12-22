@@ -5029,7 +5029,7 @@ end
 
 #[test]
 fn ci_shards_reuse_parallel_counterless_verification() -> Result<()> {
-    let source = "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\n";
+    let source = "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\ndef prices_at_boot(v)\n  v + 1\nend\nprices_at_boot(0)\n";
     let spec = r#"require "age"
 # A discovery-only subprocess must not widen the real measurement.
 Process.wait(fork { prices(1); exit! }) if RSpec.configuration.dry_run
@@ -5067,6 +5067,8 @@ end
                 "coverage/coverage.json",
                 "--exclude",
                 "MethodBody,ArrayDeclaration",
+                "--static",
+                "ignore",
                 "--reporters",
                 "progress-compact,clear-text,json",
                 "--concurrency",
@@ -5106,6 +5108,7 @@ end
     assert_eq!(runs.len(), 2);
     assert_eq!((runs[0].0, runs[1].0), ("prices", "tax"));
     assert_ne!(runs[0].1, runs[1].1);
+    let mut boot_ignored = false;
     for shard in ["1/2", "2/2"] {
         let consume = |shared| -> Result<_> {
             let output = invoke(&["--shard", shard, "--baseline-file", baseline], shared)?;
@@ -5131,10 +5134,21 @@ end
         };
         fs::write(passes.path(), "")?;
         let actual = consume(true)?;
+        boot_ignored |= actual.0["files"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|f| f["mutants"].as_array().unwrap())
+            .any(|m| {
+                m["static"] == true
+                    && m["status"] == "Ignored"
+                    && m["mutatorName"] == "ArithmeticOperator"
+            });
         assert_eq!(fs::read_to_string(passes.path())?, "");
         assert_eq!(actual, consume(false)?);
         assert_eq!(fs::read_to_string(passes.path())?.lines().count(), 2);
     }
+    assert!(boot_ignored);
     fs::write(passes.path(), "")?;
     let cost = invoke(
         &[

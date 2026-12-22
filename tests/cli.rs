@@ -4712,10 +4712,17 @@ end
     assert_eq!(cases.len(), 1);
     assert_eq!(cases[0]["status"], "Killed");
     fs::write(
-        path,
+        &path,
         spec.replace("  it(\"reads", "  before(:all) { label }\n  it(\"reads"),
     )?;
     let cases = mutants(root, &args)?;
+    assert_eq!(cases[0]["testsCompleted"], 2);
+    assert!(cases[0].get("coveredBy").is_none());
+    fs::write(path, spec)?;
+    let file = root.join(SOURCE);
+    fs::write(&file, format!("{}label\n", fs::read_to_string(&file)?))?;
+    let cases = mutants(root, &args)?;
+    assert_eq!(cases[0]["static"], true, "{cases:?}");
     assert_eq!(cases[0]["testsCompleted"], 2);
     assert!(cases[0].get("coveredBy").is_none());
     Ok(())

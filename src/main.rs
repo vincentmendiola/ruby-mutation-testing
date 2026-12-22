@@ -191,6 +191,10 @@ fn execute() -> Result<bool> {
             || o.baseline_file.is_some() && o.shard.is_some(),
         "--baseline-resource requires --prepare-baseline or --baseline-file with numbered shards"
     );
+    ensure!(
+        o.shard_strategy != "cost" || o.baseline_file.is_some(),
+        "--shard-strategy cost requires --baseline-file and --shard"
+    );
     if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
         ensure!(
             action == "run" && o.coverage == options::CoverageMode::PerTest,

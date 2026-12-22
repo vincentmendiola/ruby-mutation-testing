@@ -121,6 +121,8 @@ run_mutation_job() {
 }
 ```
 
+To [balance numbered jobs by estimated test cost](reporting.md#split-one-run-across-ci-jobs), add `--shard-strategy cost` to each `--baseline-file` command. Preparation and slot validation stay the same.
+
 A different commit, run, attempt, runtime, source or test inputs, exclusions, mutation plan, coverage file or manifest invalidates the artifact. Use a separate preparation for each runner and repeat it after any such change. Only imported per-test runs in temporary workspaces support sharing. ID-list shards also accept `--baseline-file`. Independent runs and [merging](reporting.md#split-one-run-across-ci-jobs) require no changes.
 
 ## Selection semantics

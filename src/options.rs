@@ -78,6 +78,9 @@ pub struct Options {
     /// Select partition I/N of the discovered mutation IDs, numbered from 1
     #[arg(long, value_name = "I/N", conflicts_with = "ids_file")]
     pub shard: Option<String>,
+    /// Balance numbered shards by ID or by saved per-test durations
+    #[arg(long, value_parser = ["hash", "cost"], default_value = "hash", requires = "shard")]
+    pub shard_strategy: String,
     /// Select IDs from a UTF-8 file, one per line
     #[arg(long)]
     pub ids_file: Option<PathBuf>,

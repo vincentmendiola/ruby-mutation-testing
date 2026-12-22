@@ -219,6 +219,11 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
     rejects(root, &["discover", "--shard", "0/2"], "")?;
     rejects(
         root,
+        &["run", "--shard", "1/2", "--shard-strategy", "cost"],
+        "requires --baseline-file",
+    )?;
+    rejects(
+        root,
         &["run", "--shard", "1/2", "--mutate", "missing.rb"],
         "No matching mutations",
     )?;
@@ -4026,14 +4031,16 @@ end
             String::from_utf8_lossy(&output.stderr)
         );
         if expected == 0 && args.contains(&"--baseline-file") {
+            let log = String::from_utf8_lossy(&output.stderr);
             let diagnostic = if rack_env != "test" {
                 "reuse=local reason=environment"
-            } else if args.contains(&"--ids-file") {
+            } else if args.contains(&"--ids-file")
+                || (args.contains(&"cost") && log.contains("reuse=local"))
+            {
                 "reuse=local reason=selection"
             } else {
                 "reuse=shared"
             };
-            let log = String::from_utf8_lossy(&output.stderr);
             assert!(log.contains(diagnostic), "{log}");
         }
         Ok(())
@@ -4104,6 +4111,58 @@ end
         .iter()
         .find(|m| m["location"]["start"]["line"] == 10 && m["mutatorName"] == "NumericLiteral")
         .context("Missing tax edit")?;
+    let cost = |number, output| {
+        [
+            shard(number, output).as_slice(),
+            &["--shard-strategy", "cost"],
+        ]
+        .concat()
+    };
+    let first = cost("1/2", "reports/cost1");
+    invoke(&first, "1", "test", local(2), 2)?;
+    invoke(&first, "1", "test", local(1), 0)?;
+    invoke(&cost("2/2", "reports/cost2"), "1", "test", local(2), 0)?;
+    let one = "reports/cost1/mutation.json";
+    let two = "reports/cost2/mutation.json";
+    let read =
+        |path: &str| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(root.join(path))?)?) };
+    let outcomes = |doc: &Value| {
+        let mut edits = doc["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["id"].to_string(), m["status"].to_string()))
+            .collect::<Vec<_>>();
+        edits.sort();
+        edits
+    };
+    let mut a = read(one)?;
+    let mut b = read(two)?;
+    invoke(&cost("1/2", "reports/repeat"), "1", "test", local(1), 0)?;
+    assert_eq!(
+        outcomes(&a),
+        outcomes(&read("reports/repeat/mutation.json")?)
+    );
+    let merged = run(root, &["merge", one, two, "--reporters", "clear-text,json"])?;
+    assert!(String::from_utf8(merged.stdout)?.contains("Mutation score 100.00%"));
+    assert_eq!(outcomes(&report), outcomes(&read(REPORT)?));
+    rejects(
+        root,
+        &["merge", one, "reports/two/mutation.json"],
+        "Mixed shard inputs",
+    )?;
+    rejects(root, &["merge", one], "Incomplete shard set")?;
+    rejects(root, &["merge", one, one], "Duplicate or invalid shard")?;
+    // Preserve every mutation exactly once while changing its owner.
+    std::mem::swap(&mut a["files"], &mut b["files"]);
+    fs::write(root.join(one), a.to_string())?;
+    fs::write(root.join(two), b.to_string())?;
+    rejects(
+        root,
+        &["merge", one, two],
+        "inconsistent mutation selection",
+    )?;
+
     // Keep the list in the checkout so preparation fingerprints it.
     fs::write(root.join("tax.ids"), tax["id"].as_str().unwrap())?;
     let plain = "reports/plain.json";

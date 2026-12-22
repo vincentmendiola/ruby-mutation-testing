@@ -2896,6 +2896,40 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
 }
 
 #[test]
+fn baseline_progress_reports_signaled_workers() -> Result<()> {
+    for (file, suite, last) in [
+        (
+            "spec/age_spec.rb",
+            "RSpec.describe 'secret' do\n it('secret') { Process.kill('KILL', $$) }\nend",
+            "last=rspec:spec/age_spec.rb[1:1]",
+        ),
+        (
+            "test/age_test.rb",
+            "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = Process.kill('KILL', $$)\nend",
+            "last=minitest:test/age_test.rb:3",
+        ),
+    ] {
+        let dir = project(CODE, file, suite)?;
+        let output = cli(dir.path())?
+            .args(["run", "--coverage", "off", "--verbose"])
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("retrying")
+                && stderr.contains(last)
+                && stderr.contains("terminated before writing results")
+                && stderr.contains("SIGKILL")
+                && stderr.contains("resource limits or external cancellation")
+                && !stderr.contains("Check bundle")
+                && !stderr.contains("secret"),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn baseline_progress_clears_the_previous_attempt_before_retry() -> Result<()> {
     let dir = project(
         CODE,

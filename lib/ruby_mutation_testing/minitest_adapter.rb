@@ -22,9 +22,15 @@ module RubyMutationTesting
       dispatch&.owner == Minitest::Runnable.singleton_class
     end
 
+    def self.standard_run?(suite, skip_dispatch = nil)
+      dispatch = suite.method(:run)
+      dispatch = dispatch.super_method while dispatch && dispatch.owner == skip_dispatch
+      dispatch&.owner == Minitest::Runnable.singleton_class
+    end
+
     # Let Minitest filter and shuffle once. Only inspect suites with multiple
     # selected methods, keeping the shuffled order for ties.
-    def self.fast_first(durations)
+    def self.fast_first(durations, skip_dispatch)
       return unless durations
       return unless Minitest::Runnable.method(:filter_runnable_methods).owner == Minitest::Runnable.singleton_class
 
@@ -32,7 +38,7 @@ module RubyMutationTesting
       hook.define_method(:filter_runnable_methods) do |options = {}|
         names = super(options)
         next names unless names.size > 1 && MinitestSelection.standard?(self, hook)
-        next names unless method(:run).owner == Minitest::Runnable.singleton_class && run_order == :random
+        next names unless MinitestSelection.standard_run?(self, skip_dispatch) && run_order == :random
 
         names.sort_by.with_index { |name, i| [durations.fetch("minitest:#{self}##{name}", Float::INFINITY), i] }
       end
@@ -66,7 +72,7 @@ module RubyMutationTesting
 
     def attach(hook, filter, names, request)
       progress = request["progress"]
-      MinitestSelection.fast_first(request["fast_first"]) if filter == :include
+      MinitestSelection.fast_first(request["fast_first"], @skip_dispatch) if filter == :include
       reporter = self
       Minitest.singleton_class.prepend(Module.new do
         define_method(:run) do |*args|
@@ -141,7 +147,7 @@ module RubyMutationTesting
       @excluded = ids
       skip_result = method(:skipped_result)
       hook = Minitest.respond_to?(:run_all_suites) ? :run : :run_one_method
-      dispatch = Module.new do
+      @skip_dispatch = Module.new do
         define_method(hook) do |klass, name, reporter|
           excluded = ids.include?("minitest:#{klass}##{name}")
           next super(klass, name, reporter) unless discovery || excluded
@@ -151,7 +157,7 @@ module RubyMutationTesting
       end
       # parallelize_me! overrides dispatch on the suite, bypassing Runnable.
       # Suite and method names can both contain '#', so match the whole ID.
-      Minitest::Runnable.runnables.each { |suite| suite.singleton_class.prepend(dispatch) }
+      Minitest::Runnable.runnables.each { |suite| suite.singleton_class.prepend(@skip_dispatch) }
     end
 
     def skipped_result(klass, name, excluded)

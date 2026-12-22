@@ -98,7 +98,7 @@ pub struct Options {
     #[arg(long)]
     pub coverage_manifest: Option<PathBuf>,
     /// Run the original selection once and save evidence for sibling shards
-    #[arg(long, value_name="FILE", requires="coverage_file", conflicts_with_all=["baseline_file","shard","ids_file","dry_run_only","in_place"])]
+    #[arg(long, value_name="FILE", requires="coverage_file", conflicts_with_all=["baseline_file","ids_file","dry_run_only","in_place"])]
     pub prepare_baseline: Option<PathBuf>,
     /// Reuse verified original results from --prepare-baseline in this run
     #[arg(
@@ -118,6 +118,9 @@ pub struct Options {
     #[arg(skip)]
     #[serde(skip)]
     pub baseline_environment: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub baseline_shards: Option<u32>,
     /// Required if load-time changes are found
     #[arg(long = "static", value_enum)]
     pub static_policy: Option<Static>,

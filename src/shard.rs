@@ -159,6 +159,10 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         let (i, n) = spec.split_once('/').context("Expected --shard I/N")?;
         let (i, n) = (i.parse::<u32>()?, n.parse::<u32>()?);
         ensure!(i > 0 && i <= n, "Expected 1 <= shard number <= total");
+        ensure!(
+            o.prepare_baseline.is_none() || i == 1,
+            "Numbered baseline preparation requires --shard 1/N"
+        );
         (Some(i), Some(n))
     } else if o.prepare_baseline.is_some() {
         (None, None)
@@ -186,11 +190,13 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
             .entry(site.path.clone())
             .or_insert_with(|| format!("{:x}", Sha256::digest(site.source.as_bytes())));
         selection.insert(id.to_owned(), identity(&site.path, source, &site.record)?);
-        let keep = if let Some(n) = total {
-            Some(owner(id, n)?) == number
-        } else {
-            o.prepare_baseline.is_some() || requested.remove(id)
-        };
+        // A numbered preparation reserves slot 1 but covers the full plan.
+        let keep = o.prepare_baseline.is_some()
+            || if let Some(n) = total {
+                Some(owner(id, n)?) == number
+            } else {
+                requested.remove(id)
+            };
         if keep {
             site.index = selected.len();
             selected.push(site);
@@ -211,9 +217,11 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
                     || present("RMT_RUN_ID") && present("RMT_RUN_ATTEMPT")),
             "Shared baselines require a Git commit and both a run ID and attempt (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT or RMT_RUN_ID and RMT_RUN_ATTEMPT)"
         );
+        o.baseline_shards = total;
         o.baseline_environment = Some(crate::baseline::environment(
             &o.baseline_resource,
             number.unwrap_or(0),
+            total,
         )?);
         // Bind to discovery before partitioning. The actual test request
         // is compared separately after coverage narrows each shard.

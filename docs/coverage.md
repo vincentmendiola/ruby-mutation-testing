@@ -55,11 +55,11 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
   --shard "$INDEX/8" --output "reports/shard-$INDEX"
 ```
 
-Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. The original durations feed automatic deadlines. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for every job and worker, including preparation.
+Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. The original durations feed automatic deadlines. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for all concurrent jobs and workers.
 
 ### Isolate resources on one machine
 
-For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the actual environment without setting it. Preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
+For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the actual environment without setting it. By default, preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
 
 ```sh
 run_slot() {
@@ -76,9 +76,36 @@ run_slot 0 --prepare-baseline reports/original.json
 run_slot "$INDEX" --baseline-file reports/original.json --shard "$INDEX/8" --output "reports/shard-$INDEX"
 ```
 
-Each template has one `{shard}`. Supported names include `TEST_ENV_NUMBER`, `REDIS_DB`, `VALKEY_DB`, Redis and Valkey URLs with a numeric database path, `TMPDIR`, and names ending in `_NAMESPACE`, `_TMPDIR`, `_TMP_DIR`, `_CACHE_DIR` or `_STORAGE_ROOT`. For database URLs, put the shard number last in every database name, preceded by `_`, `-` or `.`. For example, use `RMT_DATABASE_URL=postgresql://localhost/store_test_{worker}_{shard}`. A trailing `.sqlite3` extension is allowed. This keeps shard and worker numbers distinct across named connections. Retain the normal worker isolation and read-only database requirements. Templates verify the assigned resource names. Ensure every slot has equivalent fixtures.
+The basic templates use one `{shard}`. Supported names include `TEST_ENV_NUMBER`, `REDIS_DB`, `VALKEY_DB`, Redis and Valkey URLs with a numeric database path, `TMPDIR`, and names ending in `_NAMESPACE`, `_TMPDIR`, `_TMP_DIR`, `_CACHE_DIR` or `_STORAGE_ROOT`. For database URLs, put the shard number last in every database name, preceded by `_`, `-` or `.`. For example, use `RMT_DATABASE_URL=postgresql://localhost/store_test_{worker}_{shard}`. A trailing `.sqlite3` extension is allowed. This keeps shard and worker numbers distinct across named connections. Retain the normal worker isolation and read-only database requirements. Templates verify the assigned resource names. Ensure every slot has equivalent fixtures.
 
 Wrong slots, changed endpoints and altered templates fail. Other environment differences trigger a local run. Compact output prints `reuse=shared`, `reuse=local reason=selection` or `reuse=local reason=environment`.
+
+For `parallel_tests`, prepare with `--shard 1/N` **before** starting any workers. Preparation uses the first resource slot, covers the entire mutation plan and records the shard count. Reuse that slot only if the original pass leaves equivalent fixtures. For example, with 64 shards and two Redis services on one server, use the following function with the same run ID and attempt throughout.
+
+```sh
+run_numbered() {
+  slot=$1
+  shift
+  number=$slot
+  if [ "$slot" = 1 ]; then number=''; fi
+  TEST_ENV_NUMBER="$number" S3_BUCKET="local-test-$slot" \
+    QUEUE_REDIS_URL="redis://127.0.0.1:6379/$((slot + 1))" \
+    CACHE_REDIS_URL="redis://127.0.0.1:6379/$((slot + 65))" \
+    bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+      --coverage-file coverage/coverage.json --shard "$slot/64" \
+      --baseline-resource 'TEST_ENV_NUMBER={parallel_tests}' \
+      --baseline-resource 'QUEUE_REDIS_URL=redis://127.0.0.1:6379/{shard+1}' \
+      --baseline-resource 'CACHE_REDIS_URL=redis://127.0.0.1:6379/{shard+65}' \
+      --baseline-resource 'S3_BUCKET=local-test-{shard}' "$@"
+}
+run_numbered 1 --prepare-baseline reports/original.json
+# Run once in each job with INDEX from 1 to 64.
+run_numbered "$INDEX" --baseline-file reports/original.json --output "reports/shard-$INDEX"
+```
+
+Set `TEST_ENV_NUMBER` to the empty string for slot 1 and to the slot number thereafter. The Redis ranges here are 2–65 and 66–129. Use nonnegative offsets and provision enough databases. Numbered preparation is required for offsets or multiple Redis resources. The CLI rejects overlaps across all declared Redis and Valkey ranges because endpoints can alias the same server.
+
+Use dedicated disposable buckets on your local test object store. Bucket templates must include a `test` component separated by hyphens, use lowercase letters, digits and hyphens, and end in `-{shard}`. The CLI verifies names only. It does not create resources or verify the object store endpoint.
 
 ### Keep the CI environment consistent
 

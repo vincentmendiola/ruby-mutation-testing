@@ -17,23 +17,32 @@ pub struct Original {
     inputs: String,
     request: String,
     environment: String,
+    shards: Option<u32>,
     pub tests: Vec<Test>,
     pub elapsed: Duration,
     pub startup: Startup,
 }
 
 fn resource(name: &str, template: &str) -> bool {
-    if template.matches("{shard}").count() != 1
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
-    {
+    if template.matches("{shard}").count() != 1 {
         return false;
     }
     match name {
-        "TEST_ENV_NUMBER" | "REDIS_DB" | "VALKEY_DB" => template == "{shard}",
-        "REDIS_URL" | "VALKEY_URL" => redis_slot(template),
-        _ if name.ends_with("_REDIS_URL") || name.ends_with("_VALKEY_URL") => redis_slot(template),
+        "TEST_ENV_NUMBER" => template == "{shard}",
+        "S3_BUCKET"
+        | "S3_BUCKET_NAME"
+        | "AWS_S3_BUCKET"
+        | "AWS_S3_BUCKET_NAME"
+        | "STORAGE_BUCKET"
+        | "ACTIVE_STORAGE_BUCKET"
+        | "TEST_BUCKET"
+        | "TEST_OBJECT_STORE_BUCKET" => template.strip_suffix("-{shard}").is_some_and(|prefix| {
+            !prefix.starts_with('-')
+                && prefix.split('-').any(|part| part == "test")
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }),
         _ if name == "DATABASE_URL"
             || name.starts_with("RMT_") && name.ends_with("_DATABASE_URL") =>
         {
@@ -62,24 +71,105 @@ fn resource(name: &str, template: &str) -> bool {
     }
 }
 
-fn redis_slot(template: &str) -> bool {
-    matches!(template.split_once("://"),
-        Some(("redis" | "rediss" | "valkey" | "valkeys", address))
-        if address.split_once('/').is_some_and(|(endpoint, db)|
-            !endpoint.is_empty() && !endpoint.contains(['?', '#']) && db == "{shard}"))
+fn resource_value(
+    name: &str,
+    template: &str,
+    slot: u32,
+    total: Option<u32>,
+    redis: &mut Vec<u32>,
+) -> Result<String> {
+    ensure!(
+        name.bytes()
+            .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit()),
+        "Expected an uppercase test resource name"
+    );
+    if name == "TEST_ENV_NUMBER" && template == "{parallel_tests}" {
+        ensure!(
+            slot > 0,
+            "Use --shard 1/N to prepare a parallel_tests baseline"
+        );
+        return Ok(if slot == 1 {
+            String::new()
+        } else {
+            slot.to_string()
+        });
+    }
+    let redis_db = match name {
+        "REDIS_DB" | "VALKEY_DB" => Some(template),
+        _ if name == "REDIS_URL"
+            || name == "VALKEY_URL"
+            || name.ends_with("_REDIS_URL")
+            || name.ends_with("_VALKEY_URL") =>
+        {
+            let (scheme, address) = template.split_once("://").context("Expected a Redis URL")?;
+            let (host, db) = address.split_once('/').context("Missing Redis database")?;
+            ensure!(
+                matches!(scheme, "redis" | "rediss" | "valkey" | "valkeys")
+                    && !host.is_empty()
+                    && !host.contains(['?', '#', '{', '}']),
+                "Expected a fixed Redis endpoint"
+            );
+            Some(db)
+        }
+        _ => None,
+    };
+    if let Some(db) = redis_db {
+        let offset = if db == "{shard}" {
+            0
+        } else {
+            db.strip_prefix("{shard+")
+                .and_then(|s| s.strip_suffix('}'))
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u32>().ok())
+                .context("Expected Redis database {shard} or {shard+N}")?
+        };
+        ensure!(
+            total.is_some() || (redis.is_empty() && offset == 0),
+            "Use --shard 1/N to prepare numbered Redis ranges"
+        );
+        let count = total.unwrap_or(1);
+        ensure!(
+            offset
+                .checked_add(count)
+                .is_some_and(|last| last <= i32::MAX as u32),
+            "Redis database range overflow"
+        );
+        // Even different endpoints can be aliases for the same server.
+        ensure!(
+            redis.iter().all(|other| offset.abs_diff(*other) >= count),
+            "Overlapping Redis database ranges"
+        );
+        redis.push(offset);
+        return Ok(format!(
+            "{}{}",
+            template.strip_suffix(db).unwrap(),
+            slot + offset
+        ));
+    }
+    ensure!(
+        resource(name, template),
+        "Expected a supported test resource with one {{shard}} slot"
+    );
+    if name.contains("BUCKET") {
+        ensure!(
+            template
+                .replace("{shard}", &total.unwrap_or(slot).to_string())
+                .len()
+                <= 63,
+            "Test bucket name too long"
+        );
+    }
+    Ok(template.replace("{shard}", &slot.to_string()))
 }
 
-pub fn environment(resources: &[String], slot: u32) -> Result<String> {
+pub fn environment(resources: &[String], slot: u32, total: Option<u32>) -> Result<String> {
+    let mut redis = Vec::new();
     let mut variables = env::vars_os().collect::<BTreeMap<_, _>>();
     for entry in resources {
         let (name, template) = entry
             .split_once('=')
             .context("Expected --baseline-resource NAME=TEMPLATE")?;
-        ensure!(
-            resource(name, template),
-            "Expected a supported test resource with one {{shard}} slot"
-        );
-        let expected = template.replace("{shard}", &slot.to_string());
+        let expected = resource_value(name, template, slot, total, &mut redis)?;
         ensure!(
             variables.remove(std::ffi::OsStr::new(name)).as_deref()
                 == Some(std::ffi::OsStr::new(&expected)),
@@ -117,7 +207,7 @@ pub fn save(
         );
     }
     let original = json!({"inputs":o.baseline_key.as_ref().context("Missing baseline inputs")?,
-        "request":digest(request)?, "environment":o.baseline_environment, "tests":tests,
+        "request":digest(request)?, "environment":o.baseline_environment, "shards":o.baseline_shards, "tests":tests,
         "elapsed":elapsed, "startup":startup});
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
@@ -155,6 +245,10 @@ pub fn load(o: &Options) -> Result<Option<Original>> {
         "Invalid original baseline checksum"
     );
     let original: Original = serde_json::from_value(original)?;
+    ensure!(
+        original.shards.is_none() || original.shards == o.baseline_shards,
+        "Baseline shard count differs from preparation"
+    );
     ensure!(
         Some(&original.inputs) == o.baseline_key.as_ref(),
         "Stale baseline or incompatible run, settings, source, tests or coverage"
@@ -216,10 +310,51 @@ fn only_resource_slots_can_vary() {
             "RMT_DATABASE_URL",
             "postgresql://host/test_{shard}_{worker}",
         ),
+        ("bad_REDIS_URL", "redis://host/{shard}"),
         ("REDIS_URL", "redis://host:{shard}/1"),
         ("REDIS_URL", "redis://host/1?slot={shard}"),
         ("REDIS_URL", "redis://host/{shard}?db=0"),
     ] {
-        assert!(!resource(name, template), "{name}");
+        assert!(
+            resource_value(name, template, 1, Some(64), &mut Vec::new()).is_err(),
+            "{name}"
+        );
     }
+}
+
+#[test]
+fn isolated_resources_cover_every_slot_without_overlap() -> Result<()> {
+    let mut offsets = Vec::new();
+    for (name, template, slot, expected) in [
+        ("TEST_ENV_NUMBER", "{parallel_tests}", 1, ""),
+        ("TEST_ENV_NUMBER", "{parallel_tests}", 2, "2"),
+        (
+            "QUEUE_REDIS_URL",
+            "redis://localhost:6379/{shard+1}",
+            64,
+            "redis://localhost:6379/65",
+        ),
+        (
+            "CACHE_REDIS_URL",
+            "redis://localhost:6379/{shard+65}",
+            1,
+            "redis://localhost:6379/66",
+        ),
+        ("S3_BUCKET", "local-test-{shard}", 64, "local-test-64"),
+    ] {
+        assert_eq!(
+            resource_value(name, template, slot, Some(64), &mut offsets)?,
+            expected
+        );
+    }
+    for (name, template) in [
+        ("REDIS_DB", "{shard+64}"),
+        ("REDIS_DB", "{shard+4294967295}"),
+        ("REDIS_DB", "{shard+-1}"),
+        ("S3_BUCKET", "production-{shard}"),
+        ("CACHE_REDIS_URL", "redis://host{shard+1}/0"),
+    ] {
+        assert!(resource_value(name, template, 1, Some(64), &mut offsets).is_err());
+    }
+    Ok(())
 }

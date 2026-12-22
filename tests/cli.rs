@@ -3683,6 +3683,7 @@ end
         "original\ninstrumented\ninstrumented\n"
     );
     let retry = shard("1/2", "reports/retry");
+    invoke(&shard("1/3", "reports/retry"), "1", "test", local(1), 2)?;
     invoke(&retry, "1", "test", local(2), 2)?;
     invoke(&retry, "1", "test", Some((1, "127.0.0.2")), 2)?;
     invoke(&retry, "1", "development", local(1), 0)?;

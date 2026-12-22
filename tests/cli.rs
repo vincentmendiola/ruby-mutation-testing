@@ -4227,10 +4227,74 @@ end
 }
 
 #[test]
+fn score_checks_changed_results_without_rewriting_the_report() -> Result<()> {
+    let methods = |count| {
+        (0..count)
+            .map(|i| format!("def item{i}(v)\n  v\nend\n"))
+            .collect::<String>()
+    };
+    let dir = project(
+        &methods(8),
+        "test/age_test.rb",
+        r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_items
+    9.times { |i| assert send("item#{i}", true) }
+    refute item9(false)
+  end
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    fs::write(root.join(SOURCE), methods(11) + "BOOT = item10(true)\n")?;
+    git(root, &["commit", "-qam", "feat: add items"])?;
+    let results = mutants(root, &["--static", "ignore"])?;
+    assert_eq!(results.len(), 11);
+    assert_eq!(
+        results.iter().filter(|m| m["status"] == "Killed").count(),
+        9
+    );
+    assert!(results.iter().any(|m| m["status"] == "Ignored"));
+    let path = root.join(REPORT);
+    let original = fs::read(&path)?;
+    let score = |base: &str, overall: &str, changed: &str, code| -> Result<()> {
+        let output = cli(root)?
+            .args([
+                "score",
+                REPORT,
+                "--changed-base",
+                base,
+                "--threshold",
+                overall,
+                "--changed-threshold",
+                changed,
+            ])
+            .output()?;
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        Ok(())
+    };
+    score("HEAD^", "75", "75", 1)?;
+    score("HEAD^", "90", "50", 0)?;
+    score("HEAD", "90", "100", 0)?;
+    score("HEAD", "91", "100", 1)?;
+    assert_eq!(fs::read(&path)?, original);
+
+    let mut report: Value = serde_json::from_slice(&original)?;
+    report["files"][SOURCE]["mutants"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m["status"] != "Survived");
+    fs::write(path, serde_json::to_vec(&report)?)?;
+    score("HEAD^", "75", "75", 2)
+}
+
+#[test]
 fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<()> {
     // Each method has one MethodBody mutant. Only RSpec detects the shared change.
     let dir = project(
-        "def adult?(enabled, age)\n  enabled\nend\n",
+        "def adult?(enabled, age)\n  age\nend\n",
         "test/age_test.rb",
         &format!(
             "require \"mini\"\n{}",
@@ -4251,6 +4315,11 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
         )?;
     }
     init_project(root)?;
+    fs::write(
+        root.join(SOURCE),
+        "def adult?(enabled, age)\n  enabled\nend\n",
+    )?;
+    git(root, &["commit", "-qam", "feat: return enabled"])?;
     let shard = |runner, extra, output| -> Result<_> {
         let coverage = if runner == "rspec" {
             write_rspec_coverage(root)?;
@@ -4300,6 +4369,14 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
     rejects(root, &["combine", spec, mini, spec], "Duplicate")?;
     let combine = ["combine", mini, spec, "--reporters", "json,clear-text"];
     let output = run(root, &combine)?;
+    run(
+        root,
+        &[
+            &combine[..],
+            &["--changed-base", "HEAD^", "--changed-threshold", "100"],
+        ]
+        .concat(),
+    )?;
     assert_eq!(
         cli(root)?
             .args(combine)

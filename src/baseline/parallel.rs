@@ -1,10 +1,14 @@
-//! Run the original tests in isolated Ruby processes. Each loads the same
+//! Run baseline tests in isolated Ruby processes. Each loads the same
 //! files, including setup-only files, and executes a disjoint list of IDs.
-use super::{Evidence, combine, log, resource_value};
+use super::{
+    Evidence, combine,
+    instrumented::{Observation, Plan},
+    log, resource_value,
+};
 use crate::{
     engine::{original, prepare, rspec_path},
     options::Options,
-    process::{BaselineProgress, Worker},
+    process::{BaselineProgress, Response, Worker},
     project::Project,
     shard::assign,
     workspace::Workspace,
@@ -12,7 +16,11 @@ use crate::{
 use anyhow::{Context, Result};
 use ruby_mutation_testing::{Test, coverage::Startup};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinSet;
 
 fn split(tests: &[Test], count: u32) -> Vec<Vec<String>> {
@@ -62,6 +70,78 @@ pub async fn run(
     worker: &mut Worker,
     request: &Value,
 ) -> Result<Option<Evidence>> {
+    let measure = |id, result, dir: &std::path::Path, elapsed| {
+        let tests = original(result, true)
+            .with_context(|| format!("Original baseline worker {id} failed"))?;
+        Ok((tests, elapsed, Startup::load(dir)?))
+    };
+    let Some((tests, mut passes)) = collect(o, project, worker, request, None, measure).await?
+    else {
+        return Ok(None);
+    };
+    // Discovery already recorded the excluded identities without executing them.
+    passes
+        .first_entry()
+        .unwrap()
+        .get_mut()
+        .0
+        .extend(tests.iter().filter(|t| t.status == "excluded").cloned());
+    let sources = project
+        .sites
+        .iter()
+        .filter(|s| s.pending())
+        .map(|s| s.path.as_ref())
+        .collect();
+    match combine(&sources, tests, passes.into_values().map(Ok)) {
+        Ok(merged) => Ok(Some(merged)),
+        Err(reason) => {
+            log(o, &format!("workers=1 reason={reason}"))?;
+            Ok(None)
+        }
+    }
+}
+
+pub async fn instrumented(
+    o: &Options,
+    project: &Project,
+    worker: &mut Worker,
+    request: &Value,
+    plan: Arc<Plan>,
+) -> Result<Option<Observation>> {
+    let probe = plan.clone();
+    let Some((tests, workers)) = collect(
+        o,
+        project,
+        worker,
+        request,
+        Some(plan),
+        move |_, result, dir, elapsed| probe.measure(result, dir, elapsed),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let passes = workers.into_values().collect();
+    match super::instrumented::combine(project, tests, passes) {
+        Ok(merged) => Ok(Some(merged)),
+        Err(reason) => {
+            log(
+                o,
+                &format!("instrumented workers=1 pass=2/2 reason={reason}"),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+async fn collect<T: Send + 'static>(
+    o: &Options,
+    project: &Project,
+    worker: &mut Worker,
+    request: &Value,
+    plan: Option<Arc<Plan>>,
+    measure: impl Fn(usize, Response, &std::path::Path, Duration) -> Result<T> + Clone + Send + 'static,
+) -> Result<Option<(Vec<Test>, BTreeMap<usize, T>)>> {
     let mut count = o.baseline_workers.unwrap_or(1);
     if !o.baseline_resource.is_empty() {
         count = count.min(o.baseline_shards.unwrap_or(count));
@@ -132,14 +212,22 @@ pub async fn run(
             return Ok(None);
         }
     }
-    log(o, &format!("reuse=local workers={count}"))?;
+    let (phase, pass) = if plan.is_some() {
+        log(o, &format!("instrumented workers={count} pass=2/2"))?;
+        ("instrumented", "2/2")
+    } else {
+        log(o, &format!("reuse=local workers={count}"))?;
+        ("original", "1/1")
+    };
     let progress = tempfile::tempdir()?;
     if let Some(state) = &o.compact {
-        state.lock().unwrap().baseline = Some(BaselineProgress::parallel(
+        let mut status = BaselineProgress::parallel(
             progress.path(),
             batches.len(),
             BaselineProgress::selected(&tests),
-        ));
+        );
+        status.label = format!("{phase} workers={count} pass={pass}");
+        state.lock().unwrap().baseline = Some(status);
     }
     let mut tasks = JoinSet::new();
     let files = Arc::new(project.files.clone());
@@ -147,6 +235,11 @@ pub async fn run(
         let id = index + 1;
         let mut batch = json!({"files":request["files"], "tests":ids, "full_suite":true,
             "bail":false,"track_tests":false,"exclude_test":o.exclude_test,"exclude_tag":o.exclude_tag});
+        let plan = plan.clone();
+        if plan.is_some() {
+            batch["track_probes"] = request["track_probes"].clone();
+            batch["track_tests"] = request["track_tests"].clone();
+        }
         if !databases.is_null() {
             batch["slot_databases"] = databases[index].take();
         }
@@ -155,8 +248,9 @@ pub async fn run(
         }
         let files = files.clone();
         let options = o.clone();
+        let measure = measure.clone();
         tasks.spawn(async move {
-            let (_ws, mut child, options) = tokio::task::spawn_blocking(move || {
+            let (ws, mut child, options) = tokio::task::spawn_blocking(move || {
                 let ws = Workspace::new(&options, &files)?;
                 let child = Worker::new(&options, &ws.root, id)?;
                 Ok::<_, anyhow::Error>((ws, child, options))
@@ -164,6 +258,9 @@ pub async fn run(
             .await??;
             child.baseline_resources = resources;
             prepare(&options, &mut child).await?;
+            if let Some(plan) = plan {
+                plan.install(&ws)?;
+            }
             let dir = tempfile::tempdir()?;
             let start = Instant::now();
             let result = if options.compact.is_some() {
@@ -177,18 +274,15 @@ pub async fn run(
             } else {
                 child
                     .baseline(
-                        &format!("original worker={id}"),
-                        "1/1",
+                        &format!("{phase} worker={id}"),
+                        pass,
                         batch,
                         Some(dir.path()),
                         None,
                     )
                     .await?
             };
-            let elapsed = start.elapsed();
-            let tests = original(result, true)
-                .with_context(|| format!("Original baseline worker {id} failed"))?;
-            Ok::<_, anyhow::Error>((id, (tests, elapsed, Startup::load(dir.path())?)))
+            Ok::<_, anyhow::Error>((id, measure(id, result, dir.path(), start.elapsed())?))
         });
     }
     let mut passes = BTreeMap::new();
@@ -199,24 +293,5 @@ pub async fn run(
     if let Some(state) = &o.compact {
         state.lock().unwrap().baseline = None;
     }
-    // Discovery already recorded the excluded identities without executing them.
-    passes
-        .first_entry()
-        .unwrap()
-        .get_mut()
-        .0
-        .extend(tests.iter().filter(|t| t.status == "excluded").cloned());
-    let sources = project
-        .sites
-        .iter()
-        .filter(|s| s.pending())
-        .map(|s| s.path.as_ref())
-        .collect();
-    match combine(&sources, tests, passes.into_values().map(Ok)) {
-        Ok(merged) => Ok(Some(merged)),
-        Err(reason) => {
-            log(o, &format!("workers=1 reason={reason}"))?;
-            Ok(None)
-        }
-    }
+    Ok(Some((tests, passes)))
 }

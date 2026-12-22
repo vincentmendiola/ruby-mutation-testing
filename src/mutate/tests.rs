@@ -208,6 +208,59 @@ fn nil_and_false_coalesce_only_for_complete_truth_tests() {
 }
 
 #[test]
+fn only_the_left_call_of_a_complete_and_predicate_matches_false() {
+    let condition = "record.ready? && record.active?";
+    for source in [
+        "return :yes if record.ready? && record.active?",
+        "submit unless record.ready? && record.active?",
+        "while record.ready? && record.active?; run; end",
+        "record.ready? && record.active? ? submit : wait",
+    ] {
+        let edits = generate("x.rb", source, false).unwrap();
+        let has_nil = |call: &str| {
+            edits.iter().any(|m| {
+                m.operator == "CallExpression"
+                    && m.replacement == "nil"
+                    && &source[m.start..m.end] == call
+            })
+        };
+        assert!(!has_nil("record.ready?"), "{source}");
+        assert!(has_nil("record.active?"), "{source}");
+        assert_edit(source, "x.rb", "ConditionalExpression", condition, "false");
+    }
+    let erb = "é <% if record.ready? && record.active? %>yes<% end %>";
+    let edits = generate("views/show.html.erb", erb, true).unwrap();
+    assert!(
+        edits
+            .iter()
+            .any(|m| m.replacement == "false" && &erb[m.start..m.end] == condition)
+    );
+    assert!(
+        !edits
+            .iter()
+            .any(|m| m.replacement == "nil" && &erb[m.start..m.end] == "record.ready?")
+    );
+
+    for source in [
+        "value = record.ready? && record.active?",
+        "run if record.ready? || record.active?",
+        "run if record.ready? && record.active? || fallback",
+        "run if check(record.ready? && record.active?)",
+        "run if record.ready?.valid? && record.active?",
+        "run if ready && record.ready?",
+        "until record.ready? && record.active?; run; end",
+        "if record.ready? and record.active?; run; end",
+        "run if record.ready? && (saved = record.active?)",
+        "run if record.ready? && check(saved ||= record.active?)",
+        "run if record.ready? && (saved, other = values)",
+        "run if record.ready? && (value in [saved])",
+        "# RMT disable next-line ConditionalExpression\nrun if record.ready? && record.active?",
+    ] {
+        assert_edit(source, "x.rb", "CallExpression", "record.ready?", "nil");
+    }
+}
+
+#[test]
 fn no_keyword_hash_or_comment_edits() {
     let src = "f(key: 'a >= b') # 1 == 2";
     let edits = generate("x.rb", src, false).unwrap();

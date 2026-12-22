@@ -125,6 +125,17 @@ pub fn generate_with_options(
     rails: bool,
     version: Version,
 ) -> Result<Vec<Mutation>> {
+    generate_filtered(path, source, rails, version, |_| Ok(()))
+}
+
+/// Apply project filters before choosing between equivalent predicate edits.
+pub fn generate_filtered(
+    path: &str,
+    source: &str,
+    rails: bool,
+    version: Version,
+    select: impl FnOnce(&mut Vec<Mutation>) -> Result<()>,
+) -> Result<Vec<Mutation>> {
     let erb = path.ends_with(".erb");
     let compiled = erb
         .then(|| compile_erb(source))
@@ -150,6 +161,7 @@ pub fn generate_with_options(
         context: rails::Context::default(),
         parents: vec![],
         edits: vec![],
+        and_calls: vec![],
     };
     catalog.visit(&result.node());
     let mut edits = catalog.edits;
@@ -230,6 +242,34 @@ pub fn generate_with_options(
                 m.ignored = (action == "disable").then(|| reason.trim().to_string());
             }
         }
+    }
+    select(&mut edits)?;
+    if !catalog.and_calls.is_empty() {
+        let active: HashSet<_> = edits
+            .iter()
+            .filter(|m| {
+                m.ignored.is_none()
+                    && m.operator == "ConditionalExpression"
+                    && m.replacement == "false"
+            })
+            .map(|m| (m.start, m.end))
+            .collect();
+        let redundant: HashSet<_> = catalog
+            .and_calls
+            .into_iter()
+            .filter_map(|(start, end, len)| {
+                let span = match &compiled {
+                    Some((_, regions)) => template_span(regions, start, end)?,
+                    None => (start, end),
+                };
+                active.contains(&span).then_some((span.0, span.0 + len))
+            })
+            .collect();
+        edits.retain(|m| {
+            m.operator != "CallExpression"
+                || m.replacement != "nil"
+                || !redundant.contains(&(m.start, m.end))
+        });
     }
     Ok(edits)
 }
@@ -364,6 +404,8 @@ struct Catalog<'a, 'pr> {
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
     edits: Vec<Mutation>,
+    // Predicate start, end and left-call length in compiled Ruby bytes.
+    and_calls: Vec<(usize, usize, usize)>,
 }
 
 impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {

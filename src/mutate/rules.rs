@@ -22,6 +22,29 @@ fn arithmetic(op: &str) -> Option<&'static str> {
     })
 }
 
+// An unreachable assignment can still declare a local used after the predicate.
+#[derive(Default)]
+struct LocalBinding(bool);
+
+impl<'pr> Visit<'pr> for LocalBinding {
+    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+        use Node::*;
+        self.0 |= matches!(
+            node,
+            LocalVariableWriteNode { .. }
+                | LocalVariableAndWriteNode { .. }
+                | LocalVariableOrWriteNode { .. }
+                | LocalVariableOperatorWriteNode { .. }
+                | MatchWriteNode { .. }
+                | MultiWriteNode { .. }
+        );
+    }
+
+    fn visit_local_variable_target_node(&mut self, _: &ruby_prism::LocalVariableTargetNode<'pr>) {
+        self.0 = true;
+    }
+}
+
 impl Catalog<'_, '_> {
     pub(super) fn rules(&mut self, n: &Node) {
         use Node::*;
@@ -154,11 +177,7 @@ impl Catalog<'_, '_> {
             }
             IfNode { .. } => self.condition(n.as_if_node().unwrap().predicate()),
             UnlessNode { .. } => self.condition(n.as_unless_node().unwrap().predicate()),
-            WhileNode { .. } => self.edit(
-                n.as_while_node().unwrap().predicate().location(),
-                "false",
-                "ConditionalExpression",
-            ),
+            WhileNode { .. } => self.false_condition(n.as_while_node().unwrap().predicate()),
             UntilNode { .. } => self.edit(
                 n.as_until_node().unwrap().predicate().location(),
                 "true",
@@ -228,11 +247,32 @@ impl Catalog<'_, '_> {
     }
     fn condition(&mut self, p: Node) {
         if !matches!(p, Node::TrueNode { .. } | Node::FalseNode { .. }) {
-            for value in ["true", "false"] {
-                self.edit(p.location(), value, "ConditionalExpression")
-            }
+            self.edit(p.location(), "true", "ConditionalExpression");
+            self.false_condition(p);
         }
     }
+
+    fn false_condition(&mut self, predicate: Node) {
+        self.edit(predicate.location(), "false", "ConditionalExpression");
+        // Only a direct truth test discards the difference between nil and false.
+        if let Some(and) = predicate.as_and_node()
+            && text(&and.operator_loc()) == "&&"
+            && let Some(call) = and.left().as_call_node()
+        {
+            let mut binding = LocalBinding::default();
+            binding.visit(&and.right());
+            if binding.0 {
+                return;
+            }
+            let loc = predicate.location();
+            self.and_calls.push((
+                loc.start() as usize,
+                loc.end() as usize,
+                call.location().as_slice().len(),
+            ));
+        }
+    }
+
     fn assignment(&mut self, n: &Node) {
         macro_rules! operator {
             ($($kind:ident),*) => {$(

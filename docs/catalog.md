@@ -2,7 +2,9 @@
 
 Run `ruby-mutation-testing discover` to inspect each edit's original path, operator ID, location, replacement and status. Use `--exclude EqualityOperator,RailsWhere` to disable operators by ID. For a local exception, use `# RMT disable next-line EqualityOperator: equivalent for this domain` above the expression. A region starts with `# RMT disable all` and ends with `# RMT restore all`. The parser recognizes Ruby comments, including the `Stryker` prefix.
 
-Discovery keeps one edit per distinct source result in a file. For example, deleting either `!` in `!!value` keeps the first edit and its original ID. If a call is the entire predicate of an `if`, `unless`, ternary or `while`, the `false` conditional edit already skips that call and takes the same branch as `nil`. Discovery keeps `false` in that case. Calls in assignments, arguments and larger predicates can still produce `nil`. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
+Discovery keeps one edit per distinct source result in a file. For example, deleting either `!` in `!!value` keeps the first edit and its original ID. If a call is the entire predicate of an `if`, `unless`, ternary or `while`, the `false` conditional edit already skips that call and takes the same branch as `nil`. Discovery keeps `false` in that case.
+
+For `if record.ready? && record.active?`, replacing the left call with `nil` skips both calls, just like replacing the whole condition with `false`. Discovery keeps the whole-condition edit when available. The left edit remains if the whole edit is filtered out or disabled, or if the right side can declare a local variable. Calls in `||` expressions and value contexts keep their distinct edits. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
 
 ## Mapping from StrykerJS 10.2.0
 

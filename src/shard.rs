@@ -9,6 +9,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashSet},
     env, fs,
+    io::BufReader,
     process::Command,
 };
 
@@ -544,10 +545,9 @@ pub fn merge(o: &Options, both: bool) -> Result<bool> {
     let mut mini = Suite::default();
     let mut spec = Suite::default();
     for path in &o.inputs {
-        let mut part: Value = serde_json::from_reader(
-            fs::File::open(path).with_context(|| path.display().to_string())?,
-        )
-        .with_context(|| format!("Invalid report {}", path.display()))?;
+        let file = fs::File::open(path).with_context(|| path.display().to_string())?;
+        let mut part: Value = serde_json::from_reader(BufReader::new(file))
+            .with_context(|| format!("Invalid report {}", path.display()))?;
         ensure!(
             part["schemaVersion"] == merged["schemaVersion"]
                 && part["framework"] == merged["framework"],

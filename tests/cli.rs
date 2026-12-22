@@ -628,6 +628,18 @@ fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
     };
     rejects(root, &["merge", full], "")?;
     rejects(root, &["merge", full, empty, empty], "")?;
+    // Reject trailing data even when the first value ends in an earlier buffer.
+    fs::write(
+        root.join("reports/bad.json"),
+        format!("{a}{}!", " ".repeat(16_384)),
+    )?;
+    for action in ["merge", "combine"] {
+        rejects(
+            root,
+            &[action, "reports/bad.json"],
+            "Invalid report reports/bad.json",
+        )?;
+    }
 
     // All IDs are still present exactly once, but assigned to the wrong shard.
     std::mem::swap(&mut a["files"], &mut b["files"]);

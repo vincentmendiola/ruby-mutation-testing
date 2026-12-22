@@ -591,6 +591,96 @@ fn write_rspec_coverage(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn imported_rspec_exclusions_preserve_uncovered_edits_and_validate_other_contexts() -> Result<()> {
+    let dir = project(
+        "def shared?(n)\n  n >= 5\nend\ndef slow_only?(n)\n  n >= 7\nend\n",
+        "spec/fast_spec.rb",
+        r#"require "age"
+RSpec.describe "shared" do
+  it("passes") { expect(shared?(6)).to be(true) }
+  it("skips in workers", skip: !!ENV["RMT_WORKER"]) { expect(shared?(5)).to be(true) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/slow_spec.rb"),
+        r#"require "age"
+RSpec.describe "slow", :slow do
+  it "checks both boundaries" do
+    raise "excluded example ran" if ENV["RMT_WORKER"]
+    expect(shared?(5)).to be(true)
+    expect(slow_only?(7)).to be(true)
+  end
+end
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let file = "coverage/coverage.json";
+    let args = [
+        "--coverage-file",
+        file,
+        "--mutate",
+        "lib/age.rb:2,lib/age.rb:5",
+        "--exclude-tag",
+        "slow",
+    ];
+    let edits = mutants(root, &args)?;
+    let boundary = |line: usize| {
+        edits
+            .iter()
+            .find(|m| m["replacement"] == ">" && m["location"]["start"]["line"] == line)
+            .unwrap()
+    };
+    let shared = boundary(2);
+    assert_eq!(shared["status"], "Survived");
+    assert_eq!(
+        shared["coveredBy"],
+        serde_json::json!(["rspec:spec/fast_spec.rb[1:1]"])
+    );
+    assert_eq!(shared["testsCompleted"], 1);
+    assert_eq!(boundary(5)["status"], "NoCoverage");
+    assert_eq!(boundary(5)["coveredBy"], serde_json::json!([]));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let tests = &report["testFiles"];
+    assert_eq!(tests["spec/slow_spec.rb"]["tests"][0]["status"], "excluded");
+    assert!(
+        tests["spec/fast_spec.rb"]["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "rspec:spec/fast_spec.rb[1:2]" && t["status"] == "skipped")
+    );
+
+    let isolated = mutants(
+        root,
+        &[
+            "--coverage-file",
+            file,
+            "--mutate",
+            "lib/age.rb:5",
+            "--exclude-test",
+            "rspec:spec/slow_spec.rb[1:1]",
+        ],
+    )?;
+    assert!(
+        isolated
+            .iter()
+            .any(|m| m["replacement"] == ">" && m["status"] == "NoCoverage")
+    );
+
+    let path = root.join(file);
+    let stale = fs::read_to_string(&path)?.replace("spec/fast_spec.rb:4", "spec/fast_spec.rb:999");
+    fs::write(path, stale)?;
+    rejects(
+        root,
+        &[&["run", "--dry-run-only"][..], &args].concat(),
+        "Coverage contexts absent from baseline",
+    )
+}
+
+#[test]
 fn imported_contexts_skip_tracking_in_both_probes_without_changing_results() -> Result<()> {
     let dir = project(
         &format!("def next_age(age)\n  age + 1\nend\nAT_BOOT = next_age(17)\n{CODE}"),

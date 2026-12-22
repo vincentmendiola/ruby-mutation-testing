@@ -1157,9 +1157,7 @@ async fn baseline(
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
     let mut durations = HashMap::new();
     let mut overhead_ms = elapsed.as_millis() as u64;
-    if per_test && o.selected_timeout_floor_ms.is_some()
-        || o.fast_first && !o.no_bail && o.runner.as_deref() == Some("rspec")
-    {
+    if per_test && o.selected_timeout_floor_ms.is_some() || o.fast_first && !o.no_bail {
         // Runners round to milliseconds. Keep rounding uncertainty in the overhead.
         for test in tests.iter().filter(|t| t.status == "passed") {
             let ms = test.duration_ms.saturating_sub(1);
@@ -1386,10 +1384,9 @@ async fn execute(
             req["mutant"] = site.record.clone();
         }
         // The same request reaches fresh workers and forked preload children.
-        // Keep the selection intact and let RSpec order within its group tree.
+        // Keep the selection intact and let each framework order its tests.
         if o.fast_first
             && !o.no_bail
-            && o.runner.as_deref() == Some("rspec")
             && let Some(ids) = tests.as_array().filter(|ids| ids.len() > 1)
             && let Some(times) = ids
                 .iter()

@@ -2369,13 +2369,15 @@ end
     )?;
     let log = String::from_utf8(output.stderr)?;
     for n in 0..2 {
-        ensure!(
-            log.contains(&format!(
-                "examples={n}/2 example=rspec:spec/age_spec.rb[1:{}] example_elapsed=",
-                n + 1
-            )),
-            "{log}"
+        let prefix = format!(
+            "examples={n}/2 example=rspec:spec/age_spec.rb[1:{}] example_elapsed=",
+            n + 1
         );
+        let (_, remaining) = log.split_once(&prefix).with_context(|| log.clone())?;
+        let (seconds, _) = remaining
+            .split_once('s')
+            .context("Missing example duration")?;
+        ensure!((0.0..=1.4).contains(&seconds.parse::<f64>()?), "{log}");
     }
     assert!(!log.contains("private value"));
     let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;

@@ -224,7 +224,7 @@ module RubyMutationTesting
       snapshot = { sequence: @sequence, id:, completed: @completed, duration_ms: @duration_ms }
       if example
         snapshot[:example] = example
-        snapshot[:started_ms] = Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
+        snapshot[:started_ms] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
       end
       @file.pwrite("#{JSON.generate(snapshot)}\n", 0)
     end

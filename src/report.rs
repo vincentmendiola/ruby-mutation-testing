@@ -85,19 +85,23 @@ impl Active {
         };
         let snapshot = crate::process::example_progress(path).unwrap_or_default();
         let state = if let (Some(example), Some(start)) = (snapshot.example, snapshot.started_ms) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let elapsed = now.saturating_sub(std::time::Duration::from_millis(start));
-            format!(
-                "{} example_elapsed={:.1}s",
-                if crate::process::safe_example(&example) {
-                    &example
-                } else {
-                    "running"
-                },
-                elapsed.as_secs_f64()
-            )
+            let mut label = if crate::process::safe_example(&example) {
+                example
+            } else {
+                "running".into()
+            };
+            // Match Ruby's CLOCK_MONOTONIC across processes, independent of wall-clock changes.
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: now is writable for the duration of clock_gettime.
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } == 0 {
+                let ms = now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000;
+                let elapsed = ms.saturating_sub(start) as f64 / 1000.0;
+                label.push_str(&format!(" example_elapsed={elapsed:.1}s"));
+            }
+            label
         } else if snapshot.sequence == 0 {
             "startup".into()
         } else if snapshot.sequence >= *total {

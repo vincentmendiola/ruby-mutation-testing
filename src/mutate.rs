@@ -161,8 +161,8 @@ pub fn generate_filtered(
         context: rails::Context::default(),
         parents: vec![],
         edits: vec![],
-        and_calls: vec![],
-        safe_calls: vec![],
+        leading_calls: vec![],
+        guards: vec![],
         bindings: Default::default(),
     };
     catalog.visit(&result.node());
@@ -246,7 +246,7 @@ pub fn generate_filtered(
         }
     }
     select(&mut edits)?;
-    if !catalog.and_calls.is_empty() || !catalog.safe_calls.is_empty() {
+    if !catalog.leading_calls.is_empty() || !catalog.guards.is_empty() {
         let mut active: HashSet<_> = edits
             .iter()
             .filter(|m| {
@@ -256,22 +256,21 @@ pub fn generate_filtered(
             })
             .map(|m| (m.start, m.end, m.replacement.as_str()))
             .collect();
+        let source_span = |start, end| match &compiled {
+            Some((_, regions)) => template_span(regions, start, end),
+            None => Some((start, end)),
+        };
         let redundant: HashSet<_> = catalog
-            .and_calls
+            .leading_calls
             .into_iter()
-            .map(|span| (span, "false"))
-            .chain(catalog.safe_calls.into_iter().map(|span| (span, "nil")))
-            .filter_map(|((start, end, len), replacement)| {
+            .filter_map(|(start, end, len, replacement)| {
                 let skipped = start + len..end;
                 if catalog.bindings.range(skipped.clone()).next().is_some()
                     || code[skipped].contains('\n')
                 {
                     return None;
                 }
-                let span = match &compiled {
-                    Some((_, regions)) => template_span(regions, start, end)?,
-                    None => (start, end),
-                };
+                let span = source_span(start, end)?;
                 if !active.contains(&(span.0, span.1, replacement)) {
                     return None;
                 }
@@ -281,11 +280,29 @@ pub fn generate_filtered(
                 Some((span.0, span.0 + len))
             })
             .collect();
+        let guards: HashSet<_> = catalog
+            .guards
+            .into_iter()
+            .filter_map(|(start, end, predicate, off)| {
+                let (a, b) = source_span(start, end)?;
+                active.contains(&(a, b, "nil")).then_some((
+                    a + (predicate.start - start),
+                    a + (predicate.end - start),
+                    off,
+                ))
+            })
+            .collect();
         edits.retain(|m| {
             m.ignored.is_some()
-                || m.operator != "CallExpression"
-                || m.replacement != "nil"
-                || !redundant.contains(&(m.start, m.end))
+                || match m.operator.as_str() {
+                    "CallExpression" if m.replacement == "nil" => {
+                        !redundant.contains(&(m.start, m.end))
+                    }
+                    "ConditionalExpression" => {
+                        !guards.contains(&(m.start, m.end, m.replacement.as_str()))
+                    }
+                    _ => true,
+                }
         });
     }
     Ok(edits)
@@ -421,9 +438,10 @@ struct Catalog<'a, 'pr> {
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
     edits: Vec<Mutation>,
-    // Outer start, end and leading call length in compiled Ruby bytes.
-    and_calls: Vec<(usize, usize, usize)>,
-    safe_calls: Vec<(usize, usize, usize)>,
+    // Outer span, leading call length in compiled Ruby bytes and equivalent replacement.
+    leading_calls: Vec<(usize, usize, usize, &'static str)>,
+    // Body span, predicate span and value that skips the only statement.
+    guards: Vec<(usize, usize, std::ops::Range<usize>, &'static str)>,
     bindings: std::collections::BTreeSet<usize>,
 }
 
@@ -432,7 +450,7 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
         // Module paths are dependency declarations, not string data.
         if dependency(node) {
             // The skipped arguments may still bind locals or implicit parameters.
-            if !self.and_calls.is_empty() {
+            if !self.leading_calls.is_empty() {
                 self.bindings.insert(node.location().start() as usize);
             }
             return;

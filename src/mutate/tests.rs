@@ -275,6 +275,120 @@ fn only_the_left_call_of_a_complete_and_predicate_matches_false() {
 }
 
 #[test]
+fn and_chains_keep_one_active_edit_for_each_observable_result() -> Result<()> {
+    let chain = "x.ready? && x.open? && x.safe?";
+    for (body, replacement) in [
+        (format!("return :yes if {chain}\n  :no"), "false"),
+        (chain.to_string(), "nil"),
+    ] {
+        let src = format!("def check(x)\n  {body}\nend");
+        let edits = generate("x.rb", &src, false)?;
+        let has = |text: &str, value: &str| {
+            edits
+                .iter()
+                .any(|m| &src[m.start..m.end] == text && m.replacement == value)
+        };
+        assert!(has(chain, replacement) && has(chain, "false"), "{edits:?}");
+        assert!(!has("x.ready?", "nil"));
+        assert!(has("x.open?", "nil") && has("x.safe?", "nil"));
+        let filtered = generate_filtered("x.rb", &src, false, Version::CRuby4_0, |edits| {
+            edits.retain(|m| &src[m.start..m.end] != chain || m.replacement != replacement);
+            Ok(())
+        })?;
+        assert!(
+            filtered
+                .iter()
+                .any(|m| &src[m.start..m.end] == "x.ready?" && m.replacement == "nil")
+        );
+    }
+    for src in [
+        "def f(x) = x.ready? || x.open? && x.safe?",
+        "def f(x) = x.ready? && x.open? || x.safe?",
+        "def f(x); log; x.ready? && x.safe?; end",
+        "def f(x) = x.ready? && x.open? && (seen = x.safe?)",
+        "-> { x.ready? && x.open? && _1 }",
+        "-> { x.ready? && x.open? && it }",
+        "run if x.ready? && x.open? && (seen = x.safe?)",
+        "run if x.ready? && x.open? &&\n x.safe?\nputs __LINE__",
+        "# RMT disable next-line MethodBody\ndef f(x) = x.ready? && x.open?",
+    ] {
+        assert_edit(src, "x.rb", "CallExpression", "x.ready?", "nil");
+    }
+    Ok(())
+}
+
+#[test]
+fn sole_guards_skip_only_the_forced_off_edit_when_the_body_is_active() -> Result<()> {
+    let mut script = String::from(
+        "x = Object.new\ndef x.ready?; $calls << :ready; true; end\ndef x.update; $calls << :update; end\n",
+    );
+    for (src, body, off, call) in [
+        (
+            "def f(x); x.update if x.ready?; end",
+            "MethodBody",
+            "false",
+            "f(x)",
+        ),
+        (
+            "def f(x); [x].map { |v| v.update unless v.ready? }; end",
+            "BlockStatement",
+            "true",
+            "f(x).first",
+        ),
+        (
+            "def f(x); -> { x.update if x.ready? }.call; end",
+            "ArrowFunction",
+            "false",
+            "f(x)",
+        ),
+    ] {
+        let edits = generate("x.rb", src, false)?;
+        let forced = |m: &&Mutation| m.operator == "ConditionalExpression" && m.replacement == off;
+        assert!(!edits.iter().any(|m| forced(&m)), "{edits:?}");
+        let remaining = generate_filtered("x.rb", src, false, Version::CRuby4_0, |edits| {
+            edits.retain(|m| m.operator != body);
+            Ok(())
+        })?;
+        let body_edit = edits.iter().find(|m| m.operator == body).unwrap();
+        let off_edit = remaining.iter().find(forced).unwrap();
+        let action = edits
+            .iter()
+            .find(|m| m.operator == "CallExpression" && src[m.start..m.end].ends_with(".update"))
+            .unwrap();
+        for (m, calls) in [(body_edit, "[]"), (off_edit, "[]"), (action, "[:ready]")] {
+            let mut code = src.to_owned();
+            code.replace_range(m.start..m.end, &m.replacement);
+            script.push_str(&format!(
+                "{code}\n$calls = []\nraise unless {call}.nil? && $calls == {calls}\n"
+            ));
+        }
+    }
+    assert!(
+        std::process::Command::new("ruby")
+            .args(["-e", &script])
+            .status()?
+            .success()
+    );
+    for src in [
+        "def f(x); log; x.update if x.ready?; end",
+        "def f(x); x.update if x.ready?; rescue; nil; end",
+        "def f(x); x.update if x.ready?; ensure; log; end",
+        "def f(x); if x.ready?; x.update; else; log; end; end",
+        "def f(x); if x.ready?; log; x.update; end; end",
+        "def f(x); y = x.update if x.ready?; end",
+        "def f(x); return x.update if x.ready?; end",
+        "def f(x); x.update if\n x.ready?; end",
+        "-> { _1.update if x.ready? }",
+        "-> { it.update if x.ready? }",
+        "-> { x.update { log } if x.ready? }",
+        "# RMT disable next-line MethodBody\ndef f(x); x.update if x.ready?; end",
+    ] {
+        assert_edit(src, "x.rb", "ConditionalExpression", "x.ready?", "false");
+    }
+    Ok(())
+}
+
+#[test]
 fn no_keyword_hash_or_comment_edits() {
     let src = "f(key: 'a >= b') # 1 == 2";
     let edits = generate("x.rb", src, false).unwrap();

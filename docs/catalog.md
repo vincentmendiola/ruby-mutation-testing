@@ -4,7 +4,9 @@ Run `ruby-mutation-testing discover` to inspect each edit's original path, opera
 
 Discovery keeps one edit per distinct source result in a file. For example, deleting either `!` in `!!value` keeps the first edit and its original ID. If a call is the entire predicate of an `if`, `unless`, ternary or `while`, the `false` conditional edit already skips that call and takes the same branch as `nil`. Discovery keeps `false` in that case.
 
-For `if record.ready? && record.active?`, replacing the left call with `nil` skips both calls, just like replacing the whole condition with `false`. Discovery keeps the whole-condition edit when available. The left edit remains if the whole edit is filtered out or disabled, or if dropping the right side could change a local binding, implicit block parameter or `__LINE__` value. Calls in `||` expressions and value contexts keep their distinct edits. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
+In an `&&` chain used directly as a condition, replacing the first call with `nil` skips every call in the chain, just like replacing the condition with `false`. Discovery keeps the whole-condition edit when available. The left edit remains if the whole edit is filtered out or disabled, or if dropping the right side could change a local binding, implicit block parameter or `__LINE__` value. Calls in `||` expressions keep their distinct edits. When an `&&` chain forms the entire method or block body, the first call's `nil` edit can match an active `nil` body edit. A whole-expression `false` edit still returns a different value. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
+
+For a single-line method or block body such as `x.update if x.ready?`, replacing the body with `nil` skips both calls, as does forcing the guard off. Discovery prefers the active body edit. Replacing only `x.update` with `nil` still calls the predicate, so it remains separate. Guards with bindings, complex calls or alternative branches keep both edits.
 
 ## Mapping from StrykerJS 10.2.0
 

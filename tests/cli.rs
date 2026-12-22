@@ -1051,12 +1051,20 @@ fn shared_line_distrusts_an_import_that_omits_a_switch_hit() -> Result<()> {
 RSpec.describe "fee" do
   it("first") { expect(fee(false)).to be_nil }
   it("second") { expect(fee(false)).to be_nil }
-  it("checks fee") { expect(fee(true)).to eq(42) if enabled? }
+  it("checks fee") { expect(fee(true)).to be_even if enabled? }
+  it("child outside the import") do
+    raise "suite hook missing" unless $prepared
+    expect(system({"RMT_ACTIVE" => nil}, RbConfig.ruby, "-Ilib", "-rage", "-e", "exit fee(true) == 42")).to be(true)
+  end
   after(:context) { fee(true) } # Unattributed hits must not mask the conflict.
 end
 "#,
     )?;
     let root = dir.path();
+    fs::write(
+        root.join("spec/setup_spec.rb"),
+        "RSpec.configure { |c| c.before(:suite) { $prepared = true } }",
+    )?;
     init_project(root)?;
     write_rspec_coverage(root)?;
     let path = root.join("coverage/coverage.json");
@@ -1084,7 +1092,14 @@ end
         .context("42 to 0")?;
     assert_eq!(
         edit["killedBy"],
-        serde_json::json!(["rspec:spec/fee_spec.rb[1:3]"])
+        serde_json::json!(["rspec:spec/fee_spec.rb[1:4]"])
+    );
+    assert!(
+        edit["statusReason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expected"),
+        "{edit}"
     );
     assert!(edit.get("coveredBy").is_none(), "{edit}");
     assert_eq!(
@@ -1110,8 +1125,12 @@ end
     )?;
     fs::write(
         dir.path().join("spec/a_setup_spec.rb"),
+        "RSpec.configure { |c| c.before(:suite) { $ready = true } }",
+    )?;
+    fs::write(
+        dir.path().join("spec/b_candidate_spec.rb"),
         r#"require "age"
-RSpec.configure { |c| c.before(:suite) { $ready = true } }
+RSpec.configure { |c| c.before(:suite) { raise "setup file missing" unless $ready } }
 RSpec.describe "setup" do
   it("skips the fee") { expect(fee(false)).to be_nil }
 end
@@ -1143,6 +1162,36 @@ RSpec.describe "setup" do
   it("prepares") { expect(fee(false)).to be_nil }
 end
 RSpec.describe "fee" do
+  it("checks the fee") do
+    raise "missing setup" unless $ready
+    expect(fee(true)).to be_even
+  end
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore"])?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "0")
+        .context("42 to 0")?;
+    assert_eq!(edit["status"], "Survived", "{edit}");
+    assert_eq!(edit["testsCompleted"], 2);
+    Ok(())
+}
+
+#[test]
+fn shared_line_preserves_singleton_context_hooks() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? 42 : nil\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.configure { |c| c.before(:context, :setup) { $ready = true } }
+RSpec.describe "unavailable" do
+  before(:context) { skip "not installed" }
+  it("never runs") { raise "skipped" }
+end
+RSpec.describe "fee" do
+  it("prepares", :setup) { expect(fee(false)).to be_nil }
   it("checks the fee") do
     raise "missing setup" unless $ready
     expect(fee(true)).to be_even

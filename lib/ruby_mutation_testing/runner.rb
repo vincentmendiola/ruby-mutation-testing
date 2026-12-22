@@ -405,7 +405,7 @@ module RubyMutationTesting
     def run_rspec(files, tests, locations)
       require_relative "rspec_adapter"
       RSpec.configuration.dry_run = true if @request["dry_run"]
-      adapter = RSpecAdapter.new(self)
+      adapter = RSpecAdapter.new(self, track_hooks: @request["track_probes"])
       adapter.fast_first(@request["fast_first"]) if @request["fast_first"]
       only = tests.to_set if @request["full_suite"]
       adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)

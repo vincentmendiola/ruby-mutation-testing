@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 #[derive(Serialize, Deserialize, Default)]
 struct Snapshot {
     version: u32,
@@ -32,6 +32,8 @@ struct Entry {
     // candidate list for cache validation only.
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback_candidates: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_candidates: Option<Value>,
     record: Value,
 }
 struct State {
@@ -250,7 +252,6 @@ impl State {
                 &site.edit.operator,
                 &site.edit.replacement,
                 site.edit.static_site,
-                site.line_candidates.as_deref()
             ))?)
         ))
     }
@@ -353,6 +354,7 @@ impl Cache {
         };
         let record = &old.record;
         if old.path != site.path.as_ref()
+            || old.line_candidates.as_ref() != site.line_candidates.as_deref()
             || record["static"] != site.record["static"]
             || old
                 .fallback_candidates
@@ -398,6 +400,7 @@ impl Cache {
                     .get(site.path.as_ref())
                     .copied()
                     .unwrap_or_default(),
+                line_candidates: plan.line_candidates.as_deref().cloned(),
                 fallback_candidates: plan
                     .record
                     .get("coveredBy")
@@ -533,7 +536,8 @@ mod tests {
 
     #[test]
     fn confirmed_line_selection_survives_reuse() -> Result<()> {
-        let (_dir, o, p) = fixture()?;
+        let (_dir, mut o, p) = fixture()?;
+        o.mutate = vec!["age.rb:1-1".into()];
         let mut cache = Cache::open(&o, &p)?;
         let mut plan = site(&p, 0)?;
         plan.line_candidates = Some(json!(["a", "b"]).into());
@@ -547,6 +551,19 @@ mod tests {
         assert!(!cache.reuse(&mut changed)?);
         assert!(cache.reuse(&mut plan)?);
         assert_eq!(plan.record["coveredBy"], result.record["coveredBy"]);
+
+        // A new selection replaces the same mutant, even in a later scoped report.
+        let mut updated = changed.clone();
+        updated.status("Survived", "");
+        cache.record(&updated, &changed)?;
+        drop(cache);
+        let mut cache = Cache::open(&o, &p)?;
+        assert!(cache.reuse(&mut changed)?);
+        cache.finish(&json!({"files": {}}))?;
+        let view: Value = serde_json::from_slice(&fs::read(o.output.join("project.json"))?)?;
+        let mutants = view["files"][&p.files[0]]["mutants"].as_array().unwrap();
+        assert_eq!(mutants.len(), 1);
+        assert_eq!(mutants[0]["status"], "Survived");
         Ok(())
     }
 

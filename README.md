@@ -25,7 +25,7 @@ bundle exec ruby-mutation-testing discover --mutate lib/age.rb
 bundle exec ruby-mutation-testing run --mutate lib/age.rb --static ignore
 ```
 
-Use `--runner rspec` for RSpec. With both test trees present, select one runner per invocation. Initialization creates `.ruby-mutation.json` and refuses to overwrite it. Use `--config PATH` for a different JSON file. Explicit CLI values replace matching configuration entries.
+Use `--runner rspec` for RSpec. With both test trees present, select one runner per invocation. Use [`combine`](docs/reporting.md#combine-rspec-and-minitest) to score both runners together, counting each mutation once. Initialization creates `.ruby-mutation.json` and refuses to overwrite it. Use `--config PATH` for a different JSON file. Explicit CLI values replace matching configuration entries.
 
 An example with an RSpec suite and two workers follows.
 

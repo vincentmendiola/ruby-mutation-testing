@@ -53,6 +53,7 @@ pub struct Project {
     pub tests: Vec<String>,
     pub sites: Vec<Site>,
     pub runtime: String,
+    pub merge_base: Option<String>,
 }
 
 type Point = (usize, usize);
@@ -185,7 +186,8 @@ fn files(o: &Options) -> Result<Vec<String>> {
     paths.dedup();
     Ok(paths)
 }
-fn diff(base: &str, scope: DiffScope) -> Result<BTreeMap<String, Vec<(usize, usize)>>> {
+type Changes = BTreeMap<String, Vec<(usize, usize)>>;
+fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
     let rev = git(&[
         "rev-parse",
         "--verify",
@@ -257,7 +259,7 @@ fn diff(base: &str, scope: DiffScope) -> Result<BTreeMap<String, Vec<(usize, usi
             changes.insert(file.to_string(), hunks);
         }
     }
-    Ok(changes)
+    Ok((base.trim().to_owned(), changes))
 }
 
 fn coordinate(source: &str, starts: &[usize], offset: usize) -> Point {
@@ -305,10 +307,11 @@ end"#,
 pub fn discover(o: &mut Options) -> Result<Project> {
     let files = files(o)?;
     let (grammar, runtime) = runtime(o.rails)?;
-    let changes =
+    let (merge_base, changes) =
         o.pr.as_deref()
             .map(|base| diff(base, o.diff_scope))
-            .transpose()?;
+            .transpose()?
+            .unzip();
     let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
     let spec = patterns(&["spec/**/*_spec.rb".into()])?;
     let tests = patterns(&o.tests)?;
@@ -476,6 +479,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         tests,
         sites,
         runtime,
+        merge_base,
     })
 }
 

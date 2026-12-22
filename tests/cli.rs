@@ -3416,3 +3416,116 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<()> {
+    // Each method has one MethodBody mutant. Only RSpec detects the shared change.
+    let dir = project(
+        "def adult?(enabled, age)\n  enabled\nend\n",
+        "test/age_test.rb",
+        &format!(
+            "require \"mini\"\n{}",
+            MINI.replace("assert adult?(true, 18)", "refute adult?(mini(false), 18)")
+        ),
+    )?;
+    let root = dir.path();
+    fs::create_dir(root.join("spec"))?;
+    fs::write(
+        root.join("spec/age_spec.rb"),
+        SPEC.replace("require \"age\"", "require \"age\"\nrequire \"extra\"")
+            .replace("adult?(true, 18)", "extra(adult?(true, 18))"),
+    )?;
+    for name in ["mini", "extra"] {
+        fs::write(
+            root.join(format!("lib/{name}.rb")),
+            format!("def {name}(value)\n  value\nend\n"),
+        )?;
+    }
+    init_project(root)?;
+    let shard = |runner, extra, output| -> Result<_> {
+        let coverage = if runner == "rspec" {
+            write_rspec_coverage(root)?;
+            "coverage/coverage.json"
+        } else {
+            let result = command(root, "ruby")?.args([
+                "-Ilib", "-rminitest/autorun", "-rsimplecov", "-e",
+                "SimpleCov.start { coverage_dir 'coverage/mini'; track_tests; formats :json; merging false }; require_relative 'test/age_test'"
+            ]).output()?;
+            ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            "coverage/mini/coverage.json"
+        };
+        run(
+            root,
+            &[
+                "run",
+                "--runner",
+                runner,
+                "--shard",
+                "1/1",
+                "--mutate",
+                SOURCE,
+                "--mutate",
+                extra,
+                "--coverage-file",
+                coverage,
+                "--output",
+                output,
+            ],
+        )
+    };
+    shard("minitest", "lib/mini.rb", "reports/mini")?;
+    shard("rspec", "lib/extra.rb", "reports/spec")?;
+    let mini = "reports/mini/mutation.json";
+    let spec = "reports/spec/mutation.json";
+    for (path, status) in [(mini, "Survived"), (spec, "Killed")] {
+        let part: Value = serde_json::from_slice(&fs::read(root.join(path))?)?;
+        assert_eq!(part["files"][SOURCE]["mutants"][0]["status"], status);
+        assert_eq!(part["files"].as_object().unwrap().len(), 2);
+    }
+    rejects(root, &["merge", mini, spec], "")?;
+    rejects(root, &["combine", mini], "requires both")?;
+    rejects(root, &["combine", spec, mini, spec], "Duplicate")?;
+    let combine = ["combine", mini, spec, "--reporters", "json,clear-text"];
+    let output = run(root, &combine)?;
+    assert_eq!(
+        cli(root)?
+            .args(combine)
+            .args(["--threshold", "67"])
+            .output()?
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(String::from_utf8(output.stdout)?.contains("Mutation score 66.67% · 3 mutants"));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert_eq!(report["config"]["runners"]["rspec"]["runner"], "rspec");
+    let shared = &report["files"][SOURCE]["mutants"][0];
+    assert_eq!(shared["testsCompleted"], 2);
+    assert_eq!(shared["status"], "Killed");
+    assert_eq!(
+        report["files"]["lib/mini.rb"]["mutants"][0]["status"],
+        "Survived"
+    );
+    assert_eq!(
+        report["files"]["lib/extra.rb"]["mutants"][0]["status"],
+        "Killed"
+    );
+    for file in ["test/age_test.rb", "spec/age_spec.rb"] {
+        let id = &report["testFiles"][file]["tests"][0]["id"];
+        assert!(shared["coveredBy"].as_array().unwrap().contains(id));
+        assert_eq!(
+            shared["killedBy"].as_array().unwrap().contains(id),
+            file.starts_with("spec/")
+        );
+    }
+    git(
+        root,
+        &["commit", "--allow-empty", "-qm", "test: change only HEAD"],
+    )?;
+    shard("rspec", "lib/extra.rb", "reports/spec")?;
+    rejects(root, &combine, "same Git commit")
+}

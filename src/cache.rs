@@ -464,6 +464,7 @@ mod tests {
             tests: vec!["test.rb".into()],
             sites: vec![],
             runtime: "4.0".to_owned(),
+            merge_base: None,
         };
         Ok((dir, o, p))
     }

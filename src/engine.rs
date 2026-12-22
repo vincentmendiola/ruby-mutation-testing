@@ -884,7 +884,7 @@ async fn execute(
         if o.runner.as_deref() == Some("rspec")
             && let Some(ids) = candidates.and_then(Value::as_array)
         {
-            if ids.len() < eligible_count || eligible_count == base.tests.len() {
+            if ids.len() < eligible_count {
                 let paths = ids
                     .iter()
                     .map(|id| {

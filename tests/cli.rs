@@ -1125,8 +1125,12 @@ end
     )?;
     fs::write(
         dir.path().join("spec/a_setup_spec.rb"),
+        "RSpec.configure { |c| c.before(:suite) { $ready = true } }",
+    )?;
+    fs::write(
+        dir.path().join("spec/b_candidate_spec.rb"),
         r#"require "age"
-RSpec.configure { |c| c.before(:suite) { $ready = true } }
+RSpec.configure { |c| c.before(:suite) { raise "setup file missing" unless $ready } }
 RSpec.describe "setup" do
   it("skips the fee") { expect(fee(false)).to be_nil }
 end

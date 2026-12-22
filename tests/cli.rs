@@ -3558,13 +3558,24 @@ end
     write_rspec_coverage(root)?;
     let passes = tempfile::NamedTempFile::new()?;
     let baseline = "reports/base.json";
-    let invoke = |args: &[&str], attempt: &str, region: &str, expected: i32| -> Result<()> {
-        let output = cli(root)?
+    let invoke = |args: &[&str],
+                  attempt: &str,
+                  rack_env: &str,
+                  resources: Option<(u8, &str)>,
+                  expected: i32|
+     -> Result<()> {
+        let mut cmd = cli(root)?;
+        if let Some((slot, host)) = resources {
+            cmd.env("TEST_ENV_NUMBER", slot.to_string())
+                .env("REDIS_URL", format!("redis://{host}:6379/{slot}"))
+                .env("CACHE_NAMESPACE", format!("test_{slot}"));
+        }
+        let output = cmd
             .env_remove("GITHUB_RUN_ID")
             .env_remove("GITHUB_RUN_ATTEMPT")
             .env("RMT_RUN_ID", "123")
             .env("RMT_RUN_ATTEMPT", attempt)
-            .env("REGION", region)
+            .env("RACK_ENV", rack_env)
             .env("PASSES", passes.path())
             .env("ORIGINAL_SOURCE", root.join(SOURCE))
             .args([
@@ -3578,6 +3589,18 @@ end
                 "--concurrency",
                 "1",
             ])
+            .args(if resources.is_some() {
+                &[
+                    "--baseline-resource",
+                    "TEST_ENV_NUMBER={shard}",
+                    "--baseline-resource",
+                    "REDIS_URL=redis://127.0.0.1:6379/{shard}",
+                    "--baseline-resource",
+                    "CACHE_NAMESPACE=test_{shard}",
+                ][..]
+            } else {
+                &[]
+            })
             .args(args)
             .output()?;
         ensure!(
@@ -3587,8 +3610,9 @@ end
         );
         Ok(())
     };
-    invoke(&["--prepare-baseline", baseline], "", "east", 2)?;
-    invoke(&["--prepare-baseline", baseline], "1", "east", 0)?;
+    let local = |slot| Some((slot, "127.0.0.1"));
+    invoke(&["--prepare-baseline", baseline], "", "test", local(0), 2)?;
+    invoke(&["--prepare-baseline", baseline], "1", "test", local(0), 0)?;
     let saved: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
     assert!(saved["original"]["startup"]["lines"].is_object());
     assert!(saved["original"]["tests"][0]["duration_ms"].is_number());
@@ -3603,8 +3627,8 @@ end
             output,
         ]
     };
-    for (number, output) in [("1/2", "reports/one"), ("2/2", "reports/two")] {
-        invoke(&shard(number, output), "1", "east", 0)?;
+    for (slot, number, output) in [(1, "1/2", "reports/one"), (2, "2/2", "reports/two")] {
+        invoke(&shard(number, output), "1", "test", local(slot), 0)?;
         let report: Value =
             serde_json::from_slice(&fs::read(root.join(output).join("mutation.json"))?)?;
         let edits = report["files"][SOURCE]["mutants"]
@@ -3635,7 +3659,9 @@ end
         "original\ninstrumented\ninstrumented\n"
     );
     let retry = shard("1/2", "reports/retry");
-    invoke(&retry, "1", "west", 0)?;
+    invoke(&retry, "1", "test", local(2), 2)?;
+    invoke(&retry, "1", "test", Some((1, "127.0.0.2")), 2)?;
+    invoke(&retry, "1", "development", local(1), 0)?;
     assert_eq!(
         fs::read_to_string(passes.path())?,
         "original\ninstrumented\ninstrumented\noriginal\ninstrumented\n"
@@ -3649,11 +3675,14 @@ end
         .find(|m| m["location"]["start"]["line"] == 10 && m["mutatorName"] == "NumericLiteral")
         .context("Missing tax edit")?;
     fs::write(root.join("reports/tax.ids"), tax["id"].as_str().unwrap())?;
+    let plain = "reports/plain.json";
+    invoke(&["--prepare-baseline", plain], "1", "test", None, 0)?;
     fs::write(passes.path(), "")?;
     invoke(
-        &["--baseline-file", baseline, "--ids-file", "reports/tax.ids"],
+        &["--baseline-file", plain, "--ids-file", "reports/tax.ids"],
         "1",
-        "east",
+        "test",
+        None,
         0,
     )?;
     assert_eq!(
@@ -3664,22 +3693,23 @@ end
     // The local, disabled switches must still confirm the saved outcomes.
     let skip = passes.path().with_added_extension("skip");
     fs::write(&skip, "")?;
-    invoke(&retry, "1", "east", 2)?;
+    invoke(&retry, "1", "test", local(1), 2)?;
     fs::remove_file(skip)?;
-    invoke(&retry, "2", "east", 2)?;
+    invoke(&retry, "2", "test", local(1), 2)?;
     invoke(
         &[&retry[..], &["--exclude-tag", "slow"]].concat(),
         "1",
-        "east",
+        "test",
+        local(1),
         2,
     )?;
     let coverage = root.join("coverage/coverage.json");
     let bytes = fs::read_to_string(&coverage)?;
     fs::write(&coverage, format!("{bytes} "))?;
-    invoke(&retry, "1", "east", 2)?;
+    invoke(&retry, "1", "test", local(1), 2)?;
     fs::write(coverage, bytes)?;
     let mut corrupt = saved;
     corrupt["original"]["tests"][0]["duration_ms"] = 999999.into();
     fs::write(root.join(baseline), corrupt.to_string())?;
-    invoke(&retry, "1", "east", 2)
+    invoke(&retry, "1", "test", local(1), 2)
 }

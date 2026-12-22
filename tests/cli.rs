@@ -5035,3 +5035,192 @@ end
     assert!(cases[0].get("coveredBy").is_none());
     Ok(())
 }
+
+#[test]
+fn rspec_workers_supply_only_the_original_baseline() -> Result<()> {
+    let dir = project(
+        "def boot(v)\n  v + 1\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\n",
+        "spec/one_spec.rb",
+        r#"require_relative "setup"
+RSpec.describe "one" do
+  include_examples "fees"
+  it("slow", :slow) { expect(prices(1)).to eq([2, 3, 4]) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/two_spec.rb"),
+        r#"require_relative "setup"
+RSpec.describe "two" do
+  it("adds fees") { expect(prices(2)).to eq([3, 4, 5]) }
+  it("pending") { skip }
+end
+"#,
+    )?;
+    fs::write(
+        root.join("spec/setup.rb"),
+        r#"require "age"
+boot(1)
+RSpec.configure do |config|
+  config.before(:suite) do
+    if ENV["RMT_WORKER"] == "0"
+      original = File.binread("lib/age.rb") == File.binread(ENV.fetch("ORIGINAL_SOURCE"))
+      File.open(ENV.fetch("PASSES"), "a") { |f| f.puts(original ? "original" : "instrumented") }
+    end
+  end
+end
+RSpec.shared_examples "fees" do
+  it("adds fees") do
+    skip if File.exist?(ENV.fetch("PASSES") + ".skip")
+    expect(prices(3)).to eq([4, 5, 6])
+  end
+end
+"#,
+    )?;
+    init_project(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    let configure = |mut cmd: Command, attempt: &str| {
+        cmd.env_remove("GITHUB_RUN_ID")
+            .env_remove("GITHUB_RUN_ATTEMPT")
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", attempt)
+            .env("PASSES", passes.path())
+            .env("ORIGINAL_SOURCE", root.join(SOURCE));
+        cmd
+    };
+    let ruby = |args: &[&str]| -> Result<()> {
+        let output = configure(command(root, "ruby")?, "1")
+            .args(["-Ilib", "-I", concat!(env!("CARGO_MANIFEST_DIR"), "/lib")])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    for (name, file) in [
+        ("spec-1", "spec/one_spec.rb"),
+        ("spec-2", "spec/two_spec.rb"),
+    ] {
+        ruby(&[
+            "-rrspec/core",
+            "-e",
+            r#"require "simplecov"
+name = ARGV.shift
+SimpleCov.start do
+  command_name name
+  coverage_dir "coverage/#{name}"
+  merging true
+  parallel_tests false
+  track_tests
+  enable_coverage :branch
+  formats :json
+end
+require "ruby_mutation_testing/rspec_baseline"
+RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
+exit RSpec::Core::Runner.run(ARGV)"#,
+            name,
+            file,
+        ])?;
+    }
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+paths = %w[spec-1 spec-2].map { |name| "coverage/#{name}/.resultset.json" }
+RubyMutationTesting::RSpecBaseline.collate(paths, expected: %w[spec-1 spec-2]) do
+  coverage_dir "coverage"
+  track_tests
+  enable_coverage :branch
+  formats :json
+end"#,
+    ])?;
+    let baseline = "reports/original.json";
+    let evidence = "coverage/rspec-baseline.json";
+    let invoke =
+        |args: &[&str], attempt: &str, tag: &str, expected: i32, reuse: &str| -> Result<()> {
+            let output = configure(cli(root)?, attempt)
+                .args([
+                    "run",
+                    "--coverage-file",
+                    "coverage/coverage.json",
+                    "--coverage-manifest",
+                    "coverage/coverage-manifest.json",
+                    "--exclude-tag",
+                    tag,
+                    "--exclude",
+                    "MethodBody,ArrayDeclaration",
+                    "--static",
+                    "ignore",
+                    "--reporters",
+                    "progress-compact,json",
+                    "--concurrency",
+                    "1",
+                    "--shard",
+                    "1/1",
+                ])
+                .args(args)
+                .output()?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                output.status.code() == Some(expected) && log.contains(reuse),
+                "{args:?} {log}"
+            );
+            Ok(())
+        };
+    let prepare = ["--prepare-baseline", baseline, "--ci-baseline", evidence];
+    let consume = ["--baseline-file", baseline];
+    let read =
+        |file: &str| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(root.join(file))?)?) };
+    let outcomes = || -> Result<Vec<Value>> {
+        let report = read(REPORT)?;
+        let edits = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("missing mutations")?;
+        assert!(
+            edits
+                .iter()
+                .any(|m| m["static"] == true && m["status"] == "Ignored")
+        );
+        assert!(edits.iter().any(|m| m["status"] == "Killed"));
+        Ok(edits
+            .iter()
+            .map(|m| serde_json::json!([m["id"], m["status"], m["static"]]))
+            .collect())
+    };
+    invoke(&prepare, "1", "slow", 0, "reuse=ci")?;
+    assert_eq!(fs::read_to_string(passes.path())?, "");
+    let ci = read(baseline)?;
+    let tests = ci["original"]["tests"]
+        .as_array()
+        .context("missing timings")?;
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|t| t["duration_ms"].is_number()));
+    invoke(&consume, "1", "slow", 0, "reuse=shared")?;
+    assert!(fs::read_to_string(passes.path())?.starts_with("instrumented\n"));
+    let imported = outcomes()?;
+    let skip = passes.path().with_added_extension("skip");
+    fs::write(&skip, "")?;
+    invoke(&consume, "1", "slow", 2, "")?;
+    fs::remove_file(skip)?;
+    fs::write(passes.path(), "")?;
+    invoke(&prepare[..2], "1", "slow", 0, "")?;
+    assert_eq!(fs::read_to_string(passes.path())?, "original\n");
+    assert_eq!(
+        ci["original"]["startup"],
+        read(baseline)?["original"]["startup"]
+    );
+    invoke(&consume, "1", "slow", 0, "reuse=shared")?;
+    assert_eq!(imported, outcomes()?);
+    invoke(&prepare, "2", "slow", 0, "reuse=local")?;
+    invoke(&prepare, "1", "other", 0, "reuse=local")?;
+    fs::write(root.join(evidence), "{}")?;
+    invoke(&prepare, "1", "slow", 0, "reuse=local")?;
+    fs::remove_file(root.join(evidence))?;
+    invoke(&prepare, "1", "slow", 0, "reuse=local")
+}

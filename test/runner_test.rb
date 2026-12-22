@@ -153,12 +153,15 @@ def verify_preload(invoke, output, jobs, fresh)
   raise statuses.inspect unless statuses == fresh
 end
 
-def verify_minitest_order(path, invoke)
+def verify_minitest(path, invoke)
   File.open(path, "a") { |file| file.puts 'ENV["SEED"] = "1"' }
   ids = %w[minitest:AgeTest#test_18 minitest:AgeTest#test_21]
   ordered = invoke.call(active: "good", bail: true, tests: ids, fast_first: [9, 1],
                         exclude_test: ["minitest:AgeTest#test_skipped"],)
   raise ordered.inspect unless outcome(ordered).map(&:first) == ids.reverse
+
+  verify_minitest_progress(path, invoke)
+  verify_minitest_exclusions(path, invoke)
 end
 
 def verify_minitest_progress(path, invoke)
@@ -264,11 +267,6 @@ cases.each do |framework, (file, source)|
 
     verify_summary(invoke, baseline, ids)
     verify_isolation(dir, invoke, output, ids.first)
-    next unless framework == "minitest"
-
-    path = File.join(dir, file)
-    verify_minitest_order(path, invoke)
-    verify_minitest_progress(path, invoke)
-    verify_minitest_exclusions(path, invoke)
+    verify_minitest(File.join(dir, file), invoke) if framework == "minitest"
   end
 end

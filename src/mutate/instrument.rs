@@ -20,16 +20,16 @@ pub fn instrument_partial(
 }
 
 /// The byte ranges refer to the switched Ruby, before baseline-only probes.
-pub struct StringProbe {
+pub struct ExpressionProbe {
     pub start: usize,
     pub end: usize,
     pub ids: Vec<usize>,
 }
 
-pub fn instrument_with_strings(
+pub fn instrument_with_probes(
     source: &str,
     mutations: &[(usize, &Mutation)],
-    fragments: &mut Vec<StringProbe>,
+    fragments: &mut Vec<ExpressionProbe>,
 ) -> Option<(String, HashSet<usize>)> {
     switch_source(source, source, None, mutations, fragments)
 }
@@ -39,7 +39,7 @@ pub(super) fn switch_source(
     compiled: &str,
     regions: Option<&[Region]>,
     mutations: &[(usize, &Mutation)],
-    fragments: &mut Vec<StringProbe>,
+    fragments: &mut Vec<ExpressionProbe>,
 ) -> Option<(String, HashSet<usize>)> {
     let options = Options::default().partial_script(regions.is_some()).build();
     let parsed = ruby_prism::parse_with_options(compiled.as_bytes(), &options);
@@ -53,11 +53,11 @@ pub(super) fn switch_source(
     };
     for &(id, m) in mutations {
         if !m.static_site
-            && let Some(opener) = &m.heredoc_opener
+            && let Some(span) = &m.probe_span
         {
-            sites.fragments.push(StringProbe {
-                start: opener.start,
-                end: opener.end,
+            sites.fragments.push(ExpressionProbe {
+                start: span.start,
+                end: span.end,
                 ids: vec![id],
             });
             continue;
@@ -145,7 +145,7 @@ pub(super) fn switch_source(
     if !valid {
         return None;
     }
-    // Nested switches can move the closing quote without moving the opener.
+    // A nested switch can move the end of a probe without moving its start.
     let shifted = |pos| {
         pos + shifts[..shifts.partition_point(|&(at, _)| at < pos)]
             .last()
@@ -166,7 +166,7 @@ struct Sites<'a, 'pr> {
     regions: Option<&'a [Region]>,
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
-    fragments: Vec<StringProbe>,
+    fragments: Vec<ExpressionProbe>,
     erb_heredoc_lines: BTreeMap<usize, usize>,
     stack: Vec<(NodeRange, Node<'pr>)>,
 }
@@ -298,7 +298,7 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
                     }
                 }
                 if !ids.is_empty() {
-                    self.fragments.push(StringProbe {
+                    self.fragments.push(ExpressionProbe {
                         start: node.location().start() as usize,
                         end: node.location().end() as usize,
                         ids,

@@ -11,7 +11,7 @@ use std::{
 mod instrument;
 mod rails;
 mod rules;
-pub use instrument::{StringProbe, instrument, instrument_partial, instrument_with_strings};
+pub use instrument::{ExpressionProbe, instrument, instrument_partial, instrument_with_probes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mutation {
@@ -28,7 +28,7 @@ pub struct Mutation {
     #[serde(skip)]
     pub inline_branch: bool,
     #[serde(skip)]
-    pub heredoc_opener: Option<std::ops::Range<usize>>,
+    pub probe_span: Option<std::ops::Range<usize>>,
 }
 
 // (compiled start, template start, length), in bytes
@@ -166,6 +166,7 @@ pub fn generate_filtered(
         leading_calls: vec![],
         guards: vec![],
         bindings: Default::default(),
+        keyword_values: HashSet::new(),
     };
     catalog.visit(&result.node());
     let mut edits = catalog.edits;
@@ -173,7 +174,26 @@ pub fn generate_filtered(
         let mut heredocs = Heredocs::default();
         heredocs.visit(&result.node());
         if !heredocs.pairs.is_empty() {
-            edits.retain_mut(|m| m.heredoc_opener.is_some() || heredocs.adjust(code, m));
+            edits.retain_mut(|m| m.probe_span.is_some() || heredocs.adjust(code, m));
+        }
+    }
+    // Preserve later source locations even in tests that skip the value.
+    // After heredoc adjustment only exact Prism spans remain eligible.
+    if !erb && !catalog.keyword_values.is_empty() {
+        for m in &mut edits {
+            if matches!(m.operator.as_str(), "ObjectLiteral" | "CallExpression")
+                && catalog.keyword_values.contains(&(m.start, m.end))
+            {
+                let mut replacement = format!("({}", m.replacement);
+                append_line_endings(&mut replacement, &source[m.start..m.end]);
+                replacement.push(')');
+                m.replacement = replacement;
+                // Removing a binding can change later reads even if the
+                // expression never executes. Keep the full selection then.
+                if catalog.bindings.range(m.start..m.end).next().is_none() {
+                    m.probe_span = Some(m.start..m.end);
+                }
+            }
         }
     }
     if let Some((_, regions)) = &compiled {
@@ -423,6 +443,12 @@ fn text<'a>(loc: &Location<'a>) -> &'a str {
     std::str::from_utf8(loc.as_slice()).expect("Prism offset inside UTF-8 source")
 }
 
+fn append_line_endings(replacement: &mut String, original: &str) {
+    for line in original.split_inclusive('\n').filter(|s| s.ends_with('\n')) {
+        replacement.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+    }
+}
+
 fn dependency(node: &ruby_prism::CallNode) -> bool {
     node.receiver().is_none()
         && node.message_loc().is_some_and(|m| {
@@ -445,6 +471,7 @@ struct Catalog<'a, 'pr> {
     // Body span, predicate span and value that skips the only statement.
     guards: Vec<(usize, usize, std::ops::Range<usize>, &'static str)>,
     bindings: std::collections::BTreeSet<usize>,
+    keyword_values: HashSet<(usize, usize)>,
 }
 
 impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
@@ -452,7 +479,7 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
         // Module paths are dependency declarations, not string data.
         if dependency(node) {
             // The skipped arguments may still bind locals or implicit parameters.
-            if !self.leading_calls.is_empty() {
+            if !self.leading_calls.is_empty() || !self.keyword_values.is_empty() {
                 self.bindings.insert(node.location().start() as usize);
             }
             return;
@@ -546,7 +573,7 @@ impl Catalog<'_, '_> {
             operator: operator.into(),
             ignored: None,
             static_site,
-            heredoc_opener: None,
+            probe_span: None,
             array_entry,
             default_definition_line,
             inline_branch: self.parents.iter().rev().any(|node| {

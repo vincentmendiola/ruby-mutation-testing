@@ -2191,6 +2191,123 @@ end
 }
 
 #[test]
+fn multiline_keyword_values_require_example_scoped_visits() -> Result<()> {
+    let spec = r#"require "age"
+RSpec.describe Event do
+  it("saves") { Event.new.save(status: :done, data: {ok: 1, errors: []}) }
+  it("logs") { Event.new.log(status: :done, data: {}) }
+  it("checks later locations") do
+    expect(Event.instance_method(:later).source_location.last).to eq(26)
+    expect(Event.new.later).to eq(26)
+  end
+end
+"#;
+    let dir = project(
+        r#"class Event
+  def emit(**values)
+    values
+  end
+
+  def save(status:, data:)
+    emit(
+      status:,
+      results: {
+        ok: data[:ok],
+        errors: data[:errors],
+      },
+    )
+  end
+
+  def log(status:, data:)
+    emit(
+      message: "done",
+      payload: emit(
+        status:,
+        data:,
+      ),
+    )
+  end
+
+  def later = __LINE__
+end
+"#,
+        "spec/event_spec.rb",
+        spec,
+    )?;
+    let root = dir.path();
+    for suite_visit in [false, true] {
+        if suite_visit {
+            fs::write(
+                root.join("spec/event_spec.rb"),
+                format!(
+                    r#"{spec}
+RSpec.configure do |config|
+  config.before(:suite) do
+    Event.new.save(status: :done, data: {{}})
+    Event.new.log(status: :done, data: {{}})
+  end
+end
+"#
+                ),
+            )?;
+        }
+        let cases = mutants(
+            root,
+            &[
+                "--static",
+                if suite_visit { "run" } else { "ignore" },
+                "--mutate",
+                "lib/age.rb:9-12,lib/age.rb:19-22",
+            ],
+        )?;
+        for (operator, line, example) in [("ObjectLiteral", 9, 1), ("CallExpression", 19, 2)] {
+            let edit = cases
+                .iter()
+                .find(|m| m["mutatorName"] == operator && m["location"]["start"]["line"] == line)
+                .context(operator)?;
+            assert_eq!(edit["status"], "Survived", "{edit}");
+            if suite_visit {
+                assert_eq!(edit["testsCompleted"], 3, "{edit}");
+                assert!(edit.get("coveredBy").is_none(), "{edit}");
+            } else {
+                assert_eq!(edit["testsCompleted"], 1, "{edit}");
+                assert_eq!(
+                    edit["coveredBy"],
+                    serde_json::json!([format!("rspec:spec/event_spec.rb[1:{example}]")]),
+                    "{edit}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_a_binding_can_affect_tests_that_skip_the_keyword_value() -> Result<()> {
+    let dir = project(
+        "def emit(**args) = args\ndef save(arg = emit(payload: emit(x: (value = 1),\n y: 2)))\n value unless arg\nend\n",
+        "spec/save_spec.rb",
+        r#"require "age"
+RSpec.describe "save" do
+  it("uses the default") { save }
+  it("reads the local") { expect(save(false)).to be_nil }
+end
+"#,
+    )?;
+    let cases = mutants(
+        dir.path(),
+        &["--mutate", "lib/age.rb:2:30-2:30", "--static", "run"],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["mutatorName"] == "CallExpression" && m["location"]["start"]["column"] == 30)
+        .context("nested default call")?;
+    assert_eq!(edit["status"], "Killed", "{edit}");
+    assert!(edit.get("coveredBy").is_none(), "{edit}");
+    Ok(())
+}
+
+#[test]
 fn unprobeable_nested_call_keeps_the_full_imported_selection() -> Result<()> {
     let dir = project(
         "def prices(v)\n  [\n    v + 0,\n    [\n      v + 1,\n      v + 2,\n    ].min,\n  ]\nend\n",

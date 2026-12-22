@@ -22,25 +22,28 @@ fn arithmetic(op: &str) -> Option<&'static str> {
     })
 }
 
+// Even unreachable syntax can declare a local or set a lambda's arity.
+fn binds_local(n: &Node) -> bool {
+    use Node::*;
+    matches!(
+        n,
+        LocalVariableWriteNode { .. }
+            | LocalVariableAndWriteNode { .. }
+            | LocalVariableOrWriteNode { .. }
+            | LocalVariableOperatorWriteNode { .. }
+            | LocalVariableTargetNode { .. }
+            | MatchWriteNode { .. }
+            | MultiWriteNode { .. }
+            | ItLocalVariableReadNode { .. }
+    ) || matches!(n, LocalVariableReadNode { .. })
+        && matches!(n.location().as_slice(), [b'_', b'1'..=b'9'])
+}
+
 impl Catalog<'_, '_> {
     pub(super) fn rules(&mut self, n: &Node) {
         use Node::*;
         let loc = n.location();
-        // Even unreachable syntax can declare a local or set a lambda's arity.
-        if !self.leading_calls.is_empty()
-            && (matches!(
-                n,
-                LocalVariableWriteNode { .. }
-                    | LocalVariableAndWriteNode { .. }
-                    | LocalVariableOrWriteNode { .. }
-                    | LocalVariableOperatorWriteNode { .. }
-                    | LocalVariableTargetNode { .. }
-                    | MatchWriteNode { .. }
-                    | MultiWriteNode { .. }
-                    | ItLocalVariableReadNode { .. }
-            ) || matches!(n, LocalVariableReadNode { .. })
-                && matches!(loc.as_slice(), [b'_', b'1'..=b'9']))
-        {
+        if (!self.leading_calls.is_empty() || !self.keyword_values.is_empty()) && binds_local(n) {
             self.bindings.insert(loc.start() as usize);
         }
         if matches!(n, StringNode { .. } | InterpolatedStringNode { .. })
@@ -85,6 +88,22 @@ impl Catalog<'_, '_> {
                         },
                         "ArrayDeclaration",
                     )
+                }
+            }
+            AssocNode { .. } if matches!(parent, Some(KeywordHashNode { .. })) => {
+                let value = n.as_assoc_node().unwrap().value();
+                let span = value.location();
+                // Require a closing delimiter of the value's own, so a
+                // nested switch cannot share the probe's closing offset.
+                if span.start_line() != span.end_line()
+                    && (value.as_hash_node().is_some()
+                        || value
+                            .as_call_node()
+                            .and_then(|c| c.closing_loc())
+                            .is_some_and(|close| close.end() == span.end()))
+                {
+                    self.keyword_values
+                        .insert((span.start() as usize, span.end() as usize));
                 }
             }
             HashNode { .. } => {
@@ -403,13 +422,11 @@ impl Catalog<'_, '_> {
             return None;
         }
         let mut replacement = marker.to_owned();
-        for line in body.split_inclusive('\n') {
-            replacement.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
-        }
+        append_line_endings(&mut replacement, body);
         let index = self.edits.len();
         self.replace(first, end + marker.len(), &replacement, "StringLiteral");
         let loc = node.location();
-        self.edits.get_mut(index)?.heredoc_opener = Some(loc.start() as usize..loc.end() as usize);
+        self.edits.get_mut(index)?.probe_span = Some(loc.start() as usize..loc.end() as usize);
         Some(())
     }
 

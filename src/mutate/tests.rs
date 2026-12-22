@@ -54,7 +54,7 @@ fn heredoc_probes_require_a_single_plain_literal() {
             .collect();
         assert!(!strings.is_empty(), "{body}");
         let mut probes = vec![];
-        if let Some((code, placed)) = instrument_with_strings(&source, &strings, &mut probes) {
+        if let Some((code, placed)) = instrument_with_probes(&source, &strings, &mut probes) {
             assert_eq!(code, source);
             assert!(placed.is_empty());
         }

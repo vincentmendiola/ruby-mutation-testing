@@ -450,7 +450,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 "instrumented",
                 request,
                 Some(branch_dir.path()),
-                Some(tests.len()),
+                Some(&tests),
             )
             .await?;
         ensure!(!response.timeout, "Instrumented baseline timed out");

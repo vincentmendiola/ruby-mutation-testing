@@ -165,11 +165,14 @@ impl Compact {
     pub fn print(&self, phase: &str) -> io::Result<()> {
         use std::fmt::Write;
         let mut line = format!(
-            "shard {} phase={phase} elapsed={:.1}s completed={}/{}",
+            "shard {} phase={phase} elapsed={:.1}s mutations={}",
             self.shard,
             self.started.elapsed().as_secs_f64(),
-            self.completed,
-            self.total
+            if self.baseline.is_some() {
+                "pending".to_owned()
+            } else {
+                format!("{}/{}", self.completed, self.total)
+            }
         );
         for (status, count) in &self.counts {
             write!(line, " {status}={count}").unwrap();

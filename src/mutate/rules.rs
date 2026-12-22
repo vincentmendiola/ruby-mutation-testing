@@ -43,11 +43,13 @@ impl Catalog<'_, '_> {
                         "UnaryOperator",
                     )
                 }
-                self.edit(
-                    n.location(),
-                    if text(&loc) == "0" { "1" } else { "0" },
-                    "NumericLiteral",
-                )
+                let replacement = match n.as_float_node() {
+                    Some(float) if float.value() == 0.0 => "1.0",
+                    Some(_) => "0.0",
+                    None if n.as_integer_node().unwrap().value().to_u32_digits().1 == [0] => "1",
+                    None => "0",
+                };
+                self.edit(loc, replacement, "NumericLiteral")
             }
             ArrayNode { .. } => {
                 let a = n.as_array_node().unwrap();

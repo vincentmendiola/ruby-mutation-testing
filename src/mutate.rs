@@ -475,12 +475,10 @@ impl Catalog<'_, '_> {
         if start >= end || self.code.get(start..end).is_none_or(|s| s == replacement) {
             return;
         }
-        let definition = self
+        let static_site = !self
             .parents
             .iter()
-            .rev()
-            .find(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
-        let static_site = definition.is_none();
+            .any(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
         // Only use the entry of an array that is itself a statement. In a
         // nested array the line hit can belong solely to a deferred lambda.
         let array_entry = self
@@ -502,7 +500,7 @@ impl Catalog<'_, '_> {
             .map(|first| first.location())
             .filter(|loc| loc.start_line() == loc.end_line())
             .map(|loc| loc.start_line() as usize);
-        let default_definition_line = definition.and_then(|node| {
+        let default_definition_line = self.parents.iter().rev().find_map(|node| {
             let loc = if let Some(def) = node.as_def_node() {
                 def.parameters()?.location()
             } else {

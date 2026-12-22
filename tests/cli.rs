@@ -5322,6 +5322,23 @@ end"#,
     invoke(&prepare, "1", "slow", 0, "reuse=local")?;
     fs::remove_file(root.join(evidence))?;
     invoke(&prepare, "1", "slow", 0, "reuse=local")?;
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+dir = "coverage/spec-1"
+files = %w[.resultset.json rspec-baseline.json].map { |file| File.join(dir, file) }
+before = files.map { |file| File.binread(file) }
+begin
+  RubyMutationTesting::RSpecBaseline.collate([files.first], expected: ["spec-1"]) { coverage_dir dir }
+  abort "accepted a worker output directory"
+rescue ArgumentError => error
+  raise unless error.message.include?("separate collation directory")
+end
+abort "changed worker evidence" unless before == files.map { |file| File.binread(file) }
+"#,
+    ])?;
     fs::remove_file(root.join("coverage/spec-2/rspec-worker.json"))?;
     ruby(&[
         "-rsimplecov",

@@ -6,8 +6,8 @@ module RubyMutationTesting
   class RSpecBaseline
     class << self
       def collate(paths, expected:, &)
-        SimpleCov.collate(paths, &)
-        directory = SimpleCov.coverage_path
+        directory = output_directory(paths, &)
+        SimpleCov.collate(paths)
         baseline = File.join(directory, "rspec-baseline.json")
         manifest_path = File.join(directory, "coverage-manifest.json")
         remove_previous(baseline)
@@ -25,6 +25,16 @@ module RubyMutationTesting
       end
 
       private
+
+      def output_directory(paths, &)
+        SimpleCov.configure(&) if block_given?
+        directory = SimpleCov.coverage_path
+        if paths.any? { |path| File.identical?(directory, File.dirname(path)) }
+          raise ArgumentError, "Use a separate collation directory from every worker"
+        end
+
+        directory
+      end
 
       def remove_previous(path)
         File.delete(path)

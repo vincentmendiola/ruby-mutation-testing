@@ -26,8 +26,8 @@ struct FileCoverage {
     contexts: HashMap<usize, String>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Branch {
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+pub struct Branch {
     line: usize,
     column: usize,
     hits: u64,
@@ -44,6 +44,23 @@ impl Startup {
             .context("Missing startup coverage before the first test")?;
         Ok(serde_json::from_slice(&data)?)
     }
+    pub fn agrees(&self, other: &Self, path: &str) -> bool {
+        self.lines.get(path) == other.lines.get(path)
+            && self.branches.get(path) == other.branches.get(path)
+    }
+
+    pub fn validate_branches(&self, path: &str, totals: &HashMap<String, Vec<Branch>>) -> bool {
+        self.branches.get(path).is_none_or(|entries| {
+            totals.get(path).is_some_and(|all| {
+                let hits: HashMap<_, _> =
+                    all.iter().map(|b| ((b.line, b.column), b.hits)).collect();
+                entries
+                    .iter()
+                    .all(|b| b.hits > 0 && hits.get(&(b.line, b.column)) >= Some(&b.hits))
+            })
+        })
+    }
+
     pub fn reached(&self, path: &str, line: usize) -> bool {
         self.lines
             .get(path)

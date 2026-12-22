@@ -33,6 +33,7 @@ pub struct Summary {
 #[derive(Debug, Default, Deserialize)]
 pub struct Response {
     pub summary: Option<Summary>,
+    pub baseline_runtime: Option<String>,
     pub tests: Vec<Test>,
     #[serde(default)]
     pub probes: std::collections::HashMap<usize, std::collections::BTreeMap<String, u64>>,
@@ -275,7 +276,8 @@ impl Worker {
         let output = self.scratch.path().join(format!("{}.json", self.seq));
         request["output"] = json!(output);
         request["worker"] = json!(self.worker);
-        if self.worker == 0 && request["dry_run"] != true {
+        if self.worker == 0 && (request["dry_run"] != true || request["baseline_discovery"] == true)
+        {
             request["exclude_test"] = json!(self.options.exclude_test);
             request["exclude_tag"] = json!(self.options.exclude_tag);
         }

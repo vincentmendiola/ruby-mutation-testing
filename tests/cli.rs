@@ -5202,7 +5202,7 @@ end"#,
     let tests = ci["original"]["tests"]
         .as_array()
         .context("missing timings")?;
-    let worker_data = read(evidence)?;
+    let worker_data: Value = serde_json::from_str(read(evidence)?["payload"].as_str().unwrap())?;
     let recorded = worker_data["workers"]
         .as_array()
         .context("missing workers")?
@@ -5250,7 +5250,33 @@ end"#,
     invoke(&consume, "1", "slow", 0, "reuse=shared")?;
     assert_eq!(imported, outcomes()?);
     invoke(&prepare, "2", "slow", 0, "reuse=local")?;
-    invoke(&prepare, "1", "other", 0, "reuse=local")?;
+    invoke(&prepare, "1", "other", 0, "reuse=local reason=exclusions")?;
+    for reason in ["workers", "startup", "runtime", "selection", "artifacts"] {
+        use sha2::{Digest, Sha256};
+        let mut altered = worker_data.clone();
+        match reason {
+            "workers" => {
+                altered["workers"].as_array_mut().unwrap().pop();
+            }
+            "startup" => altered["workers"][1]["startup"]["lines"][SOURCE] = serde_json::json!([]),
+            "runtime" => altered["workers"][0]["runtime"] = "incompatible".into(),
+            "selection" => altered["workers"][0]["tests"][0]["id"] = "rspec:missing".into(),
+            _ => altered["coverage_sha256"] = "different".into(),
+        }
+        let payload = altered.to_string();
+        let sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        fs::write(
+            root.join(evidence),
+            serde_json::json!({"payload":payload,"sha256":sha256}).to_string(),
+        )?;
+        invoke(
+            &prepare,
+            "1",
+            "slow",
+            0,
+            &format!("reuse=local reason={reason}"),
+        )?;
+    }
     fs::write(root.join(evidence), "{}")?;
     invoke(&prepare, "1", "slow", 0, "reuse=local")?;
     fs::remove_file(root.join(evidence))?;

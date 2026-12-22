@@ -26,6 +26,13 @@ module RubyMutationTesting
       end
     end
 
+    def self.baseline_metadata(request)
+      return {} unless request["baseline_discovery"]
+
+      require_relative "rspec_baseline"
+      { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"]) }
+    end
+
     def initialize(runner, track_hooks: false)
       @runner = runner
       @singleton_groups = {} if track_hooks

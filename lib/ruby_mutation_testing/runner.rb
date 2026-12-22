@@ -369,7 +369,7 @@ module RubyMutationTesting
         MinitestAdapter.new(self).run(files, tests, @request["bail"], locations, @request.fetch("exclude_test", []))
       when "rspec"
         run_rspec(files, tests, locations)
-        finish
+        finish(**RSpecAdapter.baseline_metadata(@request))
       end
     end
 
@@ -409,14 +409,14 @@ module RubyMutationTesting
       @results << test.merge(file: path, line:, duration_ms:).compact
     end
 
-    def finish
+    def finish(**extra)
       ids = @attempt&.ids || @results.map { |test| test[:id] }
       raise "No tests executed" if ids.empty?
       raise "Duplicate test IDs" if ids.uniq.size != ids.size
 
       check_selection(ids, @request.fetch("tests", []))
       @plugins&.after_run(@request, @results)
-      write
+      write(**extra)
     end
 
     def failed? = @results.any? { |test| test[:status] == "failed" }

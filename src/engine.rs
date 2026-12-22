@@ -161,7 +161,7 @@ async fn narrow(
     ))
 }
 
-fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
+pub(crate) fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
     ensure!(response.timeout.is_none(), "Original tests timed out");
     if let Some(e) = response.diagnostic.or(response.error) {
         bail!("Original suite failed: {e}")
@@ -395,8 +395,25 @@ async fn baseline(
         None => None,
     };
     let reused = shared.is_some();
-    let (mut tests, mut elapsed, saved_startup) = if let Some(original) = shared {
-        (original.tests, original.elapsed, Some(original.startup))
+    let evidence = if let Some(original) = shared {
+        Some((original.tests, original.elapsed, original.startup))
+    } else if let Some(path) = &o.ci_baseline {
+        match crate::baseline::ci::load(o, project, &mut worker, &request, path).await {
+            Ok(evidence) => {
+                crate::baseline::log(o, "reuse=ci")?;
+                Some(evidence)
+            }
+            Err(reason) => {
+                crate::baseline::log(o, &format!("reuse=local reason={reason}"))?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (mut tests, mut elapsed, saved_startup) = if let Some((tests, elapsed, startup)) = evidence
+    {
+        (tests, elapsed, Some(startup))
     } else {
         let start = Instant::now();
         let tests = original(

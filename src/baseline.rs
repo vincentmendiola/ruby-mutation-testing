@@ -1,5 +1,7 @@
 //! Share just the original pass of a trusted CI run. Each shard still
 //! measures its own disabled switches and verifies the resulting test IDs.
+pub mod ci;
+
 use crate::{
     cache::update,
     options::{Level, Options},
@@ -277,15 +279,20 @@ impl Original {
         } else {
             (true, "reuse=shared")
         };
-        if o.compact.is_some() {
-            crate::stderr_line(format!(
-                "shard {} phase=baseline {status}",
-                o.shard.as_deref().unwrap_or("1/1")
-            ))?;
-        } else {
-            o.log(Level::Info, &format!("Original baseline {status}"))?;
-        }
+        log(o, status)?;
         Ok(reuse.then_some(self))
+    }
+}
+
+pub fn log(o: &Options, status: &str) -> Result<()> {
+    if o.compact.is_some() {
+        crate::stderr_line(format!(
+            "shard {} phase=baseline {status}",
+            o.shard.as_deref().unwrap_or("1/1")
+        ))?;
+        Ok(())
+    } else {
+        o.log(Level::Info, &format!("Original baseline {status}"))
     }
 }
 

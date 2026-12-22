@@ -3,6 +3,42 @@
 require "English"
 
 module RubyMutationTesting
+  # Only use stock Minitest selections for counts, CI reuse and fail-fast ordering.
+  module MinitestSelection
+    def self.standard?(suite, filter_owner = Minitest::Runnable.singleton_class)
+      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
+      return false unless standard_dispatch?(suite.method(:run_suite))
+
+      suite.method(:methods_matching).owner == Minitest::Runnable.singleton_class &&
+        suite.method(:filter_runnable_methods).owner == filter_owner
+    end
+
+    def self.standard_dispatch?(dispatch)
+      if defined?(Rails::LineFiltering::MT6) && dispatch.owner == Rails::LineFiltering::MT6
+        return false if Rails::TestUnit::Runner.filters.any? { |_, lines| lines.any? }
+
+        dispatch = dispatch.super_method
+      end
+      dispatch&.owner == Minitest::Runnable.singleton_class
+    end
+
+    # Let Minitest filter and shuffle once. Only inspect suites with multiple
+    # selected methods, keeping the shuffled order for ties.
+    def self.fast_first(durations)
+      return unless durations
+      return unless Minitest::Runnable.method(:filter_runnable_methods).owner == Minitest::Runnable.singleton_class
+
+      hook = Module.new
+      hook.define_method(:filter_runnable_methods) do |options = {}|
+        names = super(options)
+        next names unless names.size > 1 && MinitestSelection.standard?(self, hook) && run_order == :random
+
+        names.sort_by.with_index { |name, i| [durations.fetch("minitest:#{self}##{name}", Float::INFINITY), i] }
+      end
+      Minitest::Runnable.singleton_class.prepend(hook)
+    end
+  end
+
   # Adds a result reporter while retaining the application’s Minitest autorun hooks.
   class MinitestAdapter < Minitest::AbstractReporter
     attr_writer :completed
@@ -24,10 +60,12 @@ module RubyMutationTesting
       names = names_at(locations) unless locations.empty?
       hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
       skip_tests(excluded, discovery) if discovery || !excluded.empty?
-      attach(hook, filter, names, request["progress"])
+      attach(hook, filter, names, request)
     end
 
-    def attach(hook, filter, names, progress)
+    def attach(hook, filter, names, request)
+      progress = request["progress"]
+      MinitestSelection.fast_first(request["fast_first"]) if filter == :include
       reporter = self
       Minitest.singleton_class.prepend(Module.new do
         define_method(:run) do |*args|
@@ -43,30 +81,13 @@ module RubyMutationTesting
       end)
     end
 
-    def self.standard_selection?(suite)
-      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
-
-      return false unless standard_dispatch?(suite.method(:run_suite))
-
-      %i[methods_matching filter_runnable_methods].all? { suite.method(it).owner == Minitest::Runnable.singleton_class }
-    end
-
-    def self.standard_dispatch?(dispatch)
-      if defined?(Rails::LineFiltering::MT6) && dispatch.owner == Rails::LineFiltering::MT6
-        return false if Rails::TestUnit::Runner.filters.any? { |_, lines| lines.any? }
-
-        dispatch = dispatch.super_method
-      end
-      dispatch&.owner == Minitest::Runnable.singleton_class
-    end
-
     # Calling runnable_methods for a preview would reseed and shuffle Minitest.
     # Only count the stock, unfiltered selection before the first test.
     def report_count(options)
       return if options[:include] || options[:exclude]
 
       suites = Minitest::Runnable.runnables
-      return unless suites.all? { MinitestAdapter.standard_selection?(it) }
+      return unless suites.all? { MinitestSelection.standard?(it) }
 
       count = suites.sum do |suite|
         methods = suite.methods_matching(/^test_/)

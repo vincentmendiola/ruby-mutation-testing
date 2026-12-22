@@ -169,7 +169,7 @@ pub struct Options {
     pub dry_run_only: bool,
     #[arg(long)]
     pub no_bail: bool,
-    /// Try faster RSpec groups and examples first during fail-fast mutations
+    /// Try faster tests first during fail-fast mutations
     #[arg(long)]
     pub fast_first: bool,
     #[arg(long)]

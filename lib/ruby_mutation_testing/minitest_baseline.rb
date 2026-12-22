@@ -114,7 +114,7 @@ module RubyMutationTesting
     def serial?
       # Rails process workers can replay callbacks on the parent thread.
       Minitest::Runnable.runnables.all? do |suite|
-        MinitestAdapter.standard_selection?(suite) && suite.method(:run).owner == Minitest::Runnable.singleton_class &&
+        MinitestSelection.standard?(suite) && suite.method(:run).owner == Minitest::Runnable.singleton_class &&
           suite.run_order != :parallel
       end
     end

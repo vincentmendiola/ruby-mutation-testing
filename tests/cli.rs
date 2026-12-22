@@ -5711,6 +5711,59 @@ end
 }
 
 #[test]
+fn minitest_fast_first_only_orders_standard_bailing_mutations() -> Result<()> {
+    let dir = project("def fee(n)\n  n + 1\nend\n", "test/fee_test.rb", "")?;
+    let fast = &["--fast-first"][..];
+    let check = "assert_equal 4,";
+    for (order, flags, assertion, status, completed) in [
+        ("", &[][..], check, "Killed", 2),
+        ("", fast, check, "Killed", 1),
+        ("", &["--fast-first", "--no-bail"], check, "Killed", 2),
+        ("", fast, "assert", "Survived", 2),
+        ("def self.run_order = :alpha", fast, check, "Killed", 2),
+        (
+            "def self.runnable_methods = super.sort",
+            fast,
+            check,
+            "Killed",
+            2,
+        ),
+        ("def time = 0.001", fast, check, "Killed", 2),
+    ] {
+        fs::write(
+            dir.path().join("test/fee_test.rb"),
+            format!(
+                r#"require "minitest/autorun"
+require "age"
+ENV["SEED"] = "1"
+class FeeTest < Minitest::Test
+  def time = name == "test_a" ? 0.005 : 0.001
+  {order}
+  def test_a = assert_kind_of Integer, fee(3)
+  def test_b = {assertion} fee(3)
+end
+"#
+            ),
+        )?;
+        let args = [
+            "--mutate",
+            "lib/age.rb:2",
+            "--exclude",
+            "MethodBody,NumericLiteral",
+        ];
+        let edits = mutants(dir.path(), &[&args[..], flags].concat())?;
+        let edit = edits
+            .iter()
+            .find(|m| m["mutatorName"] == "ArithmeticOperator")
+            .context("fee addition")?;
+        assert_eq!(edit["status"], status, "{edit}");
+        assert_eq!(edit["testsCompleted"], completed, "{edit}");
+        assert_eq!(edit["coveredBy"].as_array().unwrap().len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn rspec_fast_first_only_reorders_bailing_mutations() -> Result<()> {
     let dir = project(
         "def fee(n)\n  n + 1\nend\n",

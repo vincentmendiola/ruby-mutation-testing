@@ -27,7 +27,7 @@ impl Catalog<'_, '_> {
         use Node::*;
         let loc = n.location();
         // Even unreachable syntax can declare a local or set a lambda's arity.
-        if !self.and_calls.is_empty()
+        if !self.leading_calls.is_empty()
             && (matches!(
                 n,
                 LocalVariableWriteNode { .. }
@@ -211,12 +211,23 @@ impl Catalog<'_, '_> {
                 "nil",
                 "KeywordDefault",
             ),
-            StatementsNode { .. } => match parent {
-                Some(DefNode { .. }) => self.edit(loc, "nil", "MethodBody"),
-                Some(BlockNode { .. }) => self.edit(loc, "nil", "BlockStatement"),
-                Some(LambdaNode { .. }) => self.edit(loc, "nil", "ArrowFunction"),
-                _ => {}
-            },
+            StatementsNode { .. } => {
+                let operator = match parent {
+                    Some(DefNode { .. }) => "MethodBody",
+                    Some(BlockNode { .. }) => "BlockStatement",
+                    Some(LambdaNode { .. }) => "ArrowFunction",
+                    _ => return,
+                };
+                self.edit(loc, "nil", operator);
+                let statements = n.as_statements_node().unwrap();
+                let mut body = statements.body().iter();
+                if let Some(only) = body.next()
+                    && body.next().is_none()
+                    && only.as_and_node().is_some()
+                {
+                    self.leading_and(only, "nil");
+                }
+            }
             YieldNode { .. } | ForwardingSuperNode { .. } | SuperNode { .. } => {
                 self.edit(loc, "nil", "Delegation")
             }
@@ -249,15 +260,25 @@ impl Catalog<'_, '_> {
     fn false_condition(&mut self, predicate: Node) {
         self.edit(predicate.location(), "false", "ConditionalExpression");
         // Only a direct truth test discards the difference between nil and false.
-        if let Some(and) = predicate.as_and_node()
-            && text(&and.operator_loc()) == "&&"
-            && let Some(call) = and.left().as_call_node()
-        {
-            let loc = predicate.location();
-            self.and_calls.push((
+        if predicate.as_and_node().is_some() {
+            self.leading_and(predicate, "false");
+        }
+    }
+
+    fn leading_and(&mut self, mut left: Node, replacement: &'static str) {
+        let loc = left.location();
+        while let Some(and) = left.as_and_node() {
+            if text(&and.operator_loc()) != "&&" {
+                return;
+            }
+            left = and.left();
+        }
+        if left.as_call_node().is_some() {
+            self.leading_calls.push((
                 loc.start() as usize,
                 loc.end() as usize,
-                call.location().as_slice().len(),
+                left.location().as_slice().len(),
+                replacement,
             ));
         }
     }
@@ -343,10 +364,11 @@ impl Catalog<'_, '_> {
             && receiver.as_call_node().is_some()
         {
             let loc = c.location();
-            self.safe_calls.push((
+            self.leading_calls.push((
                 loc.start() as usize,
                 loc.end() as usize,
                 receiver.location().as_slice().len(),
+                "nil",
             ));
         }
         if c.receiver().is_some() && c.call_operator_loc().is_none() {

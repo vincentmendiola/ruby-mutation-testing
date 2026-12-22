@@ -161,8 +161,7 @@ pub fn generate_filtered(
         context: rails::Context::default(),
         parents: vec![],
         edits: vec![],
-        and_calls: vec![],
-        safe_calls: vec![],
+        leading_calls: vec![],
         bindings: Default::default(),
     };
     catalog.visit(&result.node());
@@ -246,7 +245,7 @@ pub fn generate_filtered(
         }
     }
     select(&mut edits)?;
-    if !catalog.and_calls.is_empty() || !catalog.safe_calls.is_empty() {
+    if !catalog.leading_calls.is_empty() {
         let mut active: HashSet<_> = edits
             .iter()
             .filter(|m| {
@@ -258,11 +257,9 @@ pub fn generate_filtered(
             .collect();
         let line_sensitive = code.contains("__LINE__");
         let redundant: HashSet<_> = catalog
-            .and_calls
+            .leading_calls
             .into_iter()
-            .map(|span| (span, "false"))
-            .chain(catalog.safe_calls.into_iter().map(|span| (span, "nil")))
-            .filter_map(|((start, end, len), replacement)| {
+            .filter_map(|(start, end, len, replacement)| {
                 let skipped = start + len..end;
                 if catalog.bindings.range(skipped.clone()).next().is_some()
                     || line_sensitive && code[skipped].contains('\n')
@@ -422,9 +419,8 @@ struct Catalog<'a, 'pr> {
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
     edits: Vec<Mutation>,
-    // Outer start, end and leading call length in compiled Ruby bytes.
-    and_calls: Vec<(usize, usize, usize)>,
-    safe_calls: Vec<(usize, usize, usize)>,
+    // Outer span, leading call length in compiled Ruby bytes and equivalent replacement.
+    leading_calls: Vec<(usize, usize, usize, &'static str)>,
     bindings: std::collections::BTreeSet<usize>,
 }
 
@@ -433,7 +429,7 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
         // Module paths are dependency declarations, not string data.
         if dependency(node) {
             // The skipped arguments may still bind locals or implicit parameters.
-            if !self.and_calls.is_empty() {
+            if !self.leading_calls.is_empty() {
                 self.bindings.insert(node.location().start() as usize);
             }
             return;

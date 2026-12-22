@@ -266,6 +266,49 @@ fn only_the_left_call_of_a_complete_and_predicate_matches_false() {
 }
 
 #[test]
+fn and_chains_keep_one_active_edit_for_each_observable_result() -> Result<()> {
+    let chain = "x.ready? && x.open? && x.safe?";
+    for (body, replacement) in [
+        (format!("return :yes if {chain}\n  :no"), "false"),
+        (chain.to_string(), "nil"),
+    ] {
+        let src = format!("def check(x)\n  {body}\nend");
+        let edits = generate("x.rb", &src, false)?;
+        let has = |text: &str, value: &str| {
+            edits
+                .iter()
+                .any(|m| &src[m.start..m.end] == text && m.replacement == value)
+        };
+        assert!(has(chain, replacement) && has(chain, "false"), "{edits:?}");
+        assert!(!has("x.ready?", "nil"));
+        assert!(has("x.open?", "nil") && has("x.safe?", "nil"));
+        let filtered = generate_filtered("x.rb", &src, false, Version::CRuby4_0, |edits| {
+            edits.retain(|m| &src[m.start..m.end] != chain || m.replacement != replacement);
+            Ok(())
+        })?;
+        assert!(
+            filtered
+                .iter()
+                .any(|m| &src[m.start..m.end] == "x.ready?" && m.replacement == "nil")
+        );
+    }
+    for src in [
+        "def f(x) = x.ready? || x.open? && x.safe?",
+        "def f(x) = x.ready? && x.open? || x.safe?",
+        "def f(x); log; x.ready? && x.safe?; end",
+        "def f(x) = x.ready? && x.open? && (seen = x.safe?)",
+        "-> { x.ready? && x.open? && _1 }",
+        "-> { x.ready? && x.open? && it }",
+        "run if x.ready? && x.open? && (seen = x.safe?)",
+        "run if x.ready? && x.open? &&\n x.safe?\nputs __LINE__",
+        "# RMT disable next-line MethodBody\ndef f(x) = x.ready? && x.open?",
+    ] {
+        assert_edit(src, "x.rb", "CallExpression", "x.ready?", "nil");
+    }
+    Ok(())
+}
+
+#[test]
 fn no_keyword_hash_or_comment_edits() {
     let src = "f(key: 'a >= b') # 1 == 2";
     let edits = generate("x.rb", src, false).unwrap();

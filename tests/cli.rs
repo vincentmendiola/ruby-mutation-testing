@@ -5547,3 +5547,135 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result<()> {
+    let spec = SPEC
+        .replace(
+            "require \"age\"",
+            "require \"age\"\nrequire_relative \"../config/environment\"",
+        )
+        .replace("expect(", r#"record_worker if ENV["WORKERS"]; expect("#);
+    let dir = project(CODE, "spec/age_spec.rb", &spec)?;
+    let root = dir.path();
+    fs::write(root.join("spec/other_spec.rb"), spec)?;
+    fs::create_dir(root.join("config"))?;
+    fs::write(
+        root.join("config/database.yml"),
+        r#"test:
+  primary:
+    adapter: postgresql
+    database: shop_test<%= ENV["TEST_ENV_NUMBER"] %>
+  primary_replica:
+    adapter: postgresql
+    database: shop_test<%= ENV["TEST_ENV_NUMBER"] %>
+    replica: true
+  archive:
+    adapter: postgresql
+    database: <%= ENV["OVERLAP"] && ENV["TEST_ENV_NUMBER"] == "2" ? "shop_test" : "archive_test#{ENV['TEST_ENV_NUMBER']}" %>
+    database_tasks: false
+  events:
+    adapter: sqlite3
+    database: "<%= ENV["MEMORY_EVENTS"] ? ":memory:" : "events_test#{ENV['TEST_ENV_NUMBER']}.sqlite3" %>"
+    database_tasks: false
+<% if ENV["CATALOG"] %>
+  catalog:
+    adapter: postgresql
+    database: catalog_test
+    username: reader
+<% end %>
+"#,
+    )?;
+    fs::write(
+        root.join("config/environment.rb"),
+        r#"require "active_record"
+require "erb"
+require "yaml"
+ActiveRecord::Base.configurations = YAML.safe_load(ERB.new(File.read("config/database.yml")).result)
+if ENV["WORKERS"]
+  class Events < ActiveRecord::Base
+    self.abstract_class = true
+    establish_connection(:events)
+  end
+  Events.connection_pool.with_connection { |db| raise unless db.select_value("SELECT 1") == 1 }
+end
+def record_worker
+  worker = ENV.fetch("RMT_WORKER")
+  primary = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
+  raise unless primary.database == (worker == "2" ? "shop_test2" : "shop_test")
+  File.write(File.join(ENV.fetch("WORKERS"), worker), Process.pid)
+end
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for (catalog, url, fallback) in [
+        (false, false, None),
+        (false, true, None),
+        (true, true, None),
+        (true, false, Some(("OVERLAP", "database-overlap"))),
+        (
+            true,
+            true,
+            Some(("MEMORY_EVENTS", "database-configuration")),
+        ),
+    ] {
+        let workers = tempfile::tempdir()?;
+        let mut cmd = cli(root)?;
+        cmd.env_remove("DATABASE_URL")
+            .env("TEST_ENV_NUMBER", "")
+            .env("WORKERS", workers.path())
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .env_remove("OVERLAP")
+            .env_remove("MEMORY_EVENTS")
+            .env_remove("CATALOG")
+            .args([
+                "run",
+                "--rails",
+                "--prepare-baseline",
+                "reports/original.json",
+                "--baseline-workers",
+                "2",
+                "--shard",
+                "1/2",
+                "--baseline-resource",
+                "TEST_ENV_NUMBER={parallel_tests}",
+                "--reporters",
+                "progress-compact,json",
+                "--concurrency",
+                "1",
+                "--coverage-file",
+                "coverage/coverage.json",
+            ]);
+        if catalog {
+            cmd.env("CATALOG", "1")
+                .args(["--shared-read-only", "catalog"]);
+        }
+        if url {
+            cmd.env("DATABASE_URL", "postgresql://localhost/shop_test")
+                .args([
+                    "--baseline-resource",
+                    "DATABASE_URL=postgresql://localhost/shop_test{parallel_tests}",
+                ]);
+        }
+        if let Some((variable, _)) = fallback {
+            cmd.env(variable, "1");
+        }
+        let output = cmd.output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{stderr}");
+        let ran = |id: &str| workers.path().join(id).exists();
+        if let Some((_, reason)) = fallback {
+            assert!(
+                stderr.contains(&format!("workers=1 reason={reason}")),
+                "{stderr}"
+            );
+            assert!(ran("0") && !ran("1") && !ran("2"));
+        } else {
+            assert!(!ran("0") && ran("1") && ran("2"), "{stderr}");
+        }
+        fs::remove_file(root.join("reports/original.json"))?;
+    }
+    Ok(())
+}

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "open3"
 require "tmpdir"
 require "pg"
 require "active_record"
@@ -64,6 +65,67 @@ def check_grants(owner, connection)
   end
 end
 
+def install_slot_guard
+  runner = RubyMutationTesting::Runner.new(
+    "rails" => true, "output" => "unused", "shared_read_only" => ["catalog"], "rails_slots" => true,
+  )
+  runner.send(:guard_database)
+  require "rails"
+  require "active_record/railtie"
+end
+
+def boot_slot(owner)
+  Dir.mktmpdir do |dir|
+    Dir.mkdir("#{dir}/config")
+    File.write("#{dir}/config/database.yml", <<~YAML)
+      test:
+        primary: &primary
+          adapter: postgresql
+          database: shop_test<%= ENV["TEST_ENV_NUMBER"] %>
+        replica:
+          <<: *primary
+          replica: true
+        catalog:
+          adapter: postgresql
+          database: catalog_test
+          username: <%= Rails.application.config.x.catalog_user %>
+    YAML
+    check_slot_grants(owner, dir)
+  end
+end
+
+def check_slot_grants(owner, dir)
+  env = { "TEST_ENV_NUMBER" => "2", "RMT_WORKER" => "2" }
+  command = [env, RbConfig.ruby, File.expand_path(__FILE__), "slot"]
+  system(*command, chdir: dir, exception: true)
+  owner.exec("GRANT UPDATE ON items TO reader")
+  logs, status = Open3.capture2e(*command, chdir: dir)
+  raise logs if status.success? || !logs.include?("shared read-only")
+ensure
+  owner.exec("REVOKE UPDATE ON items FROM reader")
+end
+
+if ARGV.first == "slot"
+  install_slot_guard
+  class Catalog < ActiveRecord::Base
+    self.abstract_class = true
+  end
+
+  class Shop < Rails::Application
+    config.root = Dir.pwd
+    config.eager_load = false
+    config.x.catalog_user = "reader"
+    config.active_record.maintain_test_schema = false
+    config.after_initialize do
+      Catalog.establish_connection(:catalog).with_connection do |connection|
+        raise unless connection.select_value("SELECT id FROM items") == 7
+      end
+    end
+  end
+  Shop.initialize!
+  exit
+end
+
 with_cluster do |owner|
   owner.exec(<<~SQL)
     CREATE ROLE reader LOGIN;
@@ -77,6 +139,7 @@ with_cluster do |owner|
     INSERT INTO items VALUES (7);
     GRANT SELECT ON items TO reader;
   SQL
+  boot_slot(owner)
   configure_catalog.with_connection do |connection|
     raise unless connection.select_value("SELECT id FROM items") == 7
 

@@ -131,6 +131,18 @@ end
 
 check_thread_guard
 
+Dir.mktmpdir do |dir|
+  require_relative "../lib/ruby_mutation_testing/database_slots"
+  database = File.join(dir, "shop_test.sqlite3")
+  File.write(database, "")
+  %w[symlink link].each do |kind|
+    other = File.join(dir, "shop_test2_#{kind}.sqlite3")
+    File.public_send(kind, database, other)
+    slots = [database, other].map { { "primary" => ["sqlite3", it] } }
+    raise if RubyMutationTesting::DatabaseSlots.isolated?(slots, [])
+  end
+end
+
 # Verify endpoint identity using only connection configuration, before a network client is created.
 guard = RubyMutationTesting::WorkerDatabase.new("postgresql://localhost:5432/shop_test_2", [])
 config = { adapter: "postgresql", database: "shop_test_2", host: "localhost", port: 5432 }

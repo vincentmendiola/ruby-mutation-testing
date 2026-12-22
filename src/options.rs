@@ -466,7 +466,7 @@ impl Options {
         );
         for name in &o.shared_read_only {
             ensure!(
-                o.database_urls.contains_key(name),
+                o.database_urls.contains_key(name) || o.rails_slots(),
                 "Missing RMT_{}_DATABASE_URL for --shared-read-only",
                 name.to_ascii_uppercase()
             );
@@ -574,6 +574,18 @@ impl Options {
         } else {
             count
         })
+    }
+
+    pub fn rails_slots(&self) -> bool {
+        self.rails
+            && self.database_urls.is_empty()
+            && self.shard.is_some()
+            && (self.prepare_baseline.is_some() || self.baseline_file.is_some())
+            && self
+                .baseline_resource
+                .iter()
+                .any(|v| v.starts_with("TEST_ENV_NUMBER=") || v.starts_with("DATABASE_URL="))
+            && Path::new("config/database.yml").is_file()
     }
 
     pub fn fixed_database(&self) -> bool {

@@ -128,6 +128,10 @@ TEST_ENV_NUMBER='' DATABASE_URL=postgresql://localhost/shop_test \
     --baseline-resource 'DATABASE_URL=postgresql://localhost/shop_test{parallel_tests}'
 ```
 
+If the test primary in `config/database.yml` uses `shop_test<%= ENV["TEST_ENV_NUMBER"] %>`, omit both `DATABASE_URL` entries above and keep `--baseline-resource 'TEST_ENV_NUMBER={parallel_tests}'`. No RMT database URLs are required. Preparation checks the resolved Rails connections for every worker slot, including replicas and connections marked `database_tasks: false`. The first two suffixes are `''` and `2`, giving `shop_test` and `shop_test2`.
+
+If the named connection `catalog` points to a separate PostgreSQL test fixture shared across workers, add `--shared-read-only catalog`. The usual read-only safeguards still apply. Preparation falls back to one worker if writable databases overlap or the configuration cannot establish isolation. A failed read-only check or a connection that differs from the verified configuration at runtime aborts preparation.
+
 For `--first-is-1`, use `TEST_ENV_NUMBER={shard}` and a database template such as `shop_test_{shard}` with numbered slots starting at 1. Keep the same templates on the consumers. Each numbered resource limits preparation to the shard count. Keep queues and caches isolated as described below. When using `RMT_DATABASE_URL` and named connections, provision the preparation slot's worker databases for IDs 0 through the chosen limit. The usual `{worker}` substitution and read-only guards still apply.
 
 ### Isolate resources on one machine

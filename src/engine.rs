@@ -162,6 +162,10 @@ async fn narrow(
     ))
 }
 
+fn test_identity(test: &Test) -> (&str, &str, &str, usize, &str) {
+    (&test.id, &test.name, &test.file, test.line, &test.status)
+}
+
 pub(crate) fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
     ensure!(response.timeout.is_none(), "Original tests timed out");
     if let Some(e) = response.diagnostic.or(response.error) {
@@ -828,6 +832,24 @@ async fn baseline(
                         Some(&tests),
                     )
                     .await?;
+                // CI can prove an ordered prefix only if the disabled run still
+                // observes the same examples in order. Keep runner errors fatal.
+                if narrowed
+                    && verify_startup
+                    && o.runner.as_deref() == Some("rspec")
+                    && response.timeout.is_none()
+                    && response.error.is_none()
+                    && response.diagnostic.is_none()
+                    && !response
+                        .tests
+                        .iter()
+                        .map(test_identity)
+                        .eq(tests.iter().map(test_identity))
+                {
+                    crate::baseline::log(o, "reuse=local reason=selected-outcomes")?;
+                    project.sites = initial_sites.context("Missing original selection")?;
+                    return Box::pin(baseline(o, project, None, None, None)).await;
+                }
                 plan.measure(response, branch_dir.path(), start.elapsed(), false)?
             };
             (measured, take_outside(branch_dir.path())?)

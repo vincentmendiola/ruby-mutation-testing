@@ -5960,7 +5960,18 @@ end"#,
 
 #[test]
 fn rspec_ci_reuses_only_a_selected_worker_prefix() -> Result<()> {
-    for dependent in [true, false] {
+    for (setup, reason) in [
+        ("dependent", "order"),
+        ("RSpec.configure { |c| c.before(:suite) {} }", "suite-hooks"),
+        (
+            "RSpec.configure { |c| c.after(:context) {} }",
+            "context-hooks",
+        ),
+        ("RSpec.configure { |c| c.order = :random }", "order"),
+        ("", ""),
+    ] {
+        let dependent = setup == "dependent";
+        let setup = if dependent { "" } else { setup };
         let first = if dependent {
             "$ready = true"
         } else {
@@ -5981,8 +5992,13 @@ def record(name)
   original = File.binread("lib/age.rb") == File.binread(ENV.fetch("ORIGINAL_SOURCE"))
   File.open(ENV.fetch("PASSES"), "a") {{ |f| f.puts [name, original ? "original" : "instrumented"].join(" ") }}
 end
+{setup}
 RSpec.describe "age", order: :defined do
-  it("first") {{ record("first"); {first} }}
+  it("first") do
+    record("first")
+    skip if File.exist?(ENV.fetch("PASSES") + ".skip")
+    {first}
+  end
   it("second") {{ record("second"); {second} }}
 end
 "#
@@ -6032,9 +6048,12 @@ end
             "coverage/rspec-baseline.json",
         ];
         if dependent {
-            invoke(&prepare, 2, "reuse=local")?;
+            invoke(&prepare, 2, "reuse=local reason=order")?;
             assert_eq!(fs::read_to_string(passes.path())?, "second original\n");
             assert!(!root.join(baseline).exists());
+        } else if !reason.is_empty() {
+            invoke(&prepare, 0, &format!("reuse=local reason={reason}"))?;
+            assert_eq!(fs::read_to_string(passes.path())?, "first original\n");
         } else {
             invoke(&prepare, 0, "reuse=ci")?;
             assert_eq!(fs::read_to_string(passes.path())?, "");
@@ -6042,6 +6061,19 @@ end
             assert_eq!(fs::read_to_string(passes.path())?, "first instrumented\n");
             let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
             assert_eq!(report["files"][SOURCE]["mutants"][0]["status"], "Killed");
+
+            // A changed result in the selected pass must trigger a fresh original.
+            fs::write(passes.path(), "")?;
+            fs::write(format!("{}.skip", passes.path().display()), "")?;
+            invoke(
+                &["--baseline-file", baseline],
+                0,
+                "reuse=local reason=selected-outcomes",
+            )?;
+            assert_eq!(
+                fs::read_to_string(passes.path())?,
+                "first instrumented\nfirst original\n"
+            );
         }
     }
     Ok(())

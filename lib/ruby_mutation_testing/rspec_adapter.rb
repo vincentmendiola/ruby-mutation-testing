@@ -30,7 +30,30 @@ module RubyMutationTesting
       return {} unless request["config_root"]
 
       require_relative "rspec_baseline"
-      { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")) }
+      { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")),
+        selection_guard: (selection_guard if request["locations"]), }
+    end
+
+    # A filtered run can change which suite and group setup runs. An unknown
+    # RSpec API makes the export ineligible for narrowing, even on older gems.
+    def self.selection_guard
+      config = RSpec.configuration
+      hooks = %i[@before_suite_hooks @after_suite_hooks]
+      return "suite-hooks" unless hooks.all? { config.instance_variable_get(it)&.empty? }
+
+      groups = RSpec.world.example_groups.flat_map(&:descendants)
+      return "order" unless defined_order?(config.ordering_registry, groups)
+      return "context-hooks" if context_hooks?(config) || groups.any? { context_hooks?(it) }
+
+      "defined"
+    rescue StandardError
+      "unknown"
+    end
+
+    def self.defined_order?(registry, groups)
+      order = registry.fetch(:defined)
+      order.instance_of?(RSpec::Core::Ordering::Identity) && registry.fetch(:global).equal?(order) &&
+        groups.all? { it.ordering_strategy.equal?(order) }
     end
 
     def initialize(runner, track_hooks: false)
@@ -86,7 +109,7 @@ module RubyMutationTesting
     def context_groups
       groups = {}
       RSpec.world.example_groups.flat_map(&:descendants).each do |group|
-        next unless context_hooks?(group)
+        next unless RSpecAdapter.context_hooks?(group)
 
         group.descendant_filtered_examples.each do |example|
           groups["rspec:#{example.id.delete_prefix("./")}"] = group.id
@@ -95,7 +118,7 @@ module RubyMutationTesting
       groups.merge!(@singleton_groups)
     end
 
-    def context_hooks?(group)
+    def self.context_hooks?(group)
       hooks = group.hooks
       !hooks.respond_to?(:all_hooks_for, true) ||
         %i[before after].any? { hooks.send(:all_hooks_for, it, :context).any? }
@@ -165,7 +188,7 @@ module RubyMutationTesting
       example = notification.example
       # RSpec installs metadata-filtered context hooks on the example instance.
       instance = example.example_group_instance if @singleton_groups
-      if instance && context_hooks?(instance.singleton_class)
+      if instance && RSpecAdapter.context_hooks?(instance.singleton_class)
         id = "rspec:#{example.id.delete_prefix("./")}"
         @singleton_groups[id] = id
       end

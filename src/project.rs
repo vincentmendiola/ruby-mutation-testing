@@ -53,6 +53,7 @@ pub struct Project {
     pub tests: Vec<String>,
     pub sites: Vec<Site>,
     pub runtime: String,
+    pub ruby_build: String,
     pub merge_base: Option<String>,
 }
 
@@ -269,7 +270,7 @@ fn coordinate(source: &str, starts: &[usize], offset: usize) -> Point {
         source[starts[line - 1]..offset].encode_utf16().count(),
     )
 }
-fn runtime(rails: bool) -> Result<(Version, String)> {
+fn runtime(rails: bool, shared: bool) -> Result<(Version, String, String)> {
     let mut ruby = Command::new("ruby");
     if Path::new("Gemfile").exists() {
         ruby.arg("-rbundler/setup");
@@ -283,8 +284,16 @@ if ARGV.first == 'rails'
   require 'rails/version'
   abort "Rails 8.1+ required" if Rails.gem_version < Gem::Version.new('8.1')
   print " Rails ", Rails.version
+end
+if ARGV[1] == 'shared'
+  require 'digest'
+  require 'rbconfig'
+  puts
+  print [RUBY_ENGINE, RUBY_ENGINE_VERSION, RUBY_PLATFORM, RUBY_REVISION, RUBY_PATCHLEVEL,
+         Digest::SHA256.file(RbConfig.ruby).hexdigest].join(' ')
 end"#,
             if rails { "rails" } else { "ruby" },
+            if shared { "shared" } else { "local" },
         ])
         .output()
         .context("Ruby 4+ required")?;
@@ -301,12 +310,20 @@ end"#,
     } else {
         Version::Latest
     };
-    Ok((grammar, runtime))
+    let (version, build) = runtime.split_once('\n').unwrap_or((&runtime, ""));
+    ensure!(
+        !shared || !build.is_empty(),
+        "Cannot identify the Ruby build for baseline reuse"
+    );
+    Ok((grammar, version.to_owned(), build.to_owned()))
 }
 
 pub fn discover(o: &mut Options) -> Result<Project> {
     let files = files(o)?;
-    let (grammar, runtime) = runtime(o.rails)?;
+    let (grammar, runtime, ruby_build) = runtime(
+        o.rails,
+        o.prepare_baseline.is_some() || o.baseline_file.is_some(),
+    )?;
     let (merge_base, changes) =
         o.pr.as_deref()
             .map(|base| diff(base, o.diff_scope))
@@ -479,6 +496,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         tests,
         sites,
         runtime,
+        ruby_build,
         merge_base,
     })
 }

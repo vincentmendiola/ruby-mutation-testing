@@ -214,6 +214,7 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         o.baseline_key = Some(digest((
             env!("CARGO_PKG_VERSION"),
             &inputs,
+            &p.ruby_build,
             &selection,
             &o.concurrency,
             &o.temp_dir,
@@ -223,6 +224,10 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
             return Ok(());
         }
     }
+    let mut h = Sha256::new();
+    update(&mut h, "project", inputs.as_bytes());
+    crate::cache::environment_inputs(&mut h, p, true)?;
+    let inputs = format!("{:x}", h.finalize());
     let mut partition = Partition {
         number,
         total,

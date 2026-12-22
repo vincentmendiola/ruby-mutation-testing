@@ -95,7 +95,38 @@ fn fingerprint(
         o.database_urls
     ]);
     update(&mut h, "settings", &serde_json::to_vec(&settings)?);
+    environment_inputs(&mut h, p, false)?;
     project_inputs(h, o, p, Some(sidecar))
+}
+
+// Shared baseline evidence compares its environment separately so a mismatch
+// can run the original locally. Normal shard and incremental checks stay strict.
+pub(crate) fn environment_inputs(
+    h: &mut Sha256,
+    p: &Project,
+    normalize_bundle: bool,
+) -> Result<()> {
+    for name in [
+        "RUBYOPT",
+        "RUBYLIB",
+        "BUNDLE_GEMFILE",
+        "BUNDLE_WITHOUT",
+        "RAILS_ENV",
+        "RACK_ENV",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            if normalize_bundle
+                && name == "BUNDLE_GEMFILE"
+                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
+                && p.files.iter().any(|file| Path::new(file) == local)
+            {
+                update(h, name, local.as_os_str().as_encoded_bytes());
+            } else {
+                update(h, name, value.as_bytes())
+            }
+        }
+    }
+    Ok(())
 }
 
 // Include fixtures, configuration and plugin contents in both cache and shard
@@ -107,26 +138,6 @@ pub(crate) fn project_inputs(
     sidecar: Option<&Path>,
 ) -> Result<(String, HashMap<String, usize>)> {
     let mut offsets = HashMap::new();
-    for name in [
-        "RUBYOPT",
-        "RUBYLIB",
-        "BUNDLE_GEMFILE",
-        "BUNDLE_WITHOUT",
-        "RAILS_ENV",
-        "RACK_ENV",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            if sidecar.is_none()
-                && name == "BUNDLE_GEMFILE"
-                && let Ok(local) = Path::new(&value).strip_prefix(std::env::current_dir()?)
-                && p.files.iter().any(|file| Path::new(file) == local)
-            {
-                update(&mut h, name, local.as_os_str().as_encoded_bytes());
-            } else {
-                update(&mut h, name, value.as_bytes())
-            }
-        }
-    }
     let tests: HashSet<_> = p.tests.iter().collect();
     let json = o
         .json_file
@@ -465,6 +476,7 @@ mod tests {
             tests: vec!["test.rb".into()],
             sites: vec![],
             runtime: "4.0".to_owned(),
+            ruby_build: String::new(),
             merge_base: None,
         };
         Ok((dir, o, p))

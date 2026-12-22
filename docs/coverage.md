@@ -62,7 +62,7 @@ require "ruby_mutation_testing/rspec_baseline"
 RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
 ```
 
-Collect each worker's `.resultset.json`, `rspec-worker.json` receipt and `rspec-baseline.json` together. Include hidden files when uploading. Only collect successful jobs for this exact commit and attempt. In a fresh process, pass every resultset and the expected command names from your CI matrix. For a single job use a one-element list.
+Collect each worker's `.resultset.json`, `rspec-worker.json` receipt and `rspec-baseline.json` together. Include hidden files when uploading. Only collect successful jobs for this exact commit and attempt. Use a separate output directory from every worker. In a fresh process, pass every resultset and the expected command names from your CI matrix. For a single job use a one-element list.
 
 ```ruby
 require "simplecov"

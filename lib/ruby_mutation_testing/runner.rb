@@ -394,6 +394,7 @@ module RubyMutationTesting
     def write(**extra)
       @plugins&.close
       extra[:probes] = @probes.counts if @probes
+      extra[:context_groups] = @context_groups if @context_groups
       File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
       File.rename("#{@output}.tmp", @output)
       @written = true
@@ -408,6 +409,7 @@ module RubyMutationTesting
       only = tests.to_set if @request["full_suite"]
       adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)
       adapter.run(files, only ? [] : tests, @request["bail"], locations)
+      @context_groups = adapter.context_groups if @probes
     end
 
     def plugin_rejected?

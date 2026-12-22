@@ -1135,6 +1135,34 @@ end
 }
 
 #[test]
+fn shared_line_preserves_context_hooks_when_an_entire_group_would_be_dropped() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? 42 : nil\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "setup" do
+  before(:context) { $ready = true }
+  it("prepares") { expect(fee(false)).to be_nil }
+end
+RSpec.describe "fee" do
+  it("checks the fee") do
+    raise "missing setup" unless $ready
+    expect(fee(true)).to be_even
+  end
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore"])?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "0")
+        .context("42 to 0")?;
+    assert_eq!(edit["status"], "Survived", "{edit}");
+    assert_eq!(edit["testsCompleted"], 2);
+    Ok(())
+}
+
+#[test]
 fn shared_line_confirms_a_memoized_value_with_the_other_candidate() -> Result<()> {
     let dir = project(
         "def fee(flag)\n  flag ? ($fee ||= 42) : nil\nend\n",

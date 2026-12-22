@@ -521,6 +521,7 @@ async fn baseline(
             "Instrumented baseline timed out"
         );
         let probes = std::mem::take(&mut response.probes);
+        let context_groups = std::mem::take(&mut response.context_groups);
         let probe =
             original(response, false).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
@@ -595,6 +596,22 @@ async fn baseline(
                         }
                         if eligible.is_empty() || eligible.len() == ids.len() {
                             continue;
+                        }
+                        if !context_groups.is_empty() {
+                            let kept: HashSet<_> = eligible
+                                .iter()
+                                .filter_map(|id| context_groups.get(*id))
+                                .collect();
+                            if ids
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter_map(|id| context_groups.get(id))
+                                .any(|g| !kept.contains(g))
+                            {
+                                site.record["coverageReason"] =
+                                    json!("Preserved RSpec context hooks");
+                                continue;
+                            }
                         }
                         site.line_candidates = Some(site.record["coveredBy"].take().into());
                     } else if eligible.is_empty() {

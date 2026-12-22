@@ -26,11 +26,22 @@ module RubyMutationTesting
       end
     end
 
+    def self.baseline_metadata(request)
+      return {} unless request["baseline_discovery"]
+
+      require_relative "rspec_baseline"
+      { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")) }
+    end
+
     def initialize(runner, track_hooks: false)
       @runner = runner
       @singleton_groups = {} if track_hooks
       RSpec.configuration.singleton_class.prepend(SuiteExit)
       @root = "#{Dir.pwd}/"
+    end
+
+    def self.excluded?(example, id, ids, tags)
+      ids.include?(id) || tags.any? { example.metadata[it] }
     end
 
     # RSpec resolves run_all_when_everything_filtered in announce_filters.
@@ -45,7 +56,7 @@ module RubyMutationTesting
         id = "rspec:#{example.id.delete_prefix("./")}"
         next true if only && !only.include?(id)
 
-        @excluded[id] = example if ids.include?(id) || tags.any? { example.metadata[it] }
+        @excluded[id] = example if RSpecAdapter.excluded?(example, id, ids, tags)
       end
     end
 
@@ -163,10 +174,13 @@ module RubyMutationTesting
     end
 
     def example_finished(notification)
-      example = notification.example
+      RSpecAdapter.record(@runner, notification.example)
+    end
+
+    def self.record(runner, example)
       result = example.execution_result
       status = result.status == :pending ? "skipped" : result.status.to_s
-      @runner.record(
+      runner.record(
         example.metadata.values_at(:file_path, :line_number), result.run_time,
         id: "rspec:#{example.id.delete_prefix("./")}", name: example.full_description,
         status:, message: result.exception&.message || result.pending_message,

@@ -161,7 +161,7 @@ async fn narrow(
     ))
 }
 
-fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
+pub(crate) fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
     ensure!(response.timeout.is_none(), "Original tests timed out");
     if let Some(e) = response.diagnostic.or(response.error) {
         bail!("Original suite failed: {e}")
@@ -395,8 +395,27 @@ async fn baseline(
         None => None,
     };
     let reused = shared.is_some();
-    let (mut tests, mut elapsed, saved_startup) = if let Some(original) = shared {
-        (original.tests, original.elapsed, Some(original.startup))
+    let verify_startup = shared.as_ref().is_some_and(|s| s.verify_startup);
+    let evidence = if let Some(original) = shared {
+        Some((original.tests, original.elapsed, original.startup))
+    } else if let Some(path) = &o.ci_baseline {
+        match crate::baseline::ci::load(o, project, &mut worker, &request, path).await {
+            Ok(evidence) => {
+                crate::baseline::log(o, "reuse=ci")?;
+                Some(evidence)
+            }
+            Err(reason) => {
+                crate::baseline::log(o, &format!("reuse=local reason={reason}"))?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let exported = evidence.is_some();
+    let (mut tests, mut elapsed, saved_startup) = if let Some((tests, elapsed, startup)) = evidence
+    {
+        (tests, elapsed, Some(startup))
     } else {
         let start = Instant::now();
         let tests = original(
@@ -451,7 +470,7 @@ async fn baseline(
         Startup::default()
     };
     if let Some(path) = &o.prepare_baseline {
-        crate::baseline::save(o, path, &request, &tests, elapsed, &startup)?;
+        crate::baseline::save(o, path, &request, &tests, elapsed, &startup, exported)?;
         return Ok(Baseline {
             tests,
             ..Baseline::default()
@@ -463,6 +482,9 @@ async fn baseline(
         imported
     };
 
+    // External workers may have loaded a different first group or run suite
+    // hooks with different filters. Keep the untouched selection for fallback.
+    let initial_sites = verify_startup.then(|| project.sites.clone());
     // Keep all identities for validation, including shared example locations.
     let inactive: HashSet<_> = tests
         .iter()
@@ -685,6 +707,16 @@ async fn baseline(
         }
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
         let boot = Startup::load(branch_dir.path())?;
+        if let Some(sites) = initial_sites
+            && sites.iter().filter(|site| site.pending()).any(|site| {
+                (site.line..=site.end_line)
+                    .any(|line| startup.reached(&site.path, line) != boot.reached(&site.path, line))
+            })
+        {
+            crate::baseline::log(o, "reuse=local reason=startup")?;
+            project.sites = sites;
+            return Box::pin(baseline(o, project, None, None)).await;
+        }
         let site_count = project.sites.len();
         for (i, id, line, col) in markers.iter().flat_map(|(id, line, col)| {
             string_groups

@@ -5056,3 +5056,343 @@ end
     assert!(cases[0].get("coveredBy").is_none());
     Ok(())
 }
+
+#[test]
+fn rspec_workers_supply_only_the_original_baseline() -> Result<()> {
+    let dir = project(
+        "def boot(v)\n  v + 1 if v.positive?\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\n",
+        "spec/one_spec.rb",
+        r#"require_relative "setup"
+RSpec.describe "one" do
+  include_examples "fees"
+  it("slow", :slow) { expect(prices(1)).to eq([2, 3, 4]) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/two_spec.rb"),
+        r#"require_relative "setup"
+RSpec.describe "two" do
+  it("adds fees") { expect(prices(2)).to eq([3, 4, 5]) }
+  it("pending") { skip }
+end
+"#,
+    )?;
+    fs::write(
+        root.join("spec/setup.rb"),
+        r#"require "age"
+boot(1) unless File.exist?(ENV.fetch("PASSES") + ".boot")
+RSpec.configure do |config|
+  config.before(:suite) do
+    if ENV["RMT_WORKER"] == "0"
+      original = File.binread("lib/age.rb") == File.binread(ENV.fetch("ORIGINAL_SOURCE"))
+      File.open(ENV.fetch("PASSES"), "a") { |f| f.puts(original ? "original" : "instrumented") }
+    end
+  end
+end
+RSpec.shared_examples "fees" do
+  it("adds fees") do
+    skip if File.exist?(ENV.fetch("PASSES") + ".skip")
+    expect(prices(3)).to eq([4, 5, 6])
+  end
+end
+"#,
+    )?;
+    init_project(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    fs::create_dir(root.join(".bundle"))?;
+    fs::write(root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n")?;
+    let configure = |mut cmd: Command, attempt: &str| {
+        cmd.env_remove("GITHUB_RUN_ID")
+            .env_remove("GITHUB_RUN_ATTEMPT")
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", attempt)
+            .env("PASSES", passes.path())
+            .env("ORIGINAL_SOURCE", root.join(SOURCE));
+        cmd
+    };
+    let ruby = |args: &[&str]| -> Result<()> {
+        let output = configure(command(root, "ruby")?, "1")
+            .args(["-Ilib", "-I", concat!(env!("CARGO_MANIFEST_DIR"), "/lib")])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success()
+                && !String::from_utf8_lossy(&output.stderr).contains("Skipping RSpec baseline"),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    for (name, file) in [
+        ("spec-1", "spec/one_spec.rb"),
+        ("spec-2", "spec/two_spec.rb"),
+    ] {
+        ruby(&[
+            "-rrspec/core",
+            "-e",
+            r#"require "simplecov"
+name = ARGV.shift
+SimpleCov.start do
+  command_name name
+  coverage_dir "coverage/#{name}"
+  merging true
+  parallel_tests false
+  track_tests
+  enable_coverage :branch
+  formats :json
+end
+require "ruby_mutation_testing/rspec_baseline"
+RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
+exit RSpec::Core::Runner.run(ARGV)"#,
+            name,
+            file,
+        ])?;
+    }
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+paths = %w[spec-1 spec-2].map { |name| "coverage/#{name}/.resultset.json" }
+RubyMutationTesting::RSpecBaseline.collate(paths, expected: %w[spec-1 spec-2]) do
+  coverage_dir "coverage"
+  track_tests
+  enable_coverage :branch
+  formats :json
+end"#,
+    ])?;
+    let baseline = "reports/original.json";
+    let evidence = "coverage/rspec-baseline.json";
+    let invoke =
+        |args: &[&str], attempt: &str, tag: &str, expected: i32, reuse: &str| -> Result<()> {
+            if args[0] == "--prepare-baseline" && root.join(baseline).exists() {
+                fs::remove_file(root.join(baseline))?;
+            }
+            let output = configure(cli(root)?, attempt)
+                .args([
+                    "run",
+                    "--coverage-file",
+                    "coverage/coverage.json",
+                    "--coverage-manifest",
+                    "coverage/coverage-manifest.json",
+                    "--exclude-tag",
+                    tag,
+                    "--exclude",
+                    "MethodBody,ArrayDeclaration",
+                    "--static",
+                    "ignore",
+                    "--reporters",
+                    "progress-compact,json",
+                    "--concurrency",
+                    "1",
+                    "--shard",
+                    "1/1",
+                ])
+                .args(args)
+                .output()?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                output.status.code() == Some(expected) && log.contains(reuse),
+                "{args:?} {log}"
+            );
+            Ok(())
+        };
+    let prepare = ["--prepare-baseline", baseline, "--ci-baseline", evidence];
+    let consume = ["--baseline-file", baseline];
+    let read =
+        |file: &str| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(root.join(file))?)?) };
+    let outcomes = || -> Result<Vec<Value>> {
+        let report = read(REPORT)?;
+        let edits = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("missing mutations")?;
+        assert!(
+            edits
+                .iter()
+                .any(|m| m["static"] == true && m["status"] == "Ignored")
+        );
+        assert!(edits.iter().any(|m| m["status"] == "Killed"));
+        Ok(edits
+            .iter()
+            .map(|m| serde_json::json!([m["id"], m["status"], m["static"]]))
+            .collect())
+    };
+    invoke(&prepare, "1", "slow", 0, "reuse=ci")?;
+    assert_eq!(fs::read_to_string(passes.path())?, "");
+    let ci = read(baseline)?;
+    let tests = ci["original"]["tests"]
+        .as_array()
+        .context("missing timings")?;
+    let worker_data: Value = serde_json::from_str(read(evidence)?["payload"].as_str().unwrap())?;
+    let branch = &worker_data["workers"][0]["startup"]["branches"][SOURCE][0];
+    assert_eq!(branch["line"], 2);
+    assert_eq!(branch["hits"], 1);
+    let recorded = worker_data["workers"]
+        .as_array()
+        .context("missing workers")?
+        .iter()
+        .flat_map(|w| w["tests"].as_array().unwrap())
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap(),
+                t["duration_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let elapsed = &ci["original"]["elapsed"];
+    let ms =
+        elapsed["secs"].as_u64().unwrap() * 1000 + elapsed["nanos"].as_u64().unwrap() / 1_000_000;
+    let worker_ms = worker_data["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["elapsed_ms"].as_u64().unwrap())
+        .sum::<u64>();
+    assert!(ms >= worker_ms);
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(tests.len(), recorded.len());
+    for test in tests {
+        assert_eq!(test["duration_ms"], recorded[test["id"].as_str().unwrap()]);
+    }
+    invoke(&consume, "1", "slow", 0, "reuse=shared")?;
+    assert_eq!(fs::read_to_string(passes.path())?, "instrumented\n");
+    let imported = outcomes()?;
+    let changed = passes.path().with_added_extension("boot");
+    fs::write(&changed, "")?;
+    invoke(&consume, "1", "slow", 0, "reuse=local reason=startup")?;
+    fs::remove_file(changed)?;
+    let skip = passes.path().with_added_extension("skip");
+    fs::write(&skip, "")?;
+    invoke(
+        &consume,
+        "1",
+        "slow",
+        2,
+        "Instrumented baseline ran different tests",
+    )?;
+    fs::remove_file(skip)?;
+    fs::write(passes.path(), "")?;
+    invoke(&prepare[..2], "1", "slow", 0, "")?;
+    assert_eq!(fs::read_to_string(passes.path())?, "original\n");
+    let startup = |saved: &Value| -> Result<std::collections::BTreeSet<u64>> {
+        saved["original"]["startup"]["lines"][SOURCE]
+            .as_array()
+            .context("missing startup lines")?
+            .iter()
+            .map(|line| line.as_u64().context("invalid startup line"))
+            .collect()
+    };
+    let boot = startup(&ci)?;
+    assert!(boot.contains(&2));
+    assert_eq!(boot, startup(&read(baseline)?)?);
+    invoke(&consume, "1", "slow", 0, "reuse=shared")?;
+    assert_eq!(imported, outcomes()?);
+    invoke(&prepare, "2", "slow", 0, "reuse=local")?;
+    invoke(&prepare, "1", "other", 0, "reuse=local reason=exclusions")?;
+    for fault in [
+        "missing totals",
+        "wrong column",
+        "zero hits",
+        "excess hits",
+        "workers",
+        "files",
+        "startup",
+        "runtime",
+        "selection",
+        "artifacts",
+    ] {
+        use sha2::{Digest, Sha256};
+        let mut altered = worker_data.clone();
+        let reason = match fault {
+            "missing totals" | "wrong column" | "zero hits" | "excess hits" => "branches",
+            other => other,
+        };
+        let producer = &mut altered["workers"][0];
+        match fault {
+            "missing totals" => producer["branches"] = serde_json::json!({}),
+            "wrong column" => producer["branches"][SOURCE][0]["column"] = 999.into(),
+            "zero hits" => producer["startup"]["branches"][SOURCE][0]["hits"] = 0.into(),
+            "excess hits" => producer["startup"]["branches"][SOURCE][0]["hits"] = 2.into(),
+            "workers" => {
+                altered["workers"].as_array_mut().unwrap().pop();
+            }
+            "files" => altered["workers"][0]["files"] = serde_json::json!([]),
+            "startup" => altered["workers"][1]["startup"]["lines"][SOURCE] = serde_json::json!([]),
+            "runtime" => altered["workers"][0]["runtime"] = "incompatible".into(),
+            "selection" => altered["workers"][0]["tests"][0]["id"] = "rspec:missing".into(),
+            _ => altered["coverage_sha256"] = "different".into(),
+        }
+        let payload = altered.to_string();
+        let sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        fs::write(
+            root.join(evidence),
+            serde_json::json!({"payload":payload,"sha256":sha256}).to_string(),
+        )?;
+        invoke(
+            &prepare,
+            "1",
+            "slow",
+            0,
+            &format!("reuse=local reason={reason}"),
+        )?;
+    }
+    fs::write(root.join(evidence), "{}")?;
+    invoke(&prepare, "1", "slow", 0, "reuse=local")?;
+    fs::remove_file(root.join(evidence))?;
+    invoke(&prepare, "1", "slow", 0, "reuse=local")?;
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+dir = "coverage/spec-1"
+files = %w[.resultset.json rspec-baseline.json].map { |file| File.join(dir, file) }
+before = files.map { |file| File.binread(file) }
+begin
+  RubyMutationTesting::RSpecBaseline.collate([files.first], expected: ["spec-1"]) { coverage_dir dir }
+  abort "accepted a worker output directory"
+rescue ArgumentError => error
+  raise unless error.message.include?("separate collation directory")
+end
+abort "changed worker evidence" unless before == files.map { |file| File.binread(file) }
+"#,
+    ])?;
+    fs::remove_file(root.join("coverage/spec-2/rspec-worker.json"))?;
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+names = %w[spec-1 spec-2]
+begin
+  RubyMutationTesting::RSpecBaseline.collate(names.map { |name| "coverage/#{name}/.resultset.json" }, expected: names) do
+    coverage_dir "coverage/retry"
+    track_tests
+    enable_coverage :branch
+    formats :json
+  end
+  abort "missing receipt was accepted"
+rescue ArgumentError => error
+  raise unless error.message.include?("receipt")
+end
+"#,
+    ])?;
+    assert!(!root.join("coverage/retry/coverage-manifest.json").exists());
+    fs::write(root.join("spec/untracked_helper.rb"), "")?;
+    ruby(&[
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+begin
+  RubyMutationTesting::RSpecBaseline.identity
+  abort "accepted untracked source"
+rescue RuntimeError => error
+  raise unless error.message.include?("clean HEAD")
+end
+"#,
+    ])?;
+    Ok(())
+}

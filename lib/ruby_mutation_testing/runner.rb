@@ -61,13 +61,21 @@ module RubyMutationTesting
   # SimpleCov JSON omits the byte columns needed to distinguish inline branches.
   class BranchFormatter
     def format(result)
+      File.write(File.join(SimpleCov.coverage_path, "branches.json"), JSON.generate(branches(result)))
+    end
+
+    def branches(result)
       files = {}
       project_files(result.original_result) { |path, counts| files[path] = conditions(counts) }
-      File.write(File.join(SimpleCov.coverage_path, "branches.json"), JSON.generate(files))
+      files
     end
 
     # Peek at SimpleCov's live counters without stopping or clearing them.
     def startup
+      File.write(File.join(SimpleCov.coverage_path, "startup.json"), JSON.generate(snapshot))
+    end
+
+    def snapshot
       lines = {}
       branches = {}
       project_files(Coverage.peek_result) do |path, counts|
@@ -76,7 +84,7 @@ module RubyMutationTesting
         entered = conditions(counts).select { it[:hits].positive? }
         branches[path] = entered unless entered.empty?
       end
-      File.write(File.join(SimpleCov.coverage_path, "startup.json"), JSON.generate(lines:, branches:))
+      { lines:, branches: }
     end
 
     private
@@ -298,6 +306,8 @@ module RubyMutationTesting
   class Runner
     include Preloader
 
+    attr_reader :results
+
     def initialize(request)
       @request = request
       $stdout.sync = true if request["runner_log"]
@@ -359,7 +369,7 @@ module RubyMutationTesting
         MinitestAdapter.new(self).run(files, tests, @request["bail"], locations, @request.fetch("exclude_test", []))
       when "rspec"
         run_rspec(files, tests, locations)
-        finish
+        finish(**RSpecAdapter.baseline_metadata(@request))
       end
     end
 
@@ -399,14 +409,14 @@ module RubyMutationTesting
       @results << test.merge(file: path, line:, duration_ms:).compact
     end
 
-    def finish
+    def finish(**extra)
       ids = @attempt&.ids || @results.map { |test| test[:id] }
       raise "No tests executed" if ids.empty?
       raise "Duplicate test IDs" if ids.uniq.size != ids.size
 
       check_selection(ids, @request.fetch("tests", []))
       @plugins&.after_run(@request, @results)
-      write
+      write(**extra)
     end
 
     def failed? = @results.any? { |test| test[:status] == "failed" }

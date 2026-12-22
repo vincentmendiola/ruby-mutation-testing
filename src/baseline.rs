@@ -1,5 +1,7 @@
 //! Share just the original pass of a trusted CI run. Each shard still
 //! measures its own disabled switches and verifies the resulting test IDs.
+pub mod ci;
+
 use crate::{
     cache::update,
     options::{Level, Options},
@@ -23,6 +25,8 @@ pub struct Original {
     pub tests: Vec<Test>,
     pub elapsed: Duration,
     pub startup: Startup,
+    #[serde(default)]
+    pub verify_startup: bool,
 }
 
 fn resource(name: &str, template: &str) -> bool {
@@ -195,6 +199,7 @@ pub fn save(
     tests: &[Test],
     elapsed: Duration,
     startup: &Startup,
+    verify_startup: bool,
 ) -> Result<()> {
     let dir = path
         .parent()
@@ -210,7 +215,7 @@ pub fn save(
     }
     let original = json!({"inputs":o.baseline_key.as_ref().context("Missing baseline inputs")?,
         "request":digest(request)?, "environment":o.baseline_environment, "shards":o.baseline_shards, "tests":tests,
-        "elapsed":elapsed, "startup":startup});
+        "elapsed":elapsed, "startup":startup,"verify_startup":verify_startup});
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
         &mut file,
@@ -277,15 +282,20 @@ impl Original {
         } else {
             (true, "reuse=shared")
         };
-        if o.compact.is_some() {
-            crate::stderr_line(format!(
-                "shard {} phase=baseline {status}",
-                o.shard.as_deref().unwrap_or("1/1")
-            ))?;
-        } else {
-            o.log(Level::Info, &format!("Original baseline {status}"))?;
-        }
+        log(o, status)?;
         Ok(reuse.then_some(self))
+    }
+}
+
+pub fn log(o: &Options, status: &str) -> Result<()> {
+    if o.compact.is_some() {
+        crate::stderr_line(format!(
+            "shard {} phase=baseline {status}",
+            o.shard.as_deref().unwrap_or("1/1")
+        ))?;
+        Ok(())
+    } else {
+        o.log(Level::Info, &format!("Original baseline {status}"))
     }
 }
 

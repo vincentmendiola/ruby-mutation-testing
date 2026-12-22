@@ -103,6 +103,9 @@ pub struct Options {
     pub coverage_file: Option<PathBuf>,
     #[arg(long)]
     pub coverage_manifest: Option<PathBuf>,
+    /// Use verified RSpec CI evidence during preparation, or run locally on mismatch
+    #[arg(long, value_name="FILE", requires_all=["prepare_baseline","coverage_manifest"])]
+    pub ci_baseline: Option<PathBuf>,
     /// Run the original selection once and save evidence for sibling shards
     #[arg(long, value_name="FILE", requires="coverage_file", conflicts_with_all=["baseline_file","ids_file","dry_run_only","in_place"])]
     pub prepare_baseline: Option<PathBuf>,

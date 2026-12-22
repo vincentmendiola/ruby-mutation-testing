@@ -38,6 +38,57 @@ Supply `--coverage-manifest manifest.json` for merged reports. Derive `expected`
 
 Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists multiple command names. Always pass it for sharded jobs, including when a missing shard could leave only one command in the report. A single remaining command is indistinguishable from a single-job run.
 
+## Skip the original RSpec replay
+
+A successful RSpec job can supply the original examples for `--prepare-baseline`. This is opt-in. Ordinary SimpleCov and JUnit files lack the startup counters. Use a clean checkout, equivalent fixtures, independent examples and the same run ID and attempt throughout, as described below. Set `RMT_BASELINE_CONFIG` to the same fingerprint of any additional application settings that affect behavior. Change it whenever those settings change.
+
+Load this before application code in the test job only. Give each worker a unique SimpleCov command name and a new empty directory. The exporter observes the normal suite, including slow examples. Pass the same exclusions you will give the mutation command.
+
+```ruby
+require "rspec/core"
+require "simplecov"
+name = ENV.fetch("SPEC_WORKER")
+SimpleCov.start do
+  command_name name
+  coverage_dir "coverage/#{name}"
+  merging true
+  parallel_tests false
+  track_tests
+  enable_coverage :branch
+  formats :json
+  # Add cover_views for Rails.
+end
+require "ruby_mutation_testing/rspec_baseline"
+RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
+```
+
+Collect each worker's `.resultset.json`, `rspec-worker.json` receipt and `rspec-baseline.json` together. Include hidden files when uploading. Only collect successful jobs for this exact commit and attempt. Use a separate output directory from every worker. In a fresh process, pass every resultset and the expected command names from your CI matrix. For a single job use a one-element list.
+
+```ruby
+require "simplecov"
+require "ruby_mutation_testing/rspec_baseline"
+expected = %w[spec-1 spec-2]
+paths = expected.map { |name| "coverage/#{name}/.resultset.json" }
+RubyMutationTesting::RSpecBaseline.collate(paths, expected:) do
+  coverage_dir "coverage"
+  track_tests
+  enable_coverage :branch
+  formats :json
+end
+```
+
+Transfer the three output files under `coverage/` to the preparation job.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-tag slow \
+  --coverage-file coverage/coverage.json --coverage-manifest coverage/coverage-manifest.json \
+  --ci-baseline coverage/rspec-baseline.json --prepare-baseline reports/original.json
+```
+
+The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. Preparation checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate includes each worker’s setup and group hooks. This can overestimate a shared boot.
+
+`reuse=ci` skips the original execution. A narrowed selection, custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. They still run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
+
 ## Share the original baseline across mutation shards
 
 If multiple shards run the same original tests, prepare that pass once on the unmodified checkout. Use the same runner, source and test selection, exclusions, settings, Ruby environment and imported per-test coverage in every job. In GitHub Actions the CLI uses `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. Elsewhere, export a unique `RMT_RUN_ID` and `RMT_RUN_ATTEMPT` for the pipeline and change the attempt on every retry.

@@ -4732,3 +4732,57 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn heredoc_body_uses_verified_opener_visits() -> Result<()> {
+    let dir = project(
+        "def label\n  result = <<~TEXT.strip\n    abc\n    def\n  TEXT\n  result\nend\n",
+        "spec/label_spec.rb",
+        r#"require "age"
+RSpec.describe "label" do
+  it("reads") { label }
+  it("unrelated") { expect(1).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let cases = mutants(root, &["--coverage-file", "coverage/coverage.json"])?;
+    let body = cases
+        .iter()
+        .find(|m| m["mutatorName"] == "StringLiteral")
+        .context("body")?;
+    assert_eq!(body["location"]["start"]["line"], 3);
+    assert_eq!(body["status"], "Survived");
+    assert_eq!(body["testsCompleted"], 1, "{body}");
+    assert_eq!(
+        body["coveredBy"],
+        serde_json::json!(["rspec:spec/label_spec.rb[1:1]"])
+    );
+    let path = root.join("spec/label_spec.rb");
+    let spec = fs::read_to_string(&path)?;
+    fs::write(
+        &path,
+        spec.replace("{ label }", r#"{ expect(label).to eq("abc\ndef") }"#),
+    )?;
+    let args = ["--mutate", "lib/age.rb:3,!lib/age.rb:2", "--static", "run"];
+    let cases = mutants(root, &args)?;
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0]["status"], "Killed");
+    fs::write(
+        &path,
+        spec.replace("  it(\"reads", "  before(:all) { label }\n  it(\"reads"),
+    )?;
+    let cases = mutants(root, &args)?;
+    assert_eq!(cases[0]["testsCompleted"], 2);
+    assert!(cases[0].get("coveredBy").is_none());
+    fs::write(path, spec)?;
+    let file = root.join(SOURCE);
+    fs::write(&file, format!("{}label\n", fs::read_to_string(&file)?))?;
+    let cases = mutants(root, &args)?;
+    assert_eq!(cases[0]["static"], true, "{cases:?}");
+    assert_eq!(cases[0]["testsCompleted"], 2);
+    assert!(cases[0].get("coveredBy").is_none());
+    Ok(())
+}

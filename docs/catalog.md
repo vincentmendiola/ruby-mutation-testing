@@ -29,7 +29,7 @@ The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2
 | ObjectLiteral | Clear or populate explicit hashes, without rewriting keyword argument syntax. |
 | OptionalChaining | Replace Ruby safe navigation with ordinary dispatch. |
 | Regex | Change anchors, character classes, escape classes, quantifiers and flags in regex literals. Also inspect literal patterns in `Regexp.new` and `Regexp.compile`. |
-| StringLiteral | Clear strings, interpolation and heredocs or populate empty quoted strings. Skip dependency paths and ordinary string hash keys. |
+| StringLiteral | Clear strings, interpolation and heredocs or populate empty quoted strings. For plain heredocs in standalone method statements, move the terminator up and keep blank lines after it so later source locations stay unchanged. Skip dependency paths and ordinary string hash keys. |
 | UnaryOperator | Swap signs and remove negation or bitwise complement. |
 | UpdateOperator | Swap `+= 1` and `-= 1`. Ruby has no postfix increment or decrement. |
 

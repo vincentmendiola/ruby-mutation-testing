@@ -308,7 +308,7 @@ fn costs(
     Ok(estimates)
 }
 
-// One baseline-only wrapper for all counterless parts of a continued string.
+// One baseline-only wrapper for all counterless parts of a string.
 // Keep the string itself (and its line numbers) intact. Ruby evaluates array
 // elements left to right, so an exception or nonlocal exit skips the second hit.
 fn probe_strings(
@@ -728,7 +728,7 @@ async fn baseline(
             }
             if string_groups.contains_key(&id) && probes.get(&id) != probes.get(&(site_count + id))
             {
-                site.record["coverageReason"] = json!("Continued string did not finish evaluating");
+                site.record["coverageReason"] = json!("String did not finish evaluating");
                 needs_probe.remove(&i);
                 continue;
             }

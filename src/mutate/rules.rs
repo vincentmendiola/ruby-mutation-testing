@@ -43,6 +43,11 @@ impl Catalog<'_, '_> {
         {
             self.bindings.insert(loc.start() as usize);
         }
+        if matches!(n, StringNode { .. } | InterpolatedStringNode { .. })
+            && self.clear_heredoc(n).is_some()
+        {
+            return;
+        }
         let parent = self.parents.last();
         match n {
             TrueNode { .. } => self.edit(loc, "false", "BooleanLiteral"),
@@ -339,6 +344,73 @@ impl Catalog<'_, '_> {
                 replacement,
             ));
         }
+    }
+
+    fn clear_heredoc(&mut self, node: &Node) -> Option<()> {
+        use Node::*;
+        if self.path.ends_with(".erb") || !node.location().as_slice().starts_with(b"<<") {
+            return None;
+        }
+        // Only direct method statements, optionally assigned or used as a
+        // receiver. Arguments, concatenation and conditional contexts stay fresh.
+        let mut outer = node.location();
+        let mut parents = self.parents.iter().rev().peekable();
+        while let Some(call) = parents.peek().and_then(|p| p.as_call_node()) {
+            if call.arguments().is_some()
+                || call.block().is_some()
+                || call.receiver()?.location().start() != node.location().start()
+            {
+                return None;
+            }
+            outer = call.location();
+            parents.next();
+        }
+        parents.next_if(|p| matches!(p, LocalVariableWriteNode { .. }));
+        if !matches!(parents.next(), Some(StatementsNode { .. }))
+            || !matches!(parents.next(), Some(DefNode { .. }))
+        {
+            return None;
+        }
+        // Prism also represents dedented literal lines as separate parts.
+        let (first, close) = if let Some(s) = node.as_string_node() {
+            (s.content_loc().start(), s.closing_loc()?)
+        } else {
+            let s = node.as_interpolated_string_node()?;
+            if !s.parts().iter().all(|p| p.as_string_node().is_some()) {
+                return None;
+            }
+            (
+                s.parts().iter().next()?.location().start(),
+                s.closing_loc()?,
+            )
+        };
+        let first = first as usize;
+        // Extra statements or a call continuing below the terminator may
+        // consume the blank lines. Require a standalone opening line.
+        let tail = self.code.get(outer.end() as usize..first)?;
+        if tail.matches('\n').count() != 1 || !tail.trim().is_empty() {
+            return None;
+        }
+        let end = close.start() as usize;
+        // Move the terminator up, then leave blank lines outside the string.
+        // A test can observe later source locations without calling this method.
+        let body = self.code.get(first..end)?;
+        if !body.ends_with('\n') {
+            return None;
+        }
+        let marker = text(&close).trim_end_matches(['\r', '\n']);
+        if marker.is_empty() {
+            return None;
+        }
+        let mut replacement = marker.to_owned();
+        for line in body.split_inclusive('\n') {
+            replacement.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+        }
+        let index = self.edits.len();
+        self.replace(first, end + marker.len(), &replacement, "StringLiteral");
+        let loc = node.location();
+        self.edits.get_mut(index)?.heredoc_opener = Some(loc.start() as usize..loc.end() as usize);
+        Some(())
     }
 
     fn assignment(&mut self, n: &Node) {

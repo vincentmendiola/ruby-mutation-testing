@@ -52,6 +52,16 @@ pub(super) fn switch_source(
         ..Sites::default()
     };
     for &(id, m) in mutations {
+        if !m.static_site
+            && let Some(opener) = &m.heredoc_opener
+        {
+            sites.fragments.push(StringProbe {
+                start: opener.start,
+                end: opener.end,
+                ids: vec![id],
+            });
+            continue;
+        }
         if m.static_site || m.replacement.contains('\n') || m.replacement == ";" {
             continue;
         }

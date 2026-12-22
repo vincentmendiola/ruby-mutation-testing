@@ -23,6 +23,19 @@ pub struct Partition {
     selection: String,
 }
 
+impl Partition {
+    fn commitment(&self, selection: &BTreeMap<String, String>, config: &Value) -> Result<String> {
+        digest((
+            selection,
+            config,
+            self.total,
+            &self.commit,
+            &self.run,
+            &self.inputs,
+        ))
+    }
+}
+
 fn owner(id: &str, total: u32) -> Result<u32> {
     ensure!(
         id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -181,15 +194,16 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
     );
     p.sites = selected;
     let (inputs, commit, run) = inputs(o, p)?;
-    let config = crate::document(o, &[], &[]);
-    o.partition = Some(Partition {
+    let mut partition = Partition {
         number,
         total,
-        selection: digest((&selection, &config["config"], &commit, &run, &inputs))?,
+        selection: String::new(),
         inputs,
         commit,
         run,
-    });
+    };
+    partition.selection = partition.commitment(&selection, &crate::report_config(o))?;
+    o.partition = Some(partition);
     o.threshold = None;
     o.reporters.retain(|r| r != "dashboard");
     if !o.reporter("json") {
@@ -302,13 +316,7 @@ impl Suite {
             "Incomplete shard set"
         );
         ensure!(
-            digest((
-                &self.selection,
-                &self.config,
-                &meta.commit,
-                &meta.run,
-                &meta.inputs
-            ))? == meta.selection,
+            meta.commitment(&self.selection, &self.config)? == meta.selection,
             "Incomplete or inconsistent mutation selection"
         );
         for file in self.files.values() {
@@ -492,4 +500,34 @@ pub fn merge(o: &Options, both: bool) -> Result<bool> {
             .push(test);
     }
     report::finish(o, &merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_verdict_requires_every_applicable_suite_to_pass() -> Result<()> {
+        for (left, right, verdict) in [
+            ("NoCoverage", "Ignored", "NoCoverage"),
+            ("NoCoverage", "NoCoverage", "NoCoverage"),
+            ("Survived", "Survived", "Survived"),
+            ("Survived", "NoCoverage", "Survived"),
+            ("Survived", "CompileError", "CompileError"),
+            ("Survived", "Timeout", "Timeout"),
+            ("Timeout", "Killed", "Killed"),
+            ("Killed", "Killed", "Killed"),
+        ] {
+            for (a, b) in [(left, right), (right, left)] {
+                let mut first = json!({"status":a});
+                combine_result(&mut first, json!({"status":b}))?;
+                assert_eq!(first["status"], verdict, "{a} and {b}");
+            }
+        }
+        let mut result = json!({"status":"Killed", "coveredBy":["a"], "killedBy":["a"]});
+        combine_result(&mut result, json!({"status":"Killed", "killedBy":["b"]}))?;
+        assert_eq!(result["killedBy"], json!(["a", "b"]));
+        assert!(result.get("coveredBy").is_none());
+        Ok(())
+    }
 }

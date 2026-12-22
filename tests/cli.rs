@@ -3425,12 +3425,38 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
         )?;
     }
     init_project(root)?;
-    let shard = |runner, extra, output| {
+    let shard = |runner, extra, output| -> Result<_> {
+        let coverage = if runner == "rspec" {
+            write_rspec_coverage(root)?;
+            "coverage/coverage.json"
+        } else {
+            let result = command(root, "ruby")?.args([
+                "-Ilib", "-rminitest/autorun", "-rsimplecov", "-e",
+                "SimpleCov.start { coverage_dir 'coverage/mini'; track_tests; formats :json; merging false }; require_relative 'test/age_test'"
+            ]).output()?;
+            ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            "coverage/mini/coverage.json"
+        };
         run(
             root,
             &[
-                "run", "--runner", runner, "--shard", "1/1", "--mutate", SOURCE, "--mutate", extra,
-                "--output", output,
+                "run",
+                "--runner",
+                runner,
+                "--shard",
+                "1/1",
+                "--mutate",
+                SOURCE,
+                "--mutate",
+                extra,
+                "--coverage-file",
+                coverage,
+                "--output",
+                output,
             ],
         )
     };
@@ -3444,12 +3470,24 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
         assert_eq!(part["files"].as_object().unwrap().len(), 2);
     }
     rejects(root, &["merge", mini, spec], "")?;
-    rejects(root, &["combine", mini], "")?;
+    rejects(root, &["combine", mini], "requires both")?;
+    rejects(root, &["combine", spec, mini, spec], "Duplicate")?;
     let combine = ["combine", mini, spec, "--reporters", "json,clear-text"];
     let output = run(root, &combine)?;
+    assert_eq!(
+        cli(root)?
+            .args(combine)
+            .args(["--threshold", "67"])
+            .output()?
+            .status
+            .code(),
+        Some(1)
+    );
     assert!(String::from_utf8(output.stdout)?.contains("Mutation score 66.67% · 3 mutants"));
     let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert_eq!(report["config"]["runners"]["rspec"]["runner"], "rspec");
     let shared = &report["files"][SOURCE]["mutants"][0];
+    assert_eq!(shared["testsCompleted"], 2);
     assert_eq!(shared["status"], "Killed");
     assert_eq!(
         report["files"]["lib/mini.rb"]["mutants"][0]["status"],
@@ -3472,5 +3510,5 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
         &["commit", "--allow-empty", "-qm", "test: change only HEAD"],
     )?;
     shard("rspec", "lib/extra.rb", "reports/spec")?;
-    rejects(root, &combine, "")
+    rejects(root, &combine, "same Git commit")
 }

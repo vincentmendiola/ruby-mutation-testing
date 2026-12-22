@@ -53,6 +53,25 @@ Merge checks the commit (when present), Ruby and test inputs, selection, runtime
 
 The combined score counts individual mutations across all jobs. A score below the configured minimum exits 1. Incomplete, incompatible, overlapping, pending or failed inputs exit 2.
 
+## Combine RSpec and Minitest
+
+Run each suite with its own tests, exclusions and [SimpleCov artifact](coverage.md). Use `--shard 1/1` for a single job so it records the full selection and defers the score gate. You can also split either suite across jobs as above. Give every job its own output directory.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --tests 'spec/**/*_spec.rb' \
+  --mutate app/cart.rb --mutate app/shared.rb --static ignore --shard 1/1 \
+  --coverage-file coverage/rspec/coverage.json --output reports/rspec
+bundle exec ruby-mutation-testing run --runner minitest --tests 'test/**/*_test.rb' \
+  --mutate app/log_filter.rb --mutate app/shared.rb --static ignore --shard 1/1 \
+  --coverage-file coverage/minitest/coverage.json --output reports/minitest
+bundle exec ruby-mutation-testing combine reports/rspec/mutation.json reports/minitest/mutation.json \
+  --reporters clear-text,json,html --output reports/combined --threshold 80
+```
+
+Pass all original shard reports directly to `combine`. Each suite must be complete and pass the same checks as `merge`, which still requires a single runner. Use the same Git commit, Ruby and Rails versions, CI run and attempt for both suites. For changed files use the same `--pr` and `--diff-scope` on both runs. The resolved merge base must match. The two runners can use different shard counts and select disjoint or overlapping files.
+
+The score covers the union of mutation IDs. A kill by either suite wins, followed by a timeout, a compile error, survival, no coverage and finally ignored. Only a test that ran can establish survival. Ignored or uncovered suites supply no verdict against a passing suite. The report combines test IDs and sums completed tests and their duration. It omits `coveredBy` when an applicable suite lacked measured coverage. Use the original reports to inspect individual attempts.
+
 ## Reading the HTML report
 
 Open the file in a browser. Select a file in the score table and use Tab to reach individual mutations. Press Enter or Space on a status to see its source link and available test IDs. Follow a source link to highlight the original line or a test link to see the test name and location. Browser Back returns to the mutation. The report omits coverage counts when the runner did not measure them. An explicit count of zero means no tests covered the mutation.

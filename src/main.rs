@@ -24,10 +24,15 @@ fn stderr_line(mut line: String) -> std::io::Result<()> {
     std::io::stderr().write_all(line.as_bytes())
 }
 
+fn report_config(o: &Options) -> Value {
+    json!({"runner":o.runner,"rails":o.rails,"coverage":o.coverage,
+        "ignoredCoverage":o.ignored_coverage,"pr":o.pr,"diffScope":o.diff_scope})
+}
+
 fn document(o: &Options, sites: &[Site], tests: &[Test]) -> Value {
     let mut result = json!({"schemaVersion":"2.0","thresholds":{"high":o.high,"low":o.low},
         "framework":{"name":"ruby-mutation-testing","version":env!("CARGO_PKG_VERSION")},
-        "config":{"runner":o.runner,"rails":o.rails,"coverage":o.coverage,"ignoredCoverage":o.ignored_coverage,"pr":o.pr,"diffScope":o.diff_scope},"files":{},"testFiles":{}});
+        "config":report_config(o),"files":{},"testFiles":{}});
     if let Some(partition) = &o.partition {
         result["config"]["shard"] = json!(partition);
     }

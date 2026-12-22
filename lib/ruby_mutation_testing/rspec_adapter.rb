@@ -27,7 +27,7 @@ module RubyMutationTesting
     end
 
     def self.baseline_metadata(request)
-      return {} unless request["baseline_discovery"]
+      return {} unless request["config_root"]
 
       require_relative "rspec_baseline"
       { baseline_runtime: RSpecBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")) }

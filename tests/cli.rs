@@ -5382,6 +5382,9 @@ end
   return unless ENV["SYNC_DIR"]
   worker = ENV.fetch("RMT_WORKER")
   peer = {"1" => "2", "2" => "1"}.fetch(worker)
+  raise unless ENV["TEST_ENV_NUMBER"] == (worker == "1" ? "" : worker)
+  raise unless ENV["PARALLEL_TEST_GROUPS"] == "2"
+  raise unless ENV["CACHE_NAMESPACE"] == "spec-#{worker}"
   dir = ENV.fetch("SYNC_DIR")
   File.write(File.join(dir, worker), Process.pid, mode: "wx")
   500.times do
@@ -5406,6 +5409,8 @@ end
         let mut prepare = cli(root)?;
         prepare
             .env("SYNC_DIR", sync.path())
+            .env("TEST_ENV_NUMBER", "")
+            .env("CACHE_NAMESPACE", "spec-1")
             .env("RMT_RUN_ID", "123")
             .env("RMT_RUN_ATTEMPT", "1")
             .args([
@@ -5414,6 +5419,14 @@ end
                 baseline,
                 "--baseline-workers",
                 "2",
+                "--shard",
+                "1/2",
+                "--baseline-resource",
+                "TEST_ENV_NUMBER={parallel_tests}",
+                "--baseline-resource",
+                "CACHE_NAMESPACE=spec-{shard}",
+                "--reporters",
+                "progress-compact,json",
                 "--concurrency",
                 "1",
                 "--coverage-file",

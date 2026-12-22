@@ -97,6 +97,7 @@ impl Drop for Group {
 pub struct BaselineProgress {
     pub label: String,
     path: PathBuf,
+    parallel: usize,
     initial: Option<usize>,
     start: std::time::Instant,
 }
@@ -111,11 +112,33 @@ pub fn safe_example(id: &str) -> bool {
 }
 
 impl BaselineProgress {
+    pub fn parallel(path: &Path, workers: usize, selected: usize) -> Self {
+        Self {
+            label: format!("original workers={workers} pass=1/1"),
+            path: path.to_owned(),
+            parallel: workers,
+            initial: Some(selected),
+            start: std::time::Instant::now(),
+        }
+    }
+
     pub fn selected(tests: &[Test]) -> usize {
         tests.iter().filter(|t| t.status != "excluded").count()
     }
 
     pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
+        if self.parallel > 0 {
+            let completed: usize = (1..=self.parallel)
+                .filter_map(|id| {
+                    let bytes = fs::read(self.path.join(id.to_string())).ok()?;
+                    std::str::from_utf8(bytes.split(|b| *b == b' ').next()?)
+                        .ok()?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .sum();
+            return (completed, self.initial.unwrap().to_string(), String::new());
+        }
         // A shorter pwrite can leave a partial UTF-8 character after the newline.
         let bytes = fs::read(&self.path).unwrap_or_default();
         let snapshot = String::from_utf8_lossy(&bytes);
@@ -175,6 +198,7 @@ async fn example_deadline(path: &Path, limit: Option<u64>) -> ExampleProgress {
 
 pub struct Worker {
     options: Options,
+    pub baseline_resources: Vec<(String, String)>,
     root: PathBuf,
     worker: usize,
     scratch: TempDir,
@@ -215,6 +239,7 @@ impl Worker {
         Ok(Self {
             bundle_path,
             options: o.clone(),
+            baseline_resources: Vec::new(),
             root: root.canonicalize()?,
             worker,
             scratch,
@@ -238,6 +263,7 @@ impl Worker {
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.root)
+            .envs(self.baseline_resources.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -439,6 +465,7 @@ impl Worker {
         let files = request["files"].as_array().unwrap().len();
         let progress = BaselineProgress {
             label: format!("{phase} files={files}"),
+            parallel: 0,
             initial: known
                 .map(BaselineProgress::selected)
                 .or_else(|| request["tests"].as_array().map(Vec::len)),

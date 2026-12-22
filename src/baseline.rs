@@ -1,6 +1,7 @@
 //! Share just the original pass of a trusted CI run. Each shard still
 //! measures its own disabled switches and verifies the resulting test IDs.
 pub mod ci;
+pub mod parallel;
 
 use crate::{
     cache::update,
@@ -12,7 +13,13 @@ use ruby_mutation_testing::{Test, coverage::Startup};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, env, fs, io::Write, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    io::Write,
+    path::Path,
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 pub struct Original {
@@ -190,6 +197,72 @@ pub fn environment(resources: &[String], slot: u32, total: Option<u32>) -> Resul
         update(&mut hash, "value", value.as_encoded_bytes());
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+// Use the current runner's filtered identities and order. SimpleCov locations
+// alone cannot distinguish multiple consumers of a shared definition.
+fn selected(discovery: Vec<Test>, mut recorded: HashMap<String, Test>) -> Result<Vec<Test>> {
+    ensure!(discovery.len() == recorded.len(), "selection");
+    let mut tests = Vec::with_capacity(discovery.len());
+    for test in discovery {
+        let saved = recorded.remove(&test.id).context("selection")?;
+        ensure!(
+            saved.file == test.file
+                && saved.line == test.line
+                && saved.name == test.name
+                && (test.status == "excluded") == (saved.status == "excluded"),
+            "selection"
+        );
+        tests.push(saved);
+    }
+    ensure!(tests.iter().any(|t| t.status == "passed"), "outcomes");
+    Ok(tests)
+}
+
+pub type Evidence = (Vec<Test>, Duration, Startup);
+
+fn combine(
+    sources: &HashSet<&str>,
+    discovery: Vec<Test>,
+    passes: impl Iterator<Item = Result<Evidence>>,
+) -> Result<Evidence> {
+    let mut startup: Option<Startup> = None;
+    let mut recorded = HashMap::new();
+    let mut duration = 0u64;
+    for pass in passes {
+        let (tests, elapsed, boot) = pass?;
+        if let Some(first) = &startup {
+            ensure!(
+                sources.iter().all(|path| first.agrees(&boot, path)),
+                "startup"
+            );
+        } else {
+            startup = Some(boot);
+        }
+        let mut examples = 0u64;
+        for test in tests {
+            ensure!(
+                matches!(test.status.as_str(), "passed" | "skipped" | "excluded"),
+                "outcomes"
+            );
+            examples = examples.checked_add(test.duration_ms).context("timings")?;
+            ensure!(
+                recorded.insert(test.id.clone(), test).is_none(),
+                "duplicate"
+            );
+        }
+        // Disjoint files and group hooks contribute to the serial deadline.
+        // The overlap in worker boot costs cannot be separated from those hooks.
+        duration = duration
+            .checked_add(examples.max(elapsed.as_millis() as u64))
+            .context("timings")?;
+    }
+    let elapsed = Duration::from_millis(duration);
+    Ok((
+        selected(discovery, recorded)?,
+        elapsed,
+        startup.context("startup")?,
+    ))
 }
 
 pub fn save(

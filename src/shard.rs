@@ -40,7 +40,7 @@ impl Partition {
 
 // Start the most expensive sites first. Equal loads prefer the lower slot.
 // At most one slot per mutation is needed, even for very large shard counts.
-fn assign(mut costs: Vec<(String, u128)>, total: u32) -> BTreeMap<String, u32> {
+pub(crate) fn assign(mut costs: Vec<(String, u128)>, total: u32) -> BTreeMap<String, u32> {
     costs.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
     let mut slots: BinaryHeap<_> = (1..=total)
         .take(costs.len())

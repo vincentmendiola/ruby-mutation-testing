@@ -64,7 +64,7 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
     Ok(vec!["*".into()])
 }
 
-fn rspec_path(id: &str) -> Option<&str> {
+pub(crate) fn rspec_path(id: &str) -> Option<&str> {
     let (path, scope) = id.strip_prefix("rspec:")?.rsplit_once('[')?;
     scope.ends_with(']').then_some(path)
 }
@@ -184,7 +184,10 @@ pub(crate) fn original(response: Response, allow_skips: bool) -> Result<Vec<Test
     Ok(response.tests)
 }
 
-async fn prepare(o: &Options, worker: &mut Worker) -> Result<Vec<BTreeMap<String, usize>>> {
+pub(crate) async fn prepare(
+    o: &Options,
+    worker: &mut Worker,
+) -> Result<Vec<BTreeMap<String, usize>>> {
     if let Some(cmd) = &o.build_command {
         ensure!(worker.shell(cmd).await?, "Build command failed: {cmd}");
     }
@@ -411,6 +414,11 @@ async fn baseline(
         }
     } else {
         None
+    };
+    let evidence = if evidence.is_none() && o.baseline_workers.unwrap_or(1) > 1 {
+        crate::baseline::parallel::run(o, project, &mut worker, &request).await?
+    } else {
+        evidence
     };
     let exported = evidence.is_some();
     let (mut tests, mut elapsed, saved_startup) = if let Some((tests, elapsed, startup)) = evidence

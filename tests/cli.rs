@@ -4251,12 +4251,15 @@ end
     fs::write(root.join(SOURCE), methods(11) + "BOOT = item10(true)\n")?;
     git(root, &["commit", "-qam", "feat: add items"])?;
     let results = mutants(root, &["--static", "ignore"])?;
-    assert_eq!(results.len(), 11);
-    assert_eq!(
-        results.iter().filter(|m| m["status"] == "Killed").count(),
-        9
-    );
-    assert!(results.iter().any(|m| m["status"] == "Ignored"));
+    let count = |status: &str| results.iter().filter(|m| m["status"] == status).count();
+    assert_eq!(results.len(), 13);
+    assert_eq!(count("Killed"), 9);
+    assert_eq!(count("Survived"), 1);
+    // The boot call and its literal are static, as is the method invoked at boot.
+    assert_eq!(count("Ignored"), 3);
+    assert!(results.iter().any(|m| {
+        m["mutatorName"] == "MethodBody" && m["static"] == true && m["status"] == "Ignored"
+    }));
     let path = root.join(REPORT);
     let original = fs::read(&path)?;
     let score = |base: &str, overall: &str, changed: &str, code| -> Result<()> {

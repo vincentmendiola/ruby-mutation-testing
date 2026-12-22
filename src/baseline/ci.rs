@@ -205,17 +205,30 @@ pub async fn load(
         "configuration"
     );
     ensure!(request.get("tests").is_none(), "shared-examples");
-    ensure!(
-        request.get("locations").is_none() || o.runner.as_deref() == Some("rspec"),
-        "selection"
-    );
+    let minitest = o.runner.as_deref() == Some("minitest");
+    if minitest && request.get("locations").is_some() {
+        ensure!(request["files"] == json!(project.tests), "selection");
+    }
     let workers = evidence(o, path)?;
     let loaded: HashSet<_> = workers.iter().flat_map(|w| &w.files).collect();
     ensure!(loaded == project.tests.iter().collect(), "files");
-    let prefix = request
-        .get("locations")
-        .map(|_| prefix_worker(&workers, request))
-        .transpose()?;
+    let prefix = match request.get("locations") {
+        Some(locations) if minitest => {
+            // Reject partial selections before starting Ruby. Discovery and
+            // combine still check every ID, including tests sharing a line.
+            let wanted: HashSet<String> = serde_json::from_value(locations.clone())?;
+            for test in workers.iter().flat_map(|w| &w.tests) {
+                let file = test["file"].as_str().context("selection")?;
+                ensure!(
+                    wanted.contains(&format!("{file}:{}", test["line"])),
+                    "selection"
+                );
+            }
+            None
+        }
+        Some(_) => Some(prefix_worker(&workers, request)?),
+        None => None,
+    };
     let mut discover = request.clone();
     discover["config_root"] = json!(env::current_dir()?);
     discover["dry_run"] = json!(true);

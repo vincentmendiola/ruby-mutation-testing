@@ -19,6 +19,27 @@ end.value
 tracker.finish("first")
 raise tracker.counts.inspect unless tracker.counts.empty?
 
+# Force a live child to visit the same switch and finish during aggregation.
+tracker = RubyMutationTesting::ProbeTracker.new
+tracker.start
+ready = Queue.new
+release = Queue.new
+child = Thread.new do
+  RubyMutationTesting.record_probe?(1)
+  ready << true
+  release.pop
+  RubyMutationTesting.record_probe?(1)
+end
+ready.pop
+merging = TracePoint.new(:c_call) do |event|
+  next unless event.defined_class == Hash && event.method_id == :each && child.alive?
+
+  release << true
+  child.value
+end
+merging.enable(target_thread: Thread.current) { tracker.finish("example") }
+raise tracker.counts.inspect if child.alive? || !tracker.counts.empty?
+
 runner = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
 cases = {
   "minitest" => ["test/age_test.rb", <<~'RUBY_CASE'],

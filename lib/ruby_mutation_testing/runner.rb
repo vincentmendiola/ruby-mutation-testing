@@ -11,7 +11,10 @@ module RubyMutationTesting
     return false unless Process.pid == RUNNER_PID
 
     hits = Fiber[:rmt_probe_hits]
-    hits[Thread.current][id] += 1 if hits
+    if hits
+      counters = hits[Thread.current] ||= Hash.new(0)
+      counters[id] += 1
+    end
     true
   end
 
@@ -25,18 +28,23 @@ module RubyMutationTesting
     def start
       @overlap = true if @current
       @existing = Thread.list
-      @current = Fiber[:rmt_probe_hits] = Hash.new { |hits, thread| hits[thread] = Hash.new(0) }
+      @current = Fiber[:rmt_probe_hits] = {}
     end
 
     def finish(test_id)
       scope = Fiber[:rmt_probe_hits]
+      return unless scope
+
+      # Freeze membership before sampling liveness. A child that exits while we
+      # merge counters must remain ineligible, even if it registers more hits.
+      candidates = scope.dup
+      outside = @existing + Thread.list
       Fiber[:rmt_probe_hits] = nil
-      return if scope.nil? || !scope.equal?(@current)
+      return unless scope.equal?(@current)
 
       @current = nil
-      # Copy before iterating because a live child can still add a counter.
-      scope.dup.each do |thread, hits|
-        next if thread != Thread.current && (thread.alive? || @existing.include?(thread))
+      candidates.each do |thread, hits|
+        next if thread != Thread.current && outside.include?(thread)
 
         hits.each { |id, count| @counts[id][test_id] += count }
       end

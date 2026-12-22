@@ -94,7 +94,13 @@ module RubyMutationTesting
           .gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
     end
 
-    def start(notification) = @runner.progress(notification.count)
+    def start(notification)
+      # A matched but deliberately excluded selection is valid. RSpec checks
+      # this setting after the start event, before executing the examples.
+      count = notification.count
+      RSpec.configuration.fail_if_no_examples = false if count.zero? && @excluded&.any?
+      @runner.progress(count)
+    end
 
     def example_started(notification)
       @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }

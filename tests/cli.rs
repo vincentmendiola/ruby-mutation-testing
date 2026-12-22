@@ -667,6 +667,7 @@ end
     fs::write(
         root.join("spec/slow_spec.rb"),
         r#"require "age"
+RSpec.configure { |config| config.fail_if_no_examples = true }
 RSpec.describe "slow", :slow do
   it "checks both boundaries" do
     raise "excluded example ran" if ENV["RMT_WORKER"]

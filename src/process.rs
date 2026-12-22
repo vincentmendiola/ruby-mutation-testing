@@ -74,6 +74,38 @@ impl Drop for Group {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct BaselineProgress {
+    pub label: String,
+    path: PathBuf,
+    initial: Option<usize>,
+    start: std::time::Instant,
+}
+
+impl BaselineProgress {
+    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
+        static SAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"\A(?:rspec:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb\[[0-9:]+\]|minitest:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb:[0-9]+)\z",
+            ).unwrap()
+        });
+        // A shorter pwrite can leave a partial UTF-8 character after the newline.
+        let bytes = fs::read(&self.path).unwrap_or_default();
+        let snapshot = String::from_utf8_lossy(&bytes);
+        let mut fields = snapshot.lines().next().unwrap_or_default().split(' ');
+        let completed = total.or_else(|| fields.next()?.parse().ok()).unwrap_or(0);
+        let selected = total
+            .or_else(|| fields.next()?.parse().ok())
+            .or(self.initial);
+        let count = selected.map_or_else(|| "?".into(), |n| n.to_string());
+        let last = fields
+            .next()
+            .filter(|id| total.is_none() && SAFE.is_match(id))
+            .map_or_else(String::new, |id| format!(" last={id}"));
+        (completed, count, last)
+    }
+}
+
 pub struct Worker {
     options: Options,
     root: PathBuf,
@@ -322,53 +354,56 @@ impl Worker {
     ) -> Result<Response> {
         let o = &self.options;
         let limit = o.baseline_timeout.saturating_mul(1000);
-        if o.quiet || !(o.verbose || o.reporter("progress") || o.reporter("progress-append-only")) {
+        if o.quiet
+            || !(o.compact.is_some()
+                || o.verbose
+                || o.reporter("progress")
+                || o.reporter("progress-append-only"))
+        {
             return self.run(request, coverage, limit).await;
         }
         let shard = o.shard.as_deref().unwrap_or("1/1");
         let files = request["files"].as_array().unwrap().len();
-        let label = format!("shard {shard} baseline {phase} files={files}");
-        let initial = known.or_else(|| request["tests"].as_array().map(Vec::len));
-        let path = self.scratch.path().join(format!("progress-{}", self.seq));
-        request["progress"] = json!(path);
-        let start = std::time::Instant::now();
-        let safe = regex::Regex::new(
-            r"\A(?:rspec:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb\[[0-9:]+\]|minitest:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb:[0-9]+)\z",
-        )?;
+        let progress = BaselineProgress {
+            label: format!("{phase} files={files}"),
+            initial: known.or_else(|| request["tests"].as_array().map(Vec::len)),
+            path: self.scratch.path().join(format!("progress-{}", self.seq)),
+            start: std::time::Instant::now(),
+        };
+        request["progress"] = json!(progress.path);
+        let prefix = format!("shard {shard} baseline {}", progress.label);
         let show = |status: &str, total: Option<usize>| {
-            // A shorter pwrite can leave a partial UTF-8 character after the newline.
-            let bytes = fs::read(&path).unwrap_or_default();
-            let snapshot = String::from_utf8_lossy(&bytes);
-            let mut fields = snapshot.lines().next().unwrap_or_default().split(' ');
-            let completed = total.or_else(|| fields.next()?.parse().ok()).unwrap_or(0);
-            let selected = total.or_else(|| fields.next()?.parse().ok()).or(initial);
-            let count = selected.map_or_else(|| "?".into(), |n| n.to_string());
-            let last = fields
-                .next()
-                .filter(|id| total.is_none() && safe.is_match(id))
-                .map_or_else(String::new, |id| format!(" last={id}"));
+            let (completed, count, last) = progress.snapshot(total);
             crate::stderr_line(format!(
-                "{label} {status} elapsed={:.1}s selected={count} completed={completed}{last}",
-                start.elapsed().as_secs_f64()
+                "{prefix} {status} elapsed={:.1}s selected={count} completed={completed}{last}",
+                progress.start.elapsed().as_secs_f64()
             ))
         };
-        show("started", None)?;
+        let compact = o.compact.clone();
+        if let Some(state) = &compact {
+            state.lock().unwrap().baseline = Some(progress.clone());
+        } else {
+            show("started", None)?;
+        }
         let run = self.run(request, coverage, limit);
         tokio::pin!(run);
         loop {
             tokio::select! {
                 result = &mut run => {
+                    if let Some(state) = &compact {
+                        state.lock().unwrap().baseline = None;
+                    }
                     let response = result?;
                     if response.timeout {
                         show("timed out", None)?;
                     } else if response.error.is_some() {
                         show("failed", None)?;
-                    } else {
+                    } else if compact.is_none() {
                         show("finished", Some(response.tests.len()))?;
                     }
                     return Ok(response);
                 }
-                _ = sleep(Duration::from_secs(10)) => show("running", None)?,
+                _ = sleep(Duration::from_secs(10)), if compact.is_none() => show("running", None)?,
             }
         }
     }

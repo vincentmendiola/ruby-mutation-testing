@@ -377,6 +377,85 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
 }
 
 #[test]
+fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
+    let mut source = CODE.to_owned();
+    for i in 0..100 {
+        source.push_str(&format!("FLAG_{i} = true\n"));
+    }
+    // Only the MethodBody mutation returns nil. Its shard depends on the site ID.
+    let tests = MINI.replace(
+        "def test_adult = assert adult?(true, 18)",
+        "def test_adult\n    result = adult?(true, 18)\n    sleep 1.5 if result.nil?\n    assert result\n  end",
+    );
+    let dir = project(&source, "test/age_test.rb", &tests)?;
+    let root = dir.path();
+    rejects(
+        root,
+        &["run", "--progress-interval", "0"],
+        "--progress-interval",
+    )?;
+    let mut heartbeat = false;
+    for shard in ["1/2", "2/2"] {
+        let execute = |reporters: &str| -> Result<_> {
+            let output = run(
+                root,
+                &[
+                    "run",
+                    "--coverage",
+                    "off",
+                    "--static",
+                    "ignore",
+                    "--concurrency",
+                    "1",
+                    "--timeout-ms",
+                    "10000",
+                    "--shard",
+                    shard,
+                    "--reporters",
+                    reporters,
+                    "--progress-interval",
+                    "1",
+                ],
+            )?;
+            let mut report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+            for mutant in report["files"][SOURCE]["mutants"].as_array_mut().unwrap() {
+                mutant.as_object_mut().unwrap().remove("duration");
+            }
+            Ok((output, report))
+        };
+        let (normal, expected) = execute("progress,json")?;
+        let (compact, actual) = execute("progress-compact,json")?;
+        assert_eq!(compact.status.code(), normal.status.code());
+        assert_eq!(actual, expected);
+        let mutants = actual["files"][SOURCE]["mutants"].as_array().unwrap();
+        let total = mutants.len();
+        let ignored = mutants.iter().filter(|m| m["status"] == "Ignored").count();
+        let log = String::from_utf8(compact.stderr)?;
+        let prefix = format!("shard {shard} ");
+        ensure!(
+            ignored > 20
+                && log.lines().count() < 20
+                && log.lines().all(|line| line.starts_with(&prefix)),
+            "{log}"
+        );
+        let summary = log.lines().last().context("Missing compact summary")?;
+        ensure!(
+            summary.contains("phase=summary")
+                && summary.contains(&format!("completed={total}/{total}"))
+                && summary.contains(&format!("Ignored={ignored}")),
+            "{log}"
+        );
+        heartbeat |= log.lines().any(|line| {
+            line.contains("phase=mutation")
+                && line.contains("elapsed=")
+                && line.contains("lib/age.rb:2")
+        });
+    }
+    ensure!(heartbeat, "Missing heartbeat for slow mutation");
+    Ok(())
+}
+
+#[test]
 fn ci_shards_skip_ignored_baseline_unless_dry_run_requested() -> Result<()> {
     let observed = tempfile::tempdir()?;
     let witness = observed.path().join("witness");
@@ -1503,16 +1582,24 @@ fn runner_log_rejects_aliased_outputs() -> Result<()> {
 
 #[test]
 fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
-    for (file, suite, expected) in [
+    for (file, suite, expected, reporters) in [
         (
             "spec/age_spec.rb",
             "RSpec.describe 'secret' do\n it('secret') { puts 'private'; sleep 30 }\nend",
             "selected=2 completed=1 last=rspec:spec/age_spec.rb[1:1]",
+            "json",
         ),
         (
             "test/age_test.rb",
             "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
             "completed=0 last=minitest:test/age_test.rb:3",
+            "progress,json",
+        ),
+        (
+            "test/age_test.rb",
+            "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
+            "completed=0 last=minitest:test/age_test.rb:3",
+            "progress-compact,json",
         ),
     ] {
         let dir = project(CODE, file, suite)?;
@@ -1534,11 +1621,9 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
                 "--baseline-timeout",
                 "2",
                 "--reporters",
-                if file.starts_with("spec") {
-                    "json"
-                } else {
-                    "progress,json"
-                },
+                reporters,
+                "--progress-interval",
+                "1",
             ])
             .args(if file.starts_with("spec") {
                 &["--log-level", "trace"][..]
@@ -1548,6 +1633,14 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
             .output()?;
         let stderr = String::from_utf8(output.stderr)?;
         assert_eq!(output.status.code(), Some(2), "{stderr}");
+        if reporters.starts_with("progress-compact") {
+            ensure!(
+                stderr.contains("shard 1/1 phase=baseline original full suite files=1 tests=")
+                    && stderr.contains("phase=summary outcome=failed")
+                    && !stderr.contains("files=1 started"),
+                "{stderr}"
+            );
+        }
         assert!(
             stderr.contains(&format!(
                 "shard 1/1 baseline original full suite files={files} timed out elapsed="
@@ -1794,12 +1887,15 @@ end"#
             "--checker",
             "grep -Fq 'age >= 18' lib/age.rb || { echo mutation; exit 1; }",
             "--reporters",
-            "json",
+            "progress-compact,json",
         ])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.code() == Some(2)
+            && stderr.contains("phase=failure status=CompileError current=lib/age.rb:")
+            && stderr.contains("phase=failure status=RuntimeError current=lib/age.rb:")
+            && stderr.contains("phase=summary outcome=failed")
             && stderr.contains("RuntimeError: private setup failure")
             && stderr.contains("No valid mutations"),
         "{stderr}"
@@ -1886,6 +1982,50 @@ fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache()
     }
     rejects(root, &["discover", "--high", "80.5"], "invalid value")?;
     run(root, &["discover", "--threshold", "92.5"])?;
+    Ok(())
+}
+
+#[test]
+fn compact_progress_drops_failed_workers_while_siblings_finish() -> Result<()> {
+    let dir = project(
+        "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",
+        "test/age_test.rb",
+        MINI,
+    )?;
+    let output = cli(dir.path())?
+        .env_remove("DATABASE_URL")
+        .args([
+            "run",
+            "--concurrency",
+            "2",
+            "--coverage",
+            "off",
+            "--mutate",
+            "lib/age.rb:3",
+            "--exclude",
+            "MethodBody,ConditionalExpression",
+            "--checker",
+            r#"case "$RMT_WORKER" in 1) exit 2 ;; 2) sleep 1.5 ;; esac"#,
+            "--reporters",
+            "progress-compact",
+            "--progress-interval",
+            "1",
+        ])
+        .output()?;
+    let log = String::from_utf8(output.stderr)?;
+    ensure!(
+        output.status.code() == Some(2) && log.contains("Project checker failed"),
+        "{log}"
+    );
+    let (_, remaining) = log
+        .split_once("phase=failure worker=1 current=lib/age.rb:3")
+        .with_context(|| log.clone())?;
+    ensure!(
+        remaining.contains("phase=mutation worker=2")
+            && !remaining.contains("phase=mutation worker=1")
+            && remaining.contains("phase=summary outcome=failed"),
+        "{log}"
+    );
     Ok(())
 }
 
@@ -2405,7 +2545,10 @@ fn ignored_coverage_rechecks_survivors_when_rspec_attributes_setup_to_the_previo
         root.join("spec/b_spec.rb"),
         r#"require "age"
 RSpec.describe "age" do
-  before(:context) { @age = age(3) }
+  before(:context) do
+    @age = age(3)
+    sleep 1.3 if @age == 2
+  end
   it("computes age") { expect(@age).to eq(4) }
 end
 "#,
@@ -2421,8 +2564,37 @@ end
         "fallback",
         "--incremental",
     ];
-    let first = mutants(root, &args)?;
-    assert!(first.iter().all(|m| m.get("reused").is_none()));
+    let output = run(
+        root,
+        &[
+            &[
+                "run",
+                "--concurrency",
+                "1",
+                "--reporters",
+                "progress-compact,json",
+                "--progress-interval",
+                "1",
+            ][..],
+            &args,
+        ]
+        .concat(),
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    ensure!(
+        log.lines().any(|line| line.contains("phase=mutation")
+            && line.contains("current=lib/age.rb:3")
+            && line.contains("confirmation=full-suite")),
+        "{log}"
+    );
+    let first: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert!(
+        first["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("reused").is_none())
+    );
     let cases = mutants(root, &args)?;
     assert!(
         cases

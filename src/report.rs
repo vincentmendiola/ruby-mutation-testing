@@ -2,10 +2,13 @@ use crate::options::Options;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{self, IsTerminal, Write},
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
+    time::Instant,
 };
 
 fn mutants(file: &Value) -> &[Value] {
@@ -65,6 +68,116 @@ pub fn event(o: &Options, index: usize, name: &str, payload: &Value) -> Result<(
     Ok(())
 }
 
+#[derive(Debug)]
+struct Active {
+    since: Instant,
+    phase: &'static str,
+    file: Arc<str>,
+    line: usize,
+    confirming: bool,
+}
+
+// One clock per shard. The oldest active job stays visible even while other
+// workers finish a stream of shorter mutations.
+#[derive(Debug)]
+pub struct Compact {
+    shard: String,
+    started: Instant,
+    total: usize,
+    completed: usize,
+    counts: BTreeMap<String, usize>,
+    active: BTreeMap<usize, Active>,
+    pub baseline: Option<crate::process::BaselineProgress>,
+}
+
+impl Compact {
+    pub fn new(o: &Options, total: usize) -> Self {
+        Self {
+            shard: o.shard.as_deref().unwrap_or("1/1").to_owned(),
+            started: Instant::now(),
+            total,
+            completed: 0,
+            counts: BTreeMap::new(),
+            active: BTreeMap::new(),
+            baseline: None,
+        }
+    }
+
+    pub fn begin(
+        &mut self,
+        id: usize,
+        site: &crate::project::Site,
+        phase: &'static str,
+        confirming: bool,
+    ) {
+        self.active.insert(
+            id,
+            Active {
+                since: Instant::now(),
+                phase,
+                file: site.path.clone(),
+                line: site.line,
+                confirming,
+            },
+        );
+    }
+
+    pub fn end(&mut self, id: usize) {
+        self.active.remove(&id);
+    }
+
+    pub fn failed(&mut self, id: usize) -> io::Result<()> {
+        let mut phase = format!("failure worker={id}");
+        if let Some(job) = self.active.remove(&id) {
+            phase.push_str(&format!(
+                " current={}:{}",
+                job.file.escape_default(),
+                job.line
+            ));
+        }
+        self.print(&phase)
+    }
+
+    pub fn heartbeat(&self) -> io::Result<()> {
+        if let Some(base) = &self.baseline {
+            let (completed, count, last) = base.snapshot(None);
+            return self.print(&format!(
+                "baseline {} tests={completed}/{count}{last}",
+                base.label
+            ));
+        }
+        let phase = if let Some((worker, job)) = self.active.iter().min_by_key(|(_, job)| job.since)
+        {
+            let confirmation = if job.confirming { "full-suite" } else { "no" };
+            format!(
+                "{} worker={worker} current={}:{} active={:.1}s confirmation={confirmation}",
+                job.phase,
+                job.file.escape_default(),
+                job.line,
+                job.since.elapsed().as_secs_f64()
+            )
+        } else {
+            "preparing".into()
+        };
+        self.print(&phase)
+    }
+
+    pub fn print(&self, phase: &str) -> io::Result<()> {
+        use std::fmt::Write;
+        let mut line = format!(
+            "shard {} phase={phase} elapsed={:.1}s completed={}/{}",
+            self.shard,
+            self.started.elapsed().as_secs_f64(),
+            self.completed,
+            self.total
+        );
+        for (status, count) in &self.counts {
+            write!(line, " {status}={count}").unwrap();
+        }
+        crate::stderr_line(line)
+    }
+}
+
 fn inline_progress(o: &Options) -> bool {
     o.shard.is_none()
         && o.reporter("progress")
@@ -88,6 +201,19 @@ pub fn progress(
         return Ok(());
     }
     let status = mutant["status"].as_str().unwrap_or_default();
+    if let Some(compact) = &o.compact {
+        let mut state = compact.lock().unwrap();
+        state.completed = completed;
+        *state.counts.entry(status.to_owned()).or_default() += 1;
+        if matches!(status, "Timeout" | "CompileError" | "RuntimeError") {
+            let line = &mutant["location"]["start"]["line"];
+            state.print(&format!(
+                "failure status={status} current={}:{line}",
+                file.escape_default()
+            ))?;
+        }
+        return Ok(());
+    }
     if o.reporter("dots") {
         eprint!(
             "{}",

@@ -7,6 +7,7 @@ Choose one or more reporters with `--reporters clear-text,progress,html,json`. T
 | clear-text | Per-file scores, undetected mutations and a summary. Use `--verbose` for detected and ignored mutations, `--log-tests` for test IDs, and `--max-tests-to-log` to cap each list. |
 | progress | Rewrites a terminal counter. Falls back to new lines in CI. |
 | progress-append-only | Prints one line per result, even in a terminal. |
+| progress-compact | Prints one heartbeat per shard every `--progress-interval` seconds (default 60), immediate errors and timeouts, and a final summary. Takes precedence over other progress reporters and dots. |
 | dots | Prints one character per result. A dot means killed, T timeout, S survived, E runtime error, N uncovered and a dash other dispositions. |
 | html | A standalone, offline report at `reports/mutation/mutation.html` with a score table and expandable mutation results. |
 | json | The complete report at `reports/mutation/mutation.json`. |

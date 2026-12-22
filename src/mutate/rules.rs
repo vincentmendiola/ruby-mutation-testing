@@ -223,9 +223,12 @@ impl Catalog<'_, '_> {
                 let mut body = statements.body().iter();
                 if let Some(only) = body.next()
                     && body.next().is_none()
-                    && only.as_and_node().is_some()
                 {
-                    self.leading_and(only, "nil");
+                    if only.as_and_node().is_some() {
+                        self.leading_and(only, "nil");
+                    } else if matches!(only, IfNode { .. } | UnlessNode { .. }) {
+                        self.guarded_body(only);
+                    }
                 }
             }
             YieldNode { .. } | ForwardingSuperNode { .. } | SuperNode { .. } => {
@@ -262,6 +265,61 @@ impl Catalog<'_, '_> {
         // Only a direct truth test discards the difference between nil and false.
         if predicate.as_and_node().is_some() {
             self.leading_and(predicate, "false");
+        }
+    }
+
+    fn guarded_body(&mut self, guard: Node) {
+        let loc = guard.location();
+        if loc.start_line() != loc.end_line()
+            || self
+                .parents
+                .iter()
+                .any(|p| matches!(p, Node::DefinedNode { .. }))
+        {
+            return;
+        }
+        let (predicate, body, off) = if let Some(branch) = guard.as_if_node()
+            && branch.subsequent().is_none()
+        {
+            (branch.predicate(), branch.statements(), "false")
+        } else if let Some(branch) = guard.as_unless_node()
+            && branch.else_clause().is_none()
+        {
+            (branch.predicate(), branch.statements(), "true")
+        } else {
+            return;
+        };
+
+        // Even dead code can introduce locals or change a block's implicit arity.
+        fn read(n: Node) -> bool {
+            matches!(
+                n,
+                Node::SelfNode { .. } | Node::InstanceVariableReadNode { .. }
+            ) || (n.as_local_variable_read_node().is_some()
+                && !matches!(n.location().as_slice(), [b'_', b'1'..=b'9']))
+        }
+        fn simple(n: Node) -> bool {
+            if let Some(call) = n.as_call_node() {
+                call.arguments().is_none()
+                    && call.block().is_none()
+                    && call.receiver().is_none_or(read)
+            } else {
+                read(n)
+            }
+        }
+        if let Some(body) = body
+            && body.body().len() == 1
+            && body.body().iter().all(simple)
+        {
+            let p = predicate.location();
+            if simple(predicate) {
+                self.guards.push((
+                    loc.start() as usize,
+                    loc.end() as usize,
+                    p.start() as usize..p.end() as usize,
+                    off,
+                ));
+            }
         }
     }
 

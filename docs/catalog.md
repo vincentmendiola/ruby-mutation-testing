@@ -6,6 +6,8 @@ Discovery keeps one edit per distinct source result in a file. For example, dele
 
 In an `&&` chain used directly as a condition, replacing the first call with `nil` skips every call in the chain, just like replacing the condition with `false`. Discovery keeps the whole-condition edit when available. The left edit remains if the whole edit is filtered out or disabled, or if dropping the right side could change a local binding, implicit block parameter or `__LINE__` value. Calls in `||` expressions keep their distinct edits. When an `&&` chain forms the entire method or block body, the first call's `nil` edit can match an active `nil` body edit. A whole-expression `false` edit still returns a different value. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
 
+For a single-line method or block body such as `x.update if x.ready?`, replacing the body with `nil` skips both calls, as does forcing the guard off. Discovery prefers the active body edit. Replacing only `x.update` with `nil` still calls the predicate, so it remains separate. Guards with bindings, complex calls or alternative branches keep both edits.
+
 ## Mapping from StrykerJS 10.2.0
 
 The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2.0/packages/instrumenter/src/mutators/mutate.ts) has 18 entries. The [Ruby rules](../src/mutate/rules.rs) follow the operator families below. They adapt language semantics and do not reproduce every JavaScript replacement.

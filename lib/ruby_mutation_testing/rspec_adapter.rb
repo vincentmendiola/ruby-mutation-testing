@@ -56,6 +56,20 @@ module RubyMutationTesting
       end
     end
 
+    # Register before Runner.run so options and spec helpers still take precedence.
+    def fast_first(durations)
+      registry = RSpec.configuration.ordering_registry
+      return unless registry.fetch(:global).equal?(registry.fetch(:defined))
+
+      RSpec.configuration.register_ordering(:global) do |items|
+        items.sort_by.with_index do |item, index|
+          examples = item.is_a?(Class) ? item.descendant_filtered_examples : [item]
+          fastest = examples.filter_map { |example| durations["rspec:#{example.id.delete_prefix("./")}"] }.min
+          [fastest || Float::INFINITY, index]
+        end
+      end
+    end
+
     # Dropping a group's last example also drops its context hooks. Keep the
     # innermost such group for each example, or every group on an unknown API.
     def context_groups

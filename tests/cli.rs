@@ -4156,3 +4156,109 @@ end
     fs::write(root.join(baseline), corrupt.to_string())?;
     invoke(&retry, "1", "test", local(1), 2)
 }
+
+#[test]
+fn a_mutation_cannot_survive_by_skipping_a_selected_test() -> Result<()> {
+    let dir = project(
+        "def fee(n)\n  n + 1\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("checks a type") { expect(fee(3)).to be_a(Integer) }
+  it("normally checks the amount") do
+    skip if fee(3) == 2
+    expect(fee(3)).to eq(4)
+  end
+end
+"#,
+    )?;
+    for flags in [&[][..], &["--fast-first"]] {
+        rejects(
+            dir.path(),
+            &[
+                &[
+                    "run",
+                    "--static",
+                    "ignore",
+                    "--exclude",
+                    "MethodBody,NumericLiteral",
+                ][..],
+                flags,
+            ]
+            .concat(),
+            "Selected test skipped during mutation",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rspec_fast_first_only_reorders_bailing_mutations() -> Result<()> {
+    let dir = project(
+        "def fee(n)\n  n + 1\nend\n",
+        "spec/m_broad_spec.rb",
+        r#"require "age"
+RSpec.describe "broad checks" do
+  before(:context) { @seen = [] }
+  3.times do |i|
+    it("checks result #{i}") do
+      @seen << i
+      expect(fee(i)).to be_a(Integer)
+      sleep 0.08
+    end
+  end
+  after(:context) { raise "split group" unless @seen.sort == [0, 1, 2] }
+end
+"#,
+    )?;
+    let root = dir.path();
+    for (mode, flags, matcher, status, completed) in [
+        ("off", &[][..], "eq(4)", "Killed", 4),
+        ("off", &["--fast-first"], "eq(4)", "Killed", 1),
+        ("auto", &["--fast-first"], "eq(4)", "Killed", 1),
+        ("auto", &["--fast-first", "--no-bail"], "eq(4)", "Killed", 4),
+        ("auto", &["--fast-first"], "be_positive", "Survived", 4),
+    ] {
+        fs::write(
+            root.join("spec/z_fast_spec.rb"),
+            format!(
+                r#"require "age"
+RSpec.describe "fast check" do
+  before(:context) {{ @input = 3 }}
+  it("checks fee") {{ expect(fee(@input)).to {matcher} }}
+end
+"#
+            ),
+        )?;
+        let args = [
+            "run",
+            "--reporters",
+            "json",
+            "--verbose",
+            "--preload",
+            mode,
+            "--static",
+            "ignore",
+            "--mutate",
+            "lib/age.rb:2",
+            "--exclude",
+            "MethodBody,NumericLiteral",
+        ];
+        let output = run(root, &[&args[..], flags].concat())?;
+        let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+        let edit = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mutatorName"] == "ArithmeticOperator")
+            .context("fee addition")?;
+        assert_eq!(edit["status"], status, "{edit}");
+        assert_eq!(edit["testsCompleted"], completed, "{edit}");
+        assert_eq!(edit["coveredBy"].as_array().unwrap().len(), 4);
+        if cfg!(target_os = "linux") && mode == "auto" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(stderr.contains("1 preloaded, 0 fresh"), "{stderr}");
+        }
+    }
+    Ok(())
+}

@@ -216,7 +216,7 @@ impl Baseline {
             return None;
         }
         let elapsed = ids.iter().try_fold(self.overhead_ms, |ms, id| {
-            ms.checked_add(*self.durations.get(id.as_str()?)?)
+            ms.checked_add(self.durations.get(id.as_str()?)?.saturating_sub(1))
         })?;
         Some(
             o.timeout_ms
@@ -739,11 +739,17 @@ async fn baseline(
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
     let mut durations = HashMap::new();
     let mut overhead_ms = elapsed.as_millis() as u64;
-    if per_test && o.selected_timeout_floor_ms.is_some() {
+    if per_test && o.selected_timeout_floor_ms.is_some()
+        || o.fast_first && !o.no_bail && o.runner.as_deref() == Some("rspec")
+    {
         // Runners round to milliseconds. Keep rounding uncertainty in the overhead.
         for test in tests.iter().filter(|t| t.status == "passed") {
             let ms = test.duration_ms.saturating_sub(1);
-            if ms > overhead_ms || durations.insert(test.id.clone(), ms).is_some() {
+            if ms > overhead_ms
+                || durations
+                    .insert(test.id.clone(), test.duration_ms)
+                    .is_some()
+            {
                 durations.clear();
                 break;
             }
@@ -779,6 +785,7 @@ fn classify(site: &mut Site, mut r: Response) {
             r.error.as_deref().unwrap_or("Mutation exceeded time limit"),
         );
     }
+    let selected = r.tests.len();
     r.tests
         .retain(|t| t.status != "skipped" && t.status != "excluded");
     site.record["testsCompleted"] = json!(r.tests.len());
@@ -793,7 +800,9 @@ fn classify(site: &mut Site, mut r: Response) {
     } else {
         let failed: Vec<_> = r.tests.iter().filter(|t| t.status == "failed").collect();
         site.record["killedBy"] = json!(failed.iter().map(|t| &t.id).collect::<Vec<_>>());
-        if failed.is_empty() {
+        if failed.is_empty() && r.tests.len() != selected {
+            site.status("RuntimeError", "Selected test skipped during mutation");
+        } else if failed.is_empty() {
             site.status("Survived", "")
         } else {
             site.status(
@@ -914,6 +923,22 @@ async fn execute(
             .as_ref()
             .map_or(&base.files, |scope| &scope.files);
         let mut req = json!({"files":files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        // The same request reaches fresh workers and forked preload children.
+        // Keep the selection intact and let RSpec order within its group tree.
+        if o.fast_first
+            && !o.no_bail
+            && o.runner.as_deref() == Some("rspec")
+            && let Some(ids) = tests.as_array().filter(|ids| ids.len() > 1)
+            && let Some(times) = ids
+                .iter()
+                .map(|id| {
+                    let id = id.as_str()?;
+                    Some((id, base.durations.get(id)?))
+                })
+                .collect::<Option<BTreeMap<_, _>>>()
+        {
+            req["fast_first"] = json!(times);
+        }
         let candidates = site.line_candidates.as_deref();
         // Load the same spec files as the line selection, including suite hooks,
         // while filtering execution down to the measured example IDs.
@@ -1234,7 +1259,7 @@ mod tests {
         let base = Baseline {
             timeout_ms: 5000,
             overhead_ms: 100,
-            durations: HashMap::from([("fast".into(), 0), ("slow".into(), 2000)]),
+            durations: HashMap::from([("fast".into(), 0), ("slow".into(), 2001)]),
             ..Default::default()
         };
         let mut o = Options::try_parse_from(["run", "--timeout-ms", "250"]).unwrap();

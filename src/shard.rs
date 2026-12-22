@@ -69,6 +69,7 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
         o.exclude,
         o.ignore,
         o.no_bail,
+        o.fast_first,
         o.preload,
         o.timeout_ms,
         o.selected_timeout_floor_ms,

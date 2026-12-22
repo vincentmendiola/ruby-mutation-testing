@@ -133,6 +133,12 @@ Use `--ignored-coverage fallback` (or `"ignored_coverage": "fallback"` in config
 
 In a temporary copy, the runner can narrow a shared Ruby line such as `flag ? 42 : 17` to the tests that evaluated a particular arm. This also applies to single-line short-circuit expressions. Local and imported per-test maps use the disabled switches and a SimpleCov formatter that records branch columns. Every visit must match a known test before narrowing. An unavailable switch or incomplete count keeps the line selection. Conflicting test identities or an observed visit outside the runner require the full suite. The runner loads the original candidate spec files for suite hooks, keeps groups with context hooks, and confirms apparent survivors against the original line selection to catch assertions on cached values. `--no-bail` retains the line selection to find all failures. As with per-test selection generally, examples must set up their own state.
 
+### Try faster RSpec examples first
+
+Add `--fast-first` or set `"fast_first": true` in the configuration. For fail-fast mutations with verified timings, RSpec orders sibling groups by their fastest selected example and sibling examples by baseline duration. Ties keep their original order. The same selection and group hooks apply in fresh and preloaded workers. A survivor still requires the entire selection to pass.
+
+The default leaves suite order unchanged. Baselines, `--no-bail`, Minitest and RSpec random or custom orders retain their normal ordering. Use fast-first with independent examples.
+
 ## Linux preload workers
 
 The CLI starts each preloader in a private process group as a Linux child subreaper. It needs access to its own `/proc/self/task/<pid>/children`. Applications with pre-existing child processes or unexpected background threads use fresh processes in automatic mode. After each job, the worker terminates and waits for any descendants left behind before accepting the next mutation. The supervisor kills the entire worker process group on timeout or cancellation. Keep spawned processes in the worker group so cancellation reaches them.

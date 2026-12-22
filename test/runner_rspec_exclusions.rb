@@ -51,3 +51,29 @@ Dir.mktmpdir do |dir|
     raise results.inspect unless results == [[id, "passed"]]
   end
 end
+
+Dir.mktmpdir do |dir|
+  Dir.chdir(dir) do
+    spec = <<~RUBY
+      RSpec.describe "timed examples" do
+        it("slow") {}
+        it("fast") {}
+        it("tied") {}
+        it("excluded", :skip_me) { raise }
+      end
+    RUBY
+    file = "timed_spec.rb"
+    ids = (1..3).map { |i| "rspec:#{file}[1:#{i}]" }
+    request = { files: [file], tests: ids, full_suite: true, exclude_tag: ["skip_me"], bail: true }
+    times = ids.zip([50, 1, 1]).to_h
+    File.write(file, spec)
+    actual = run(**request, fast_first: times).map(&:first)
+    raise actual.inspect unless actual == ids.rotate
+
+    ["config.order = 'random:123'", "config.register_ordering(:global) { |list| list.reverse }"].each do |setting|
+      File.write(file, "RSpec.configure { |config| #{setting} }\n#{spec}")
+      expected = run(**request)
+      raise setting unless run(**request, fast_first: times) == expected
+    end
+  end
+end

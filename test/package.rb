@@ -5,8 +5,9 @@ require "fileutils"
 require "json"
 require "json_schemer"
 require "net/http"
+require "open3"
 
-def install_project(dir, gemfile)
+def install_project(dir, gemfile, spec)
   ENV["GEM_PATH"] = Gem.path.join(File::PATH_SEPARATOR)
   ENV["GEM_HOME"] = File.join(dir, ".gems")
   ENV["PATH"] = "#{File.dirname(RbConfig.ruby)}:#{ENV.fetch("PATH")}"
@@ -51,6 +52,8 @@ def install_project(dir, gemfile)
     abort "Installed a different gem" unless FileUtils.compare_file(ARGV.first, installed)
   RUBY
   system("bundle", "exec", "ruby", "-rfileutils", "-e", verify, gemfile, exception: true)
+  version, status = Open3.capture2("bundle", "exec", spec.name, "--version")
+  abort "Unexpected CLI version" unless status.success? && version.strip == "#{spec.name} #{spec.version}"
 end
 
 def run_standalone
@@ -110,9 +113,8 @@ gemfile = File.realpath("pkg/#{spec.file_name}")
 Dir.mktmpdir("rmt-consumer") do |dir|
   Dir.mkdir(File.join(dir, "project"))
   Dir.chdir(File.join(dir, "project")) do
-    install_project(dir, gemfile)
+    install_project(dir, gemfile, spec)
     run_standalone
-    system("bundle", "exec", "ruby-mutation-testing", "--version", exception: true)
     system("bundle", "exec", "ruby", "-rruby_mutation_testing", "-e",
            'exit RubyMutationTesting.run("--version")', exception: true,)
     system("bundle", "exec", "rake", "mutation:run[--help]", exception: true)

@@ -18,7 +18,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub struct RSpecScope {
+pub struct TestScope {
     pub files: Vec<String>,
     pub digest: String,
 }
@@ -34,7 +34,7 @@ pub struct Site {
     // Private runner details must never enter the serialized mutant record.
     pub diagnostic: Option<String>,
     pub line_candidates: Option<Arc<Value>>,
-    pub rspec_scope: Option<Arc<RSpecScope>>,
+    pub file_scope: Option<Arc<TestScope>>,
     pub index: usize,
 }
 
@@ -443,7 +443,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
                 record,
                 diagnostic: None,
                 line_candidates: None,
-                rspec_scope: None,
+                file_scope: None,
                 index: sites.len(),
             };
             if let Some(reason) = site.edit.ignored.clone() {

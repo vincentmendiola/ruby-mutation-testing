@@ -861,6 +861,26 @@ fn operator_switches_preserve_ruby_precedence() -> Result<()> {
 }
 
 #[test]
+fn erb_switches_keep_the_heredoc_opening_line_intact() -> Result<()> {
+    let src = "<%= [<<~SQL.strip, 1].join\n  SELECT\nSQL\n%><%= 2 %>";
+    let edits = generate("query.html.erb", src, true)?;
+    let numbers: Vec<_> = edits
+        .iter()
+        .filter(|m| m.operator == "NumericLiteral")
+        .enumerate()
+        .collect();
+    assert_eq!(numbers.len(), 2);
+    let (template, markers) = instrument_erb(src, &numbers)?.unwrap();
+    assert_eq!(
+        markers.iter().map(|m| m.0).collect::<Vec<_>>(),
+        [1],
+        "{template}"
+    );
+    assert!(template.contains("<<~SQL.strip, 1].join\n"));
+    Ok(())
+}
+
+#[test]
 fn erb_compiler_maps_only_original_tags() {
     let src =
         "é >= <%# ignored >= %><%%= x >= y %><% if age >= 18 %><%= x >= 2 %><%= x >= 2 %><% end %>";

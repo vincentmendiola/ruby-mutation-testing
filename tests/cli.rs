@@ -596,7 +596,7 @@ fn only_skipped_imported_contexts_are_uncovered_but_an_empty_suite_still_fails()
         "it(\"checks the boundary\")",
         "it(\"checks the boundary\", skip: !!ENV['RMT_WORKER'])",
     );
-    let dir = project(CODE, "spec/age_spec.rb", &suite)?;
+    let dir = project(&format!("{CODE}{RECEIPT}"), "spec/age_spec.rb", &suite)?;
     let root = dir.path();
     init_project(root)?;
     write_rspec_coverage(root)?;
@@ -613,7 +613,78 @@ fn only_skipped_imported_contexts_are_uncovered_but_an_empty_suite_still_fails()
     );
     let output = run(root, &[&["run", "--dry-run-only"][..], &args].concat())?;
     assert!(String::from_utf8(output.stderr)?.contains("No eligible tests."));
+    // A counterless expression also forces the imported baseline to load every file.
+    let full = mutants(
+        root,
+        &[
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--mutate",
+            "lib/age.rb:2,lib/age.rb:7",
+        ],
+    )?;
+    assert!(full.iter().all(|m| m["status"] == "NoCoverage"), "{full:?}");
     rejects(root, &["run"], "No passing tests were executed")
+}
+
+#[test]
+fn skipped_only_probe_hits_do_not_select_unrelated_tests() -> Result<()> {
+    let dir = project(
+        RECEIPT,
+        "spec/receipt_spec.rb",
+        r#"require "age"
+RSpec.describe "receipt" do
+  it("passes") { expect(1).to eq(1) }
+  it("pending") { pending; expect(receipt(2)[:total]).to eq(99) }
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--mutate", "lib/age.rb:4"])?;
+    let edit = cases
+        .iter()
+        .find(|m| m["mutatorName"] == "ArithmeticOperator")
+        .context("addition")?;
+    assert_eq!(edit["status"], "NoCoverage", "{edit}");
+    assert_eq!(edit["coveredBy"], serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn excluding_a_runtime_call_preserves_startup_coverage() -> Result<()> {
+    let dir = project(
+        "def fee(n)\n  n >= 5\nend\nFEE = fee(5)\ndef fast(n)\n  n >= 5\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("uses the cached fee") { expect(fast(6) && FEE).to be(true) }
+  it("calls fee", :slow) { expect(fee(5)).to be(true) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let cases = mutants(
+        root,
+        &[
+            "--mutate",
+            "lib/age.rb:2,lib/age.rb:6",
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--exclude-tag",
+            "slow",
+            "--static",
+            "run",
+        ],
+    )?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == ">" && m["location"]["start"]["line"] == 2)
+        .context("fee boundary")?;
+    assert_eq!(edit["status"], "Killed", "{edit}");
+    assert_eq!(edit["static"], true);
+    assert_eq!(edit["testsCompleted"], 1);
+    Ok(())
 }
 
 #[test]
@@ -658,7 +729,7 @@ fn imported_rspec_exclusions_preserve_uncovered_edits_and_validate_other_context
         "spec/fast_spec.rb",
         r#"require "age"
 RSpec.describe "shared" do
-  it("passes") { expect(shared?(6)).to be(true) }
+  it("passes") { expect($suite_ready && shared?(6)).to be(true) }
   it("skips in workers", skip: !!ENV["RMT_WORKER"]) { expect(shared?(5)).to be(true) }
 end
 "#,
@@ -667,6 +738,10 @@ end
     fs::write(
         root.join("spec/slow_spec.rb"),
         r#"require "age"
+RSpec.configure do |config|
+  config.fail_if_no_examples = true
+  config.before(:suite) { $suite_ready = true }
+end
 RSpec.describe "slow", :slow do
   it "checks both boundaries" do
     raise "excluded example ran" if ENV["RMT_WORKER"]

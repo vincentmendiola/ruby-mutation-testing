@@ -258,7 +258,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         worker
             .baseline(phase, request.clone(), capture.then_some(dir.path()), None)
             .await?,
-        narrowed,
+        imported.is_some(),
     )?;
     let mut elapsed = start.elapsed();
     let mut timeout_ms = o
@@ -349,7 +349,11 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if !site.pending() {
             continue;
         }
-        if let Some(ids) = ids {
+        // A filtered runtime call can share a line with an initializer. Let
+        // the disabled switch distinguish a boot hit from a declaration.
+        if let Some(ids) = ids
+            && !(ids.is_empty() && uncertain.contains(&site.index))
+        {
             if ids.is_empty() {
                 site.status("NoCoverage", "No tests reached this line");
             }
@@ -500,12 +504,15 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     && per_test
                     && total > 0
                     && let Some(counts) = probes.get(&i)
-                    && counts
-                        .keys()
-                        .all(|id| observed.get(id).is_some_and(|s| s == "passed"))
+                    && counts.keys().all(|id| observed.contains_key(id))
                     && counts.values().sum::<u64>() == total
                 {
-                    site.record["coveredBy"] = json!(counts.keys().collect::<Vec<_>>());
+                    let eligible: Vec<_> =
+                        counts.keys().filter(|id| !inactive.contains(*id)).collect();
+                    if eligible.is_empty() {
+                        site.status("NoCoverage", "Only skipped tests reached this expression");
+                    }
+                    site.record["coveredBy"] = json!(eligible);
                 }
             }
             if hits == Some(0) {
@@ -703,6 +710,7 @@ async fn execute(
             .map(|t| &t.id)
             .collect::<Vec<_>>()
     );
+    let eligible_count = all_tests.as_array().unwrap().len();
     let example_timeout = o.example_timeout_ms.map(|ms| {
         if ms != 0 {
             return ms;
@@ -728,6 +736,15 @@ async fn execute(
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
         let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        // A file with only skipped examples can still register suite hooks.
+        if o.runner.as_deref() == Some("rspec")
+            && eligible_count < base.tests.len()
+            && tests
+                .as_array()
+                .is_some_and(|ids| ids.len() == eligible_count)
+        {
+            req["full_suite"] = json!(true);
+        }
         if let Some(ms) = example_timeout {
             req["example_timeout_ms"] = json!(ms);
         }
@@ -772,7 +789,7 @@ async fn execute(
         let confirm = base.fallbacks.contains(&site.index)
             && tests
                 .as_array()
-                .is_some_and(|ids| ids.len() < all_tests.as_array().unwrap().len());
+                .is_some_and(|ids| ids.len() < eligible_count);
         if let Some(state) = &o.compact {
             state
                 .lock()

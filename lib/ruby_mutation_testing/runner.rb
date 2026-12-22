@@ -328,8 +328,9 @@ module RubyMutationTesting
       require_relative "rspec_adapter"
       RSpec.configuration.dry_run = true if @request["dry_run"]
       adapter = RSpecAdapter.new(self)
-      adapter.exclude(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []))
-      adapter.run(files, tests, @request["bail"], locations)
+      only = tests.to_set if @request["full_suite"]
+      adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)
+      adapter.run(files, only ? [] : tests, @request["bail"], locations)
     end
 
     def plugin_rejected?

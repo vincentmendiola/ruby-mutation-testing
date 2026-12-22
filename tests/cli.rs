@@ -4878,6 +4878,80 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
 }
 
 #[test]
+fn shared_switches_report_only_the_specific_database_fallback() -> Result<()> {
+    let dir = project(
+        "def amounts(n)\n  [\n    n + 1,\n    n + 2,\n  ]\nend\n",
+        "spec/amounts_spec.rb",
+        "require 'age'\nRSpec.describe('amounts') { it { expect(amounts(2)).to eq([3,4]) } }",
+    )?;
+    let root = dir.path();
+    fs::create_dir(root.join("config"))?;
+    fs::write(
+        root.join("config/database.yml"),
+        r#"test:
+  primary:
+    adapter: sqlite3
+    database: shop_test<%= ENV['TEST_ENV_NUMBER'] %>.sqlite3
+  "<%= ENV.fetch('POOL') %>":
+    url: postgresql://private_login:private_password@private-host.invalid/private_data
+    replica: true
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for (action, pool, file) in [
+        ("--prepare-baseline", "catalog", "reports/original.json"),
+        ("--baseline-file", "catalog", "reports/original.json"),
+        ("--prepare-baseline", "private@host", "reports/unsafe.json"),
+    ] {
+        let mut command = cli(root)?;
+        command.arg("run");
+        if action == "--prepare-baseline" {
+            command.args(["--baseline-workers", "2"]);
+        }
+        let output = command
+            .env("POOL", pool)
+            .env_remove("DATABASE_URL")
+            .env("TEST_ENV_NUMBER", "")
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .args([
+                "--rails",
+                "--share-instrumentation",
+                "--shard",
+                "1/2",
+                "--baseline-resource",
+                "TEST_ENV_NUMBER={parallel_tests}",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--reporters",
+                "progress-compact,json",
+                action,
+                file,
+            ])
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{log}");
+        assert_eq!(log.matches("instrumentation=local").count(), 1, "{log}");
+        assert!(
+            log.contains("instrumentation=local reason=database-configuration"),
+            "{log}"
+        );
+        if pool == "catalog" {
+            assert!(log.contains("catalog expected a test database"), "{log}");
+        }
+        assert!(
+            !log.contains("private") && !log.contains("postgresql://"),
+            "{log}"
+        );
+        if action == "--baseline-file" {
+            assert!(log.contains("reuse=shared"), "{log}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_switches_check_database_slots_beyond_preparation_workers() -> Result<()> {
     let dir = project(
         "def amounts(n)\n  [\n    n + 1,\n    n + 2,\n  ]\nend\n",
@@ -5020,6 +5094,7 @@ end
     let changed = invoke("--baseline-file", "1")?;
     let log = String::from_utf8(changed.stderr)?;
     assert_eq!(changed.status.code(), Some(2), "{log}");
+    assert_eq!(log.matches("instrumentation=local").count(), 1, "{log}");
     assert!(
         log.contains("instrumentation=local reason=plan") && log.contains("broken disabled switch"),
         "{log}"

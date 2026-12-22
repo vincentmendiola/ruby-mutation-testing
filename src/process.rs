@@ -23,8 +23,16 @@ pub fn lib_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/ruby_mutation_testing"))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct Summary {
+    pub completed: usize,
+    pub skipped: usize,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct Response {
+    pub summary: Option<Summary>,
     pub tests: Vec<Test>,
     #[serde(default)]
     pub probes: std::collections::HashMap<usize, std::collections::BTreeMap<String, u64>>,

@@ -5144,6 +5144,9 @@ end"#,
     let evidence = "coverage/rspec-baseline.json";
     let invoke =
         |args: &[&str], attempt: &str, tag: &str, expected: i32, reuse: &str| -> Result<()> {
+            if args[0] == "--prepare-baseline" && root.join(baseline).exists() {
+                fs::remove_file(root.join(baseline))?;
+            }
             let output = configure(cli(root)?, attempt)
                 .args([
                     "run",
@@ -5199,22 +5202,51 @@ end"#,
     let tests = ci["original"]["tests"]
         .as_array()
         .context("missing timings")?;
-    assert_eq!(tests.len(), 3);
-    assert!(tests.iter().all(|t| t["duration_ms"].is_number()));
+    let worker_data = read(evidence)?;
+    let recorded = worker_data["workers"]
+        .as_array()
+        .context("missing workers")?
+        .iter()
+        .flat_map(|w| w["tests"].as_array().unwrap())
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap(),
+                t["duration_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(tests.len(), recorded.len());
+    for test in tests {
+        assert_eq!(test["duration_ms"], recorded[test["id"].as_str().unwrap()]);
+    }
     invoke(&consume, "1", "slow", 0, "reuse=shared")?;
     assert!(fs::read_to_string(passes.path())?.starts_with("instrumented\n"));
     let imported = outcomes()?;
     let skip = passes.path().with_added_extension("skip");
     fs::write(&skip, "")?;
-    invoke(&consume, "1", "slow", 2, "")?;
+    invoke(
+        &consume,
+        "1",
+        "slow",
+        2,
+        "Instrumented baseline ran different tests",
+    )?;
     fs::remove_file(skip)?;
     fs::write(passes.path(), "")?;
     invoke(&prepare[..2], "1", "slow", 0, "")?;
     assert_eq!(fs::read_to_string(passes.path())?, "original\n");
-    assert_eq!(
-        ci["original"]["startup"],
-        read(baseline)?["original"]["startup"]
-    );
+    let startup = |saved: &Value| -> Result<std::collections::BTreeSet<u64>> {
+        saved["original"]["startup"]["lines"][SOURCE]
+            .as_array()
+            .context("missing startup lines")?
+            .iter()
+            .map(|line| line.as_u64().context("invalid startup line"))
+            .collect()
+    };
+    let boot = startup(&ci)?;
+    assert!(boot.contains(&2));
+    assert_eq!(boot, startup(&read(baseline)?)?);
     invoke(&consume, "1", "slow", 0, "reuse=shared")?;
     assert_eq!(imported, outcomes()?);
     invoke(&prepare, "2", "slow", 0, "reuse=local")?;

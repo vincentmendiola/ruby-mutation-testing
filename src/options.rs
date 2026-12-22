@@ -112,6 +112,9 @@ pub struct Options {
     pub timeout_factor: f64,
     #[arg(long, default_value_t = 5000)]
     pub timeout_ms: u64,
+    /// Scale per-test timeouts by selected examples and overhead, with this minimum in ms
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub selected_timeout_floor_ms: Option<u64>,
     #[arg(long, default_value_t = 300)]
     pub baseline_timeout: u64,
     #[arg(long)]

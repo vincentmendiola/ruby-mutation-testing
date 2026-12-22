@@ -172,9 +172,29 @@ struct Baseline {
     tests: Vec<Test>,
     files: Vec<String>,
     timeout_ms: u64,
+    overhead_ms: u64,
+    durations: HashMap<String, u64>,
     switched: HashMap<String, String>,
     switch_ids: HashSet<usize>,
     fallbacks: HashSet<usize>,
+}
+
+impl Baseline {
+    fn selected_timeout(&self, o: &Options, tests: &Value) -> Option<u64> {
+        let floor = o.selected_timeout_floor_ms?;
+        let ids = tests.as_array()?;
+        if ids.is_empty() || ids.len() >= self.durations.len() {
+            return None;
+        }
+        let elapsed = ids.iter().try_fold(self.overhead_ms, |ms, id| {
+            ms.checked_add(*self.durations.get(id.as_str()?)?)
+        })?;
+        Some(
+            o.timeout_ms
+                .saturating_add((elapsed as f64 * o.timeout_factor) as u64)
+                .clamp(floor.min(self.timeout_ms), self.timeout_ms),
+        )
+    }
 }
 
 fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
@@ -224,9 +244,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             .baseline(phase, request.clone(), capture.then_some(dir.path()), None)
             .await?,
     )?;
+    let mut elapsed = start.elapsed();
     let mut timeout_ms = o
         .timeout_ms
-        .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64);
+        .saturating_add((elapsed.as_secs_f64() * 1000. * o.timeout_factor) as u64);
     let startup = if capture {
         Startup::load(dir.path())?
     } else {
@@ -491,13 +512,29 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             )
             .await?,
         )?;
+        elapsed = start.elapsed();
         timeout_ms = timeout_ms.max(
             o.timeout_ms
-                .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64),
+                .saturating_add((elapsed.as_secs_f64() * 1000. * o.timeout_factor) as u64),
         );
     }
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
+    let mut durations = HashMap::new();
+    let mut overhead_ms = elapsed.as_millis() as u64;
+    if per_test && o.selected_timeout_floor_ms.is_some() {
+        // Runners round to milliseconds. Keep rounding uncertainty in the overhead.
+        for test in &tests {
+            let ms = test.duration_ms.saturating_sub(1);
+            if ms > overhead_ms || durations.insert(test.id.clone(), ms).is_some() {
+                durations.clear();
+                break;
+            }
+            overhead_ms -= ms;
+        }
+    }
     Ok(Baseline {
+        durations,
+        overhead_ms,
         checks,
         files,
         tests,
@@ -544,7 +581,8 @@ async fn fresh(
     ws: &Workspace,
     site: &mut Site,
     request: Value,
-    base: &Baseline,
+    checks: &[BTreeMap<String, usize>],
+    timeout_ms: u64,
 ) -> Result<()> {
     let changed = site.changed();
     if site.path.ends_with(".erb")
@@ -562,7 +600,7 @@ async fn fresh(
                 return Ok(());
             }
         }
-        for (cmd, original) in o.checker.iter().zip(&base.checks) {
+        for (cmd, original) in o.checker.iter().zip(checks) {
             let diagnostics = worker.diagnostics(cmd).await?;
             if let Some((diagnostic, _)) = diagnostics
                 .iter()
@@ -572,7 +610,7 @@ async fn fresh(
                 return Ok(());
             }
         }
-        classify(site, worker.run(request, None, base.timeout_ms).await?);
+        classify(site, worker.run(request, None, timeout_ms).await?);
         Ok(())
     }
     .await;
@@ -615,6 +653,7 @@ async fn execute(
         } else {
             site.record.get("coveredBy").unwrap_or(&all_tests)
         };
+        let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
         let req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
         let can_preload = !preload_failed && eligible(&site);
         if can_preload {
@@ -665,7 +704,7 @@ async fn execute(
                 .begin(id, &site, "mutation", confirming);
         }
         if can_preload && loaded {
-            let r = worker.run(req, None, base.timeout_ms).await?;
+            let r = worker.run(req, None, timeout_ms).await?;
             if r.timeout || r.error.is_some() {
                 loaded = false;
                 worker.stop();
@@ -678,7 +717,16 @@ async fn execute(
             for (path, original) in installed.drain() {
                 ws.restore(path, &original)?
             }
-            fresh(&o, &mut worker, &ws, &mut site, req, &base).await?;
+            fresh(
+                &o,
+                &mut worker,
+                &ws,
+                &mut site,
+                req,
+                &base.checks,
+                timeout_ms,
+            )
+            .await?;
         }
         if let Some(state) = &o.compact {
             state.lock().unwrap().end(id);
@@ -879,4 +927,28 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
         bail!(message);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn selected_timeout_preserves_full_budget_for_unknown_or_full_selection() {
+        let base = Baseline {
+            timeout_ms: 5000,
+            overhead_ms: 100,
+            durations: HashMap::from([("fast".into(), 0), ("slow".into(), 2000)]),
+            ..Default::default()
+        };
+        let mut o = Options::try_parse_from(["run", "--timeout-ms", "250"]).unwrap();
+        assert_eq!(base.selected_timeout(&o, &json!(["fast"])), None);
+        o.selected_timeout_floor_ms = Some(800);
+        assert_eq!(base.selected_timeout(&o, &json!(["fast"])), Some(800));
+        assert_eq!(base.selected_timeout(&o, &json!(["slow"])), Some(3400));
+        for ids in [json!([]), json!(["unknown"]), json!(["fast", "slow"])] {
+            assert_eq!(base.selected_timeout(&o, &ids), None);
+        }
+    }
 }

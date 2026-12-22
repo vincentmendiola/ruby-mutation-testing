@@ -80,6 +80,7 @@ fn fingerprint(
         o.no_bail,
         o.timeout_factor,
         o.timeout_ms,
+        o.selected_timeout_floor_ms,
         o.ruby_arg,
         o.build_command,
         o.checker,

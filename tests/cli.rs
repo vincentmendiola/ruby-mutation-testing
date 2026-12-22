@@ -2688,3 +2688,55 @@ fn shared_read_only_database_config_checks_names() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn selected_timeout_accounts_for_slow_covering_tests() -> Result<()> {
+    for (file, tests, status) in [
+        (
+            "spec/age_spec.rb",
+            r#"require "age"
+RSpec.describe "age" do
+  it("covers") { sleep 2 if adult?(true, 18).nil? }
+  it("unrelated") { sleep 2 }
+end
+"#,
+            "Timeout",
+        ),
+        (
+            "test/age_test.rb",
+            r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_cover
+    adult?(true, 18)
+    sleep 1.5
+  end
+  def test_unrelated = sleep 0.1
+end
+"#,
+            "Survived",
+        ),
+    ] {
+        let dir = project(CODE, file, tests)?;
+        let root = dir.path();
+        let doc: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+        fs::write(
+            root.join("ids"),
+            doc["files"][SOURCE]["mutants"][0]["id"].as_str().unwrap(),
+        )?;
+        let results = mutants(
+            root,
+            &[
+                "--ids-file",
+                "ids",
+                "--timeout-ms",
+                "250",
+                "--selected-timeout-floor-ms",
+                "800",
+            ],
+        )?;
+        assert_eq!(results[0]["coveredBy"].as_array().unwrap().len(), 1);
+        assert_eq!(results[0]["status"], status, "{results:?}");
+    }
+    Ok(())
+}

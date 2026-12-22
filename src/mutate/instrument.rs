@@ -178,6 +178,55 @@ fn needs_parent(op: &str, parent: &Node) -> bool {
     }
 }
 
+impl Sites<'_, '_> {
+    fn heredoc_body(&self, node: &Node) -> Option<(usize, usize)> {
+        use Node::*;
+        if self.regions.is_some() || !node.location().as_slice().starts_with(b"<<") {
+            return None;
+        }
+        // Only direct method statements, optionally assigned or used as a
+        // receiver. Arguments, concatenation and conditional contexts stay fresh.
+        let mut parents = self.stack.iter().rev().map(|(_, parent)| parent).peekable();
+        while let Some(call) = parents.peek().and_then(|p| p.as_call_node()) {
+            if call.arguments().is_some()
+                || call.block().is_some()
+                || call.receiver()?.location().start() != node.location().start()
+            {
+                return None;
+            }
+            parents.next();
+        }
+        parents.next_if(|p| matches!(p, LocalVariableWriteNode { .. }));
+        if !matches!(parents.next(), Some(StatementsNode { .. }))
+            || !matches!(parents.next(), Some(DefNode { .. }))
+        {
+            return None;
+        }
+        // Prism also represents dedented literal lines as separate parts.
+        let (first, close) = if let Some(s) = node.as_string_node() {
+            (s.content_loc().start(), s.closing_loc()?)
+        } else {
+            let s = node.as_interpolated_string_node()?;
+            if !s.parts().iter().all(|p| p.as_string_node().is_some()) {
+                return None;
+            }
+            (
+                s.parts().iter().next()?.location().start(),
+                s.closing_loc()?,
+            )
+        };
+        let first = first as usize;
+        // Multiple openers can even occur in separate statements on one line.
+        let tail = &self.source[node.location().end() as usize..first];
+        if tail.matches('\n').count() != 1 || tail.contains("<<") {
+            return None;
+        }
+        let end = close.start() as usize;
+        // Removing body lines can also change later line-number literals.
+        (!self.source[end..].contains("__LINE__")).then_some((first, end))
+    }
+}
+
 impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         use Node::*;
@@ -239,7 +288,17 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_leave(&mut self) {
         let (range, node) = self.stack.pop().unwrap();
         let Some((start, end)) = range else {
-            if self.regions.is_none()
+            let mut ids = vec![];
+            let mut collect = |start, end| {
+                if let Some(items) = self.pending.get(&start) {
+                    ids.extend(items.iter().filter_map(|&(i, edit)| {
+                        (edit.operator == "StringLiteral" && edit.end == end).then_some(i)
+                    }));
+                }
+            };
+            if let Some((start, end)) = self.heredoc_body(&node) {
+                collect(start, end);
+            } else if self.regions.is_none()
                 && let Some(string) = node.as_interpolated_string_node()
                 && string.opening_loc().is_none()
                 && text(&node.location()).contains('\n')
@@ -249,23 +308,17 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
                     .all(|p| matches!(p.location().as_slice().first(), Some(b'"' | b'\'')))
             {
                 // Only direct literal parts share this expression's evaluation.
-                let mut ids = vec![];
                 for part in string.parts().iter() {
                     let loc = part.location();
-                    if let Some(items) = self.pending.get(&(loc.start() as usize)) {
-                        ids.extend(items.iter().filter_map(|&(i, edit)| {
-                            (edit.operator == "StringLiteral" && edit.end == loc.end() as usize)
-                                .then_some(i)
-                        }));
-                    }
+                    collect(loc.start() as usize, loc.end() as usize);
                 }
-                if !ids.is_empty() {
-                    self.fragments.push(StringProbe {
-                        start: node.location().start() as usize,
-                        end: node.location().end() as usize,
-                        ids,
-                    });
-                }
+            }
+            if !ids.is_empty() {
+                self.fragments.push(StringProbe {
+                    start: node.location().start() as usize,
+                    end: node.location().end() as usize,
+                    ids,
+                });
             }
             return;
         };

@@ -997,3 +997,29 @@ end";
     assert_eq!(calls, ["where(a: 1)", "where(c: 3)", "where(e: 5)"]);
     Ok(())
 }
+
+#[test]
+fn heredoc_probes_require_a_single_plain_literal() {
+    for (body, expected) in [
+        ("<<TEXT\nabc\nTEXT", 1),
+        ("<<TEXT\n#{value}\nTEXT", 0),
+        ("<<TEXT if value\nabc\nTEXT", 0),
+        ("a = <<A; b = <<B\nabc\nA\ndef\nB", 0),
+        ("<<TEXT\nabc\nTEXT\n__LINE__", 0),
+    ] {
+        let source = format!("def text(value)\n{body}\nend\n");
+        let edits = generate("text.rb", &source, false).unwrap();
+        let strings: Vec<_> = edits
+            .iter()
+            .filter(|m| m.operator == "StringLiteral")
+            .enumerate()
+            .collect();
+        assert!(!strings.is_empty(), "{body}");
+        let mut probes = vec![];
+        if let Some((code, placed)) = instrument_with_strings(&source, &strings, &mut probes) {
+            assert_eq!(code, source);
+            assert!(placed.is_empty());
+        }
+        assert_eq!(probes.len(), expected, "{body}");
+    }
+}

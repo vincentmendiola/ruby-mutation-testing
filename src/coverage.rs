@@ -122,6 +122,16 @@ impl Manifest {
     }
 }
 
+impl Test {
+    pub fn coverage_aliases(&self) -> [&str; 3] {
+        let runner_id = self
+            .id
+            .split_once(':')
+            .map_or(self.id.as_str(), |(_, id)| id);
+        [&self.file, &self.id, runner_id]
+    }
+}
+
 impl Coverage {
     pub fn report_path(dir_or_file: &Path) -> std::path::PathBuf {
         if dir_or_file.is_dir() {
@@ -375,12 +385,8 @@ impl Coverage {
         let mut ids = vec![];
         for test in tests {
             let location = format!("{}:{}", test.file, test.line);
-            let runner_id = test
-                .id
-                .split_once(':')
-                .map_or(test.id.as_str(), |(_, id)| id);
             let mut found = all;
-            for key in [location.as_str(), &test.file, &test.id, runner_id] {
+            for key in std::iter::once(location.as_str()).chain(test.coverage_aliases()) {
                 if let Some(&actual) = wanted.get(key) {
                     matched.insert(actual);
                     found = true;

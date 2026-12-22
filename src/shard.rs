@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashSet},
     env, fs,
     process::Command,
 };
@@ -21,6 +22,8 @@ pub struct Partition {
     commit: Option<String>,
     run: String,
     selection: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_baseline: Option<String>,
 }
 
 impl Partition {
@@ -34,6 +37,44 @@ impl Partition {
             &self.inputs,
         ))
     }
+}
+
+// Start the most expensive sites first. Equal loads prefer the lower slot.
+// At most one slot per mutation is needed, even for very large shard counts.
+fn assign(mut costs: Vec<(String, u128)>, total: u32) -> BTreeMap<String, u32> {
+    costs.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+    let mut slots: BinaryHeap<_> = (1..=total)
+        .take(costs.len())
+        .map(|i| Reverse((0_u128, i)))
+        .collect();
+    let mut owners = BTreeMap::new();
+    for (id, cost) in costs {
+        let mut slot = slots.peek_mut().expect("a numbered shard");
+        let Reverse((load, number)) = &mut *slot;
+        owners.insert(id, *number);
+        *load += cost;
+    }
+    owners
+}
+
+pub fn balance(
+    part: &mut Partition,
+    project: &mut Project,
+    checksum: &str,
+    costs: Vec<(String, u128)>,
+) -> Result<()> {
+    let total = part.total.context("Missing shard count")?;
+    let number = part.number.context("Missing shard number")?;
+    let owners = assign(costs, total);
+    part.cost_baseline = Some(checksum.to_owned());
+    part.selection = digest((&part.selection, checksum, &owners))?;
+    project
+        .sites
+        .retain(|site| owners[site.record["id"].as_str().unwrap()] == number);
+    for (index, site) in project.sites.iter_mut().enumerate() {
+        site.index = index;
+    }
+    Ok(())
 }
 
 fn owner(id: &str, total: u32) -> Result<u32> {
@@ -193,6 +234,7 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         selection.insert(id.to_owned(), identity(&site.path, source, &site.record)?);
         // A numbered preparation reserves slot 1 but covers the full plan.
         let keep = o.prepare_baseline.is_some()
+            || o.shard_strategy == "cost"
             || if let Some(n) = total {
                 Some(owner(id, n)?) == number
             } else {
@@ -248,6 +290,7 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         number,
         total,
         selection: String::new(),
+        cost_baseline: None,
         inputs,
         commit,
         run,
@@ -267,6 +310,7 @@ struct Suite {
     config: Value,
     expected: Option<Partition>,
     numbers: HashSet<u32>,
+    owners: BTreeMap<String, u32>,
     selection: BTreeMap<String, String>,
     files: BTreeMap<String, Value>,
     tests: BTreeMap<String, (String, Value)>,
@@ -282,7 +326,10 @@ impl Suite {
                 "Duplicate or invalid shard {i}/{total}"
             );
         } else {
-            ensure!(index.is_none(), "Missing shard count");
+            ensure!(
+                index.is_none() && meta.cost_baseline.is_none(),
+                "Missing shard count"
+            );
         }
         if self.expected.is_none() {
             self.config = config.clone();
@@ -306,7 +353,10 @@ impl Suite {
             ensure!(!items.is_empty(), "Empty file in shard report");
             for m in items {
                 let id = m["id"].as_str().context("Missing mutation ID")?;
-                if let Some(n) = meta.total {
+                if meta.cost_baseline.is_some() {
+                    self.owners
+                        .insert(id.to_owned(), index.context("Missing shard number")?);
+                } else if let Some(n) = meta.total {
                     ensure!(
                         Some(owner(id, n)?) == index,
                         "Mutation {id} assigned to the wrong shard"
@@ -365,8 +415,12 @@ impl Suite {
             meta.total.is_none_or(|n| self.numbers.len() == n as usize),
             "Incomplete shard set"
         );
+        let mut commitment = meta.commitment(&self.selection, &self.config)?;
+        if let Some(checksum) = &meta.cost_baseline {
+            commitment = digest((&commitment, checksum, &self.owners))?;
+        }
         ensure!(
-            meta.commitment(&self.selection, &self.config)? == meta.selection,
+            commitment == meta.selection,
             "Incomplete or inconsistent mutation selection"
         );
         for file in self.files.values() {
@@ -555,6 +609,27 @@ pub fn merge(o: &Options, both: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balances_expensive_sites_deterministically() -> Result<()> {
+        let mut costs: Vec<_> = (0..6)
+            .map(|i| (format!("{i:024x}"), if i % 2 == 0 { 100 } else { 1 }))
+            .collect();
+        let plan = assign(costs.clone(), 2);
+        let mut hash = [0; 2];
+        let mut weighted = [0; 2];
+        for (id, cost) in &costs {
+            hash[owner(id, 2)? as usize - 1] += cost;
+            weighted[plan[id] as usize - 1] += cost;
+        }
+        assert_eq!(hash, [300, 3]);
+        assert_eq!(weighted, [200, 103]);
+        costs.reverse();
+        assert_eq!(assign(costs.clone(), 2), plan);
+        assert!(assign(costs, u32::MAX).values().all(|&i| i <= 6));
+        assert!(assign(vec![], 1).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn shared_verdict_requires_every_applicable_suite_to_pass() -> Result<()> {

@@ -219,6 +219,11 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
     rejects(root, &["discover", "--shard", "0/2"], "")?;
     rejects(
         root,
+        &["run", "--shard", "1/2", "--shard-strategy", "cost"],
+        "requires --baseline-file",
+    )?;
+    rejects(
+        root,
         &["run", "--shard", "1/2", "--mutate", "missing.rb"],
         "No matching mutations",
     )?;
@@ -4031,11 +4036,17 @@ end
         &["merge", one, "reports/two/mutation.json"],
         "Mixed shard inputs",
     )?;
+    rejects(root, &["merge", one], "Incomplete shard set")?;
+    rejects(root, &["merge", one, one], "Duplicate or invalid shard")?;
     // Preserve every mutation exactly once while changing its owner.
     std::mem::swap(&mut a["files"], &mut b["files"]);
     fs::write(root.join(one), a.to_string())?;
     fs::write(root.join(two), b.to_string())?;
-    rejects(root, &["merge", one, two], "")?;
+    rejects(
+        root,
+        &["merge", one, two],
+        "inconsistent mutation selection",
+    )?;
 
     // Keep the list in the checkout so preparation fingerprints it.
     fs::write(root.join("tax.ids"), tax["id"].as_str().unwrap())?;

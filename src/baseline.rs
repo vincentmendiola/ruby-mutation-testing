@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, env, fs, io::Write, path::Path, time::Duration}
 
 #[derive(Deserialize)]
 pub struct Original {
+    #[serde(skip)]
+    pub checksum: String,
     inputs: String,
     request: String,
     environment: String,
@@ -240,11 +242,13 @@ pub fn load(o: &Options) -> Result<Option<Original>> {
         .get_mut("original")
         .context("Missing original baseline")?
         .take();
+    let checksum = digest(&original)?;
     ensure!(
-        original.is_object() && data["sha256"] == digest(&original)?,
+        original.is_object() && data["sha256"] == checksum,
         "Invalid original baseline checksum"
     );
-    let original: Original = serde_json::from_value(original)?;
+    let mut original: Original = serde_json::from_value(original)?;
+    original.checksum = checksum;
     ensure!(
         original.shards.is_none() || original.shards == o.baseline_shards,
         "Baseline shard count differs from preparation"

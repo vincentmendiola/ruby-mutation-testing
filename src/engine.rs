@@ -233,20 +233,78 @@ fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
     Ok(())
 }
 
+// Estimate once per shard from the same saved pass, before narrowing its
+// test request. Index locations so planning doesn't scan the suite per edit.
+fn costs(
+    o: &Options,
+    project: &Project,
+    coverage: &Coverage,
+    original: &crate::baseline::Original,
+) -> Result<Vec<(String, u128)>> {
+    let mut contexts: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut full = 0;
+    let duration = |index: usize| u128::from(original.tests[index].duration_ms.max(1));
+    for (index, test) in original.tests.iter().enumerate() {
+        if test.status != "passed" {
+            continue;
+        }
+        full += duration(index);
+        let location = format!("{}:{}", test.file, test.line);
+        for key in std::iter::once(location.as_str()).chain(test.coverage_aliases()) {
+            contexts.entry(key.to_owned()).or_default().push(index);
+        }
+    }
+    let mut estimates = Vec::with_capacity(project.sites.len());
+    for site in &project.sites {
+        let time = if !site.pending()
+            || site.edit.static_site && o.static_policy == Some(Static::Ignore)
+        {
+            1
+        } else if site.edit.static_site
+            || probe_default(o, site)
+            || ignored_fallback(o, coverage, site)
+            || coverage.counterless(&site.path, site.line, site.end_line)
+            || (site.line..=site.end_line).any(|line| original.startup.reached(&site.path, line))
+        {
+            full
+        } else {
+            let mut selected = HashSet::new();
+            let mut sum = 0;
+            for key in keys(coverage, site)? {
+                let Some(tests) = contexts.get(&key) else {
+                    sum = full;
+                    break;
+                };
+                for &index in tests {
+                    if selected.insert(index) {
+                        sum += duration(index);
+                    }
+                }
+            }
+            sum.max(1)
+        };
+        estimates.push((
+            site.record["id"]
+                .as_str()
+                .context("Missing mutation ID")?
+                .to_owned(),
+            time,
+        ));
+    }
+    Ok(estimates)
+}
+
 async fn baseline(
     o: &Options,
     project: &mut Project,
     saved: Option<crate::baseline::Original>,
+    imported: Option<Coverage>,
 ) -> Result<Baseline> {
     let per_test = o.coverage == CoverageMode::PerTest;
-    let imported = o
-        .coverage_file
-        .as_ref()
-        .map(|path| Coverage::load(path, per_test, true, o.coverage_manifest.as_deref()))
-        .transpose()?;
-    if let Some(c) = &imported {
-        c.verify_runner(o.runner.as_deref().unwrap())?;
-    }
+    let imported = match imported {
+        Some(c) => Some(c),
+        None => imported_coverage(o)?,
+    };
     let workspace = Workspace::new(o, &project.files)?;
     let mut worker = Worker::new(o, &workspace.root, 0)?;
     let checks = prepare(o, &mut worker).await?;
@@ -1050,9 +1108,46 @@ fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(mut o: Options, project: Project) -> Result<bool> {
+fn imported_coverage(o: &Options) -> Result<Option<Coverage>> {
+    let imported = o
+        .coverage_file
+        .as_ref()
+        .map(|path| {
+            Coverage::load(
+                path,
+                o.coverage == CoverageMode::PerTest,
+                true,
+                o.coverage_manifest.as_deref(),
+            )
+        })
+        .transpose()?;
+    if let Some(c) = &imported {
+        c.verify_runner(o.runner.as_deref().context("Missing runner")?)?;
+    }
+    Ok(imported)
+}
+
+pub async fn run(mut o: Options, mut project: Project) -> Result<bool> {
+    let saved = crate::baseline::load(&o)?;
+    let mut imported = None;
+    if o.shard_strategy == "cost" {
+        imported = imported_coverage(&o)?;
+        let original = saved.as_ref().context("Missing shared baseline")?;
+        let estimates = costs(
+            &o,
+            &project,
+            imported.as_ref().context("Missing coverage")?,
+            original,
+        )?;
+        crate::shard::balance(
+            o.partition.as_mut().context("Missing partition")?,
+            &mut project,
+            &original.checksum,
+            estimates,
+        )?;
+    }
     if o.quiet || !o.reporter("progress-compact") {
-        return run_inner(o, project).await;
+        return run_inner(o, project, saved, imported).await;
     }
     let state = Arc::new(std::sync::Mutex::new(report::Compact::new(
         &o,
@@ -1060,7 +1155,7 @@ pub async fn run(mut o: Options, project: Project) -> Result<bool> {
     )));
     o.compact = Some(state.clone());
     let interval = std::time::Duration::from_secs(o.progress_interval.get().into());
-    let run = run_inner(o, project);
+    let run = run_inner(o, project, saved, imported);
     tokio::pin!(run);
     loop {
         tokio::select! {
@@ -1074,8 +1169,12 @@ pub async fn run(mut o: Options, project: Project) -> Result<bool> {
     }
 }
 
-async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
-    let saved = crate::baseline::load(&o)?;
+async fn run_inner(
+    o: Options,
+    mut project: Project,
+    saved: Option<crate::baseline::Original>,
+    imported: Option<Coverage>,
+) -> Result<bool> {
     ensure!(
         o.partition.is_some() || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
         "No matching mutations. Check --mutate or use --allow-empty"
@@ -1110,7 +1209,7 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
         if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
             Baseline::default()
         } else {
-            baseline(&o, &mut project, saved).await?
+            baseline(&o, &mut project, saved, imported).await?
         },
     );
     if o.dry_run_only || o.prepare_baseline.is_some() {

@@ -47,9 +47,19 @@ bundle exec ruby-mutation-testing merge reports/shard-*/mutation.json \
   --reporters clear-text,json,html --output reports/combined --threshold 80
 ```
 
-The CLI interprets each 24-digit hexadecimal mutation ID as an integer. Its remainder modulo the number of shards, plus one, assigns the job. The assignment is stable for a fixed shard count, regardless of ordering. Shards automatically write JSON and defer dashboard uploads and score enforcement to `merge`. A shard that fails its original tests or encounters a runner error still fails the job.
+By default, the CLI interprets each 24-digit hexadecimal mutation ID as an integer. Its remainder modulo the number of shards, plus one, assigns the job. The assignment is stable for a fixed shard count, regardless of ordering. Shards automatically write JSON and defer dashboard uploads and score enforcement to `merge`. A shard that fails its original tests or encounters a runner error still fails the job.
 
-For uneven workloads, run `discover` once with the same source selection, extract `files.*.mutants[].id` and distribute the IDs across UTF-8 files, one ID per line. Replace `--shard "$INDEX/8"` with `--ids-file "reports/ids-$INDEX.txt"`. An empty file selects no mutations. Unknown and duplicate IDs fail. Each job must discover the same full selection before applying its list. Merge needs every selected ID exactly once.
+For uneven workloads, [prepare a shared baseline](coverage.md#share-the-original-baseline-across-mutation-shards) once. Give every numbered job the same coverage report and original baseline. Add `--shard-strategy cost` only to the consumers. Keep the same resource templates and set each job’s environment for its numbered slot.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+  --coverage-file coverage/coverage.json --baseline-file reports/original.json \
+  --shard "$INDEX/8" --shard-strategy cost --output "reports/shard-$INDEX"
+```
+
+Cost mode sums the saved durations of distinct covering tests, with a one-millisecond minimum per test. Uncertain sites use the full passing selection. Jobs assign expensive edits first to the least loaded slot, breaking ties by mutation ID and then slot number. A local baseline rerun never changes the assignment. The strategy does not filter tests. Fail-fast exits, worker startup and contention can change actual times. Merge and combine verify the baseline checksum and the assignment of every ID within each suite.
+
+For a custom allocation, run `discover` once with the same source selection, extract `files.*.mutants[].id` and distribute the IDs across UTF-8 files, one ID per line. Replace `--shard "$INDEX/8"` with `--ids-file "reports/ids-$INDEX.txt"`. An empty file selects no mutations. Unknown and duplicate IDs fail. Each job must discover the same full selection before applying its list. Merge needs every selected ID exactly once.
 
 Merge checks the commit (when present), Ruby and test inputs, selection, runtime options, coverage artifact and shard assignments. GitHub Actions run and attempt IDs are included when available. Elsewhere, set the same unique `RMT_RUN_ID` in all jobs of a run to keep retries separate. Use only trusted artifacts from successful jobs. The checks detect inconsistent inputs and incomplete results. They do not authenticate reports.
 

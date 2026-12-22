@@ -16,6 +16,10 @@ Choose one or more reporters with `--reporters clear-text,progress,html,json`. T
 
 Override the output directory with `--output` or choose individual paths with `--html-file` and `--json-file`. Use `--quiet` to suppress terminal reporters. Treat artifacts as source code. HTML, JSON and full dashboard reports include the project's source.
 
+### Timeouts
+
+For a timed-out mutation, `testsCompleted` and `duration` retain the completed tests and their combined runtime in milliseconds. They exclude skipped, excluded and unfinished tests. The additional `elapsed` field measures the whole timed-out runner attempt in milliseconds, including startup and the time spent waiting for the hung test. With `--example-timeout-ms`, the report also records `timedOutTest` when a test was active. The immediate `progress-compact` failure line shows the same ID as `example=...`.
+
 ## Split one run across CI jobs
 
 Use the same checkout, configuration, test suite and SimpleCov artifact in every job. In a matrix with `INDEX` from 1 through 8, run the following command once per job. Provision a different database and cache namespace for each job, including the baseline. Worker numbers start over in each process.

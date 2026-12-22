@@ -148,7 +148,7 @@ async fn narrow(
 }
 
 fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
-    ensure!(!response.timeout, "Original tests timed out");
+    ensure!(response.timeout.is_none(), "Original tests timed out");
     if let Some(e) = response.diagnostic.or(response.error) {
         bail!("Original suite failed: {e}")
     }
@@ -453,7 +453,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 Some(tests.len()),
             )
             .await?;
-        ensure!(!response.timeout, "Instrumented baseline timed out");
+        ensure!(
+            response.timeout.is_none(),
+            "Instrumented baseline timed out"
+        );
         let probes = std::mem::take(&mut response.probes);
         let probe =
             original(response, false).context("Disabled mutation switches changed behavior")?;
@@ -600,16 +603,23 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
 }
 
 fn classify(site: &mut Site, mut r: Response) {
+    if let Some((elapsed, progress)) = r.timeout {
+        site.record["testsCompleted"] = json!(progress.completed);
+        site.record["duration"] = json!(progress.duration_ms);
+        site.record["elapsed"] = json!(elapsed.as_millis());
+        if let Some(id) = progress.id {
+            site.record["timedOutTest"] = json!(id);
+        }
+        return site.status(
+            "Timeout",
+            r.error.as_deref().unwrap_or("Mutation exceeded time limit"),
+        );
+    }
     r.tests
         .retain(|t| t.status != "skipped" && t.status != "excluded");
     site.record["testsCompleted"] = json!(r.tests.len());
     site.record["duration"] = json!(r.tests.iter().map(|t| t.duration_ms).sum::<u64>());
-    if r.timeout {
-        site.status(
-            "Timeout",
-            r.error.as_deref().unwrap_or("Mutation exceeded time limit"),
-        )
-    } else if r.compile_error {
+    if r.compile_error {
         site.status("CompileError", r.error.unwrap_or_default())
     } else if let Some(e) = r.error {
         site.diagnostic = r.diagnostic;
@@ -798,7 +808,7 @@ async fn execute(
         }
         if can_preload && loaded {
             let r = worker.run(req, None, timeout_ms).await?;
-            if r.timeout || r.error.is_some() {
+            if r.timeout.is_some() || r.error.is_some() {
                 loaded = false;
                 worker.stop();
             }

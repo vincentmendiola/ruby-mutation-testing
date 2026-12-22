@@ -33,7 +33,7 @@ pub struct Response {
     #[serde(default)]
     pub compile_error: bool,
     #[serde(skip)]
-    pub timeout: bool,
+    pub timeout: Option<(Duration, ExampleProgress)>,
 }
 
 // Guard the whole group, including when the waiting future is cancelled.
@@ -108,28 +108,36 @@ impl BaselineProgress {
 
 // Ruby overwrites one JSON line in the private, attempt-specific scratch file.
 // The sequence number distinguishes consecutive runs even if the ID is reused.
-fn active_example(path: &Path) -> Option<(usize, String)> {
+#[derive(Debug, Default, Deserialize, PartialEq)]
+pub struct ExampleProgress {
+    sequence: usize,
+    pub id: Option<String>,
+    pub completed: usize,
+    pub duration_ms: u64,
+}
+
+fn example_progress(path: &Path) -> Option<ExampleProgress> {
     let data = fs::read(path).ok()?;
     serde_json::from_slice(data.split(|b| *b == b'\n').next()?).ok()
 }
 
-async fn example_deadline(output: &Path, limit: Option<u64>) -> String {
+async fn example_deadline(path: &Path, limit: Option<u64>) -> ExampleProgress {
     let Some(ms) = limit else {
         return std::future::pending().await;
     };
-    let path = output.with_extension("json.active");
     let mut active = None;
     let mut start = tokio::time::Instant::now();
     loop {
         sleep(Duration::from_millis(5)).await;
-        let current = active_example(&path);
+        let current = example_progress(path);
         if current != active {
             active = current;
             start = tokio::time::Instant::now();
-        } else if let Some((_, id)) = &active
+        } else if let Some(snapshot) = current
+            && snapshot.id.is_some()
             && start.elapsed() >= Duration::from_millis(ms)
         {
-            return format!("Example {id} exceeded {ms} ms");
+            return snapshot;
         }
     }
 }
@@ -426,7 +434,7 @@ impl Worker {
                         state.lock().unwrap().baseline = None;
                     }
                     let response = result?;
-                    if response.timeout {
+                    if response.timeout.is_some() {
                         show("timed out", None)?;
                     } else if response.error.is_some() {
                         show("failed", None)?;
@@ -453,19 +461,25 @@ impl Worker {
             let output = self.prepare(&mut request, coverage, false)?;
             let preloaded = self.parent.is_some();
             let limit = request["example_timeout_ms"].as_u64();
+            let path = output.with_extension("json.active");
+            let started = std::time::Instant::now();
             let result = tokio::select! {
                 response = self.execute(&request, &output) => Ok(response),
-                _ = sleep(Duration::from_millis(timeout_ms)) => Err(limit.and_then(|_| active_example(&output.with_extension("json.active")))
-                    .map(|(_, id)| format!("Mutation exceeded time limit during {id}"))),
-                reason = example_deadline(&output, limit) => Err(Some(reason)),
+                _ = sleep(Duration::from_millis(timeout_ms)) => Err((example_progress(&path).unwrap_or_default(), None)),
+                snapshot = example_deadline(&path, limit) => Err((snapshot, limit)),
             };
             let response = match result {
                 Ok(Ok(response)) => response,
-                Err(error) => {
+                Err((snapshot, deadline)) => {
+                    let elapsed = started.elapsed();
                     self.stop();
                     self.log("runner timed out")?;
+                    let error = snapshot.id.as_ref().map(|id| match deadline {
+                        Some(ms) => format!("Example {id} exceeded {ms} ms"),
+                        None => format!("Mutation exceeded time limit during {id}"),
+                    });
                     Response {
-                        timeout: true,
+                        timeout: Some((elapsed, snapshot)),
                         error,
                         ..Response::default()
                     }
@@ -622,6 +636,32 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn outer_deadline_keeps_finished_tests_during_teardown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("job_spec.rb"),
+            r#"
+            RSpec.describe "job", order: :defined do
+              it("passed") { sleep 0.05 }
+              it("skipped") { skip }
+              after(:context) { sleep 10 }
+            end
+        "#,
+        )?;
+        let options = Options::try_parse_from(["run", "--runner", "rspec"])?;
+        let mut worker = Worker::new(&options, dir.path(), 1)?;
+        let response = worker
+            .run(json!({"active":"1","files":["job_spec.rb"]}), None, 2000)
+            .await?;
+        let (elapsed, snapshot) = response.timeout.context("Expected outer timeout")?;
+        assert!(elapsed >= Duration::from_secs(2));
+        assert_eq!(snapshot.completed, 1);
+        assert!(snapshot.duration_ms >= 45);
+        assert_eq!(snapshot.id, None);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn preloader_reaps_descendants_before_next_job() -> Result<()> {
@@ -650,7 +690,7 @@ mod tests {
         for active in ["spawn", "verify"] {
             let response = worker.run(json!({"active":active}), None, 5000).await?;
             assert!(
-                !response.timeout && response.error.is_none(),
+                response.timeout.is_none() && response.error.is_none(),
                 "{response:?}"
             );
             assert_eq!(response.tests[0].status, "passed", "{response:?}");

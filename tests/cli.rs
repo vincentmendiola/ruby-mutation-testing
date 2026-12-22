@@ -3566,8 +3566,16 @@ end
      -> Result<()> {
         let mut cmd = cli(root)?;
         if let Some((slot, host)) = resources {
-            cmd.env("TEST_ENV_NUMBER", slot.to_string())
-                .env("REDIS_URL", format!("redis://{host}:6379/{slot}"))
+            cmd.env("TEST_ENV_NUMBER", if slot == 1 { "" } else { "2" })
+                .env(
+                    "QUEUE_REDIS_URL",
+                    format!("redis://{host}:6379/{}", slot + 1),
+                )
+                .env(
+                    "CACHE_REDIS_URL",
+                    format!("redis://127.0.0.1:6379/{}", slot + 65),
+                )
+                .env("S3_BUCKET", format!("local-test-{slot}"))
                 .env("CACHE_NAMESPACE", format!("test_{slot}"));
         }
         let output = cmd
@@ -3592,9 +3600,13 @@ end
             .args(if resources.is_some() {
                 &[
                     "--baseline-resource",
-                    "TEST_ENV_NUMBER={shard}",
+                    "TEST_ENV_NUMBER={parallel_tests}",
                     "--baseline-resource",
-                    "REDIS_URL=redis://127.0.0.1:6379/{shard}",
+                    "QUEUE_REDIS_URL=redis://127.0.0.1:6379/{shard+1}",
+                    "--baseline-resource",
+                    "CACHE_REDIS_URL=redis://127.0.0.1:6379/{shard+65}",
+                    "--baseline-resource",
+                    "S3_BUCKET=local-test-{shard}",
                     "--baseline-resource",
                     "CACHE_NAMESPACE=test_{shard}",
                 ][..]
@@ -3622,8 +3634,9 @@ end
         Ok(())
     };
     let local = |slot| Some((slot, "127.0.0.1"));
-    invoke(&["--prepare-baseline", baseline], "", "test", local(0), 2)?;
-    invoke(&["--prepare-baseline", baseline], "1", "test", local(0), 0)?;
+    let prepare = ["--prepare-baseline", baseline, "--shard", "1/2"];
+    invoke(&prepare, "", "test", local(1), 2)?;
+    invoke(&prepare, "1", "test", local(1), 0)?;
     let saved: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
     assert!(saved["original"]["startup"]["lines"].is_object());
     assert!(saved["original"]["tests"][0]["duration_ms"].is_number());

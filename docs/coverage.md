@@ -100,7 +100,13 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-t
 
 The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. Preparation checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate includes each worker’s setup and group hooks. This can overestimate a shared boot.
 
-`reuse=ci` skips the original execution. A narrowed selection, custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. By default, they run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
+`reuse=ci` skips the original execution. Custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. By default, they run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
+
+### Changed-line RSpec selections
+
+With `--ci-baseline`, a selection can reuse the first examples from one CI worker in their original order. The file list must match that worker exactly. If CI ran A, B, C in order, A and B qualify. B and C must run locally because B might depend on A. The runner checks the selected IDs, descriptions, locations and startup counters. The consumer still executes the disabled switches and falls back to a fresh original if the selected outcomes change.
+
+The fallback reason identifies missing worker files (`worker-files`), an omitted earlier example or custom order (`order`), suite or group setup (`suite-hooks`, `context-hooks`), shared definitions (`shared-examples`) or missing hook and order information in older exports (`selection-metadata`). Reuse requires independent examples. Keep local baselines when helpers change behavior based on the filter or the total number of examples.
 
 ## Skip the original Minitest replay
 

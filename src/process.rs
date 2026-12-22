@@ -34,6 +34,7 @@ pub struct Summary {
 pub struct Response {
     pub summary: Option<Summary>,
     pub baseline_runtime: Option<String>,
+    pub selection_guard: Option<String>,
     #[serde(default)]
     pub database_slots: Value,
     pub tests: Vec<Test>,

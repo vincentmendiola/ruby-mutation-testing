@@ -80,7 +80,7 @@ module RubyMutationTesting
       return unless tests.uniq { it[:id] }.size == @count
 
       files = test_files.map { Pathname(it).expand_path.relative_path_from(Pathname.pwd).to_s }
-      data = @metadata.merge(tests:, files:, resultset_sha256:,
+      data = @metadata.merge(tests:, files:, resultset_sha256:, selection_guard: @selection_guard,
                              runtime: self.class.runtime(rails: SimpleCov.view_coverage?), startup: @startup,
                              branches: @formatter.branches(result), elapsed_ms:,)
       self.class.write(@path.join("#{self.class.runner}-baseline.json"), data)

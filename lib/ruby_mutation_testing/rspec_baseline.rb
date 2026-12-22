@@ -29,6 +29,7 @@ module RubyMutationTesting
     def start(notification)
       @invalid = true if @count
       @count = notification.count
+      @selection_guard = RSpecAdapter.selection_guard
     end
 
     def example_started(_notification)

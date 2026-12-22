@@ -6537,6 +6537,7 @@ fn minitest_workers_supply_only_the_original_baseline() -> Result<()> {
         r#"require "minitest/autorun"
 require "age"
 class AgeTest < Minitest::Test
+  def self.run_order = :alpha
   [17, 18].each do |age|
     define_method("test_age_#{age}") do
       File.open(ENV.fetch("PASSES"), "a") { |f| f.puts age }

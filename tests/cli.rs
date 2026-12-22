@@ -5282,3 +5282,137 @@ end"#,
     fs::remove_file(root.join(evidence))?;
     invoke(&prepare, "1", "slow", 0, "reuse=local")
 }
+
+#[test]
+fn parallel_preparation_runs_original_tests_in_distinct_workers() -> Result<()> {
+    for rspec in [false, true] {
+        let (first, second, fixture, exclude, excluded, ids) = if rspec {
+            (
+                "spec/age_spec.rb",
+                "spec/other_spec.rb",
+                r#"require "age"
+require_relative "../worker_sync"
+RSpec.describe "Age" do
+  it("checks prices") { rendezvous; expect(prices(3)).to eq([4, 5]) }
+end
+"#,
+                "--exclude-tag",
+                "slow",
+                [
+                    "rspec:spec/age_spec.rb[1:1]",
+                    "rspec:spec/other_spec.rb[1:1]",
+                    "rspec:spec/age_spec.rb[1:2]",
+                ],
+            )
+        } else {
+            (
+                "test/age_test.rb",
+                "test/other_test.rb",
+                r#"require "minitest/autorun"
+require "age"
+require_relative "../worker_sync"
+class AgeTest < Minitest::Test
+  def test_prices
+    rendezvous
+    assert_equal [4, 5], prices(3)
+  end
+end
+"#,
+                "--exclude-test",
+                "minitest:AgeTest#test_slow",
+                [
+                    "minitest:AgeTest#test_prices",
+                    "minitest:OtherTest#test_prices",
+                    "minitest:AgeTest#test_slow",
+                ],
+            )
+        };
+        let slow = if rspec {
+            r#"  it("slow", :slow) { raise if ENV["RMT_WORKER"] }"#
+        } else {
+            r#"  def test_slow = (raise if ENV["RMT_WORKER"])"#
+        };
+        let dir = project(
+            "def prices(v)\n  [\n    v + 1,\n    v + 2,\n  ]\nend\n",
+            first,
+            &fixture.replace("\nend\n", &format!("\n{slow}\nend\n")),
+        )?;
+        let root = dir.path();
+        fs::write(root.join(second), fixture.replace("Age", "Other"))?;
+        fs::write(
+            root.join("worker_sync.rb"),
+            r#"def rendezvous
+  return unless ENV["SYNC_DIR"]
+  worker = ENV.fetch("RMT_WORKER")
+  peer = {"1" => "2", "2" => "1"}.fetch(worker)
+  dir = ENV.fetch("SYNC_DIR")
+  File.write(File.join(dir, worker), Process.pid, mode: "wx")
+  500.times do
+    return if File.exist?(File.join(dir, peer))
+    sleep 0.01
+  end
+  raise "missing peer"
+end
+"#,
+        )?;
+        init_project(root)?;
+        if rspec {
+            write_rspec_coverage(root)?;
+        } else {
+            let output = command(root, "ruby")?.args(["-Ilib", "-rminitest/autorun", "-rsimplecov", "-e",
+                "SimpleCov.start { track_tests; formats :json; merging false }; Dir['test/*_test.rb'].each { |f| require_relative f }"
+            ]).output()?;
+            ensure!(output.status.success(), "{output:?}");
+        }
+        let sync = tempfile::tempdir()?;
+        let baseline = "reports/original.json";
+        let mut prepare = cli(root)?;
+        prepare
+            .env("SYNC_DIR", sync.path())
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .args([
+                "run",
+                "--prepare-baseline",
+                baseline,
+                "--baseline-workers",
+                "2",
+                "--concurrency",
+                "1",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--exclude",
+                "MethodBody,ArrayDeclaration",
+                exclude,
+                excluded,
+            ]);
+        let output = prepare.output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(
+            fs::read(sync.path().join("1"))?,
+            fs::read(sync.path().join("2"))?
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
+        let tests = saved["original"]["tests"]
+            .as_array()
+            .context("original tests")?;
+        assert_eq!(tests.len(), 3);
+        for (id, status) in ids.into_iter().zip(["passed", "passed", "excluded"]) {
+            assert!(
+                tests.iter().any(|t| t["id"] == id && t["status"] == status),
+                "{tests:?}"
+            );
+        }
+        if rspec {
+            // Reusing the exclusive marker files makes the examples fail.
+            fs::remove_file(root.join(baseline))?;
+            assert!(!prepare.output()?.status.success());
+            assert!(!root.join(baseline).exists());
+        }
+    }
+    Ok(())
+}

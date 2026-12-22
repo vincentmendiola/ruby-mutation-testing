@@ -248,7 +248,8 @@ impl State {
                     .context("bad mutation offset")?,
                 &site.edit.operator,
                 &site.edit.replacement,
-                site.edit.static_site
+                site.edit.static_site,
+                site.line_candidates.as_deref()
             ))?)
         ))
     }
@@ -500,6 +501,7 @@ mod tests {
             line,
             end_line: line,
             diagnostic: None,
+            line_candidates: None,
             index,
             record: json!({"id":format!("{index}-{line}"),"status":"Pending","coveredBy":["a"],"line":line}),
         })
@@ -533,11 +535,15 @@ mod tests {
         let (_dir, o, p) = fixture()?;
         let mut cache = Cache::open(&o, &p)?;
         let mut plan = site(&p, 0)?;
+        plan.line_candidates = Some(json!(["a", "b"]).into());
         let mut result = plan.clone();
         result.status("Killed", "failed");
         result.record["coveredBy"] = json!(["a", "b"]);
         result.record["killedBy"] = json!(["b"]);
         cache.record(&result, &plan)?;
+        let mut changed = plan.clone();
+        changed.line_candidates = Some(json!(["a", "b", "c"]).into());
+        assert!(!cache.reuse(&mut changed)?);
         assert!(cache.reuse(&mut plan)?);
         assert_eq!(plan.record["coveredBy"], result.record["coveredBy"]);
         Ok(())

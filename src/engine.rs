@@ -198,7 +198,6 @@ struct Baseline {
     switched: HashMap<String, String>,
     switch_ids: HashSet<usize>,
     fallbacks: HashSet<usize>,
-    line_candidates: HashMap<usize, Value>,
 }
 
 impl Baseline {
@@ -353,7 +352,6 @@ async fn baseline(
         .map(|t| &t.id)
         .collect();
     let mut fallbacks = HashSet::new();
-    let mut line_candidates = HashMap::new();
     let mut unscoped = false;
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
@@ -598,7 +596,7 @@ async fn baseline(
                         if eligible.is_empty() || eligible.len() == ids.len() {
                             continue;
                         }
-                        line_candidates.insert(i, site.record["coveredBy"].take());
+                        site.line_candidates = Some(site.record["coveredBy"].take().into());
                     } else if eligible.is_empty() {
                         site.status("NoCoverage", "Only skipped tests reached this expression");
                     }
@@ -699,7 +697,6 @@ async fn baseline(
         switched,
         switch_ids,
         fallbacks,
-        line_candidates,
     })
 }
 
@@ -850,7 +847,7 @@ async fn execute(
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
         let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
-        let candidates = base.line_candidates.get(&site.index);
+        let candidates = site.line_candidates.as_deref();
         // Load the same spec files as the line selection, including suite hooks,
         // while filtering execution down to the measured example IDs.
         if o.runner.as_deref() == Some("rspec")
@@ -966,7 +963,7 @@ async fn execute(
         confirming = confirm && site.record["status"] == "Survived";
         if confirming {
             site.status("Pending", "");
-            if let Some(ids) = candidates {
+            if let Some(ids) = site.line_candidates.as_deref() {
                 site.record["coveredBy"] = ids.clone();
             } else {
                 site.record.as_object_mut().unwrap().remove("coveredBy");

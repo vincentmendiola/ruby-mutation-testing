@@ -377,6 +377,40 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
 }
 
 #[test]
+fn compact_progress_distinguishes_baseline_passes() -> Result<()> {
+    let tests = MINI.replace(
+        "assert adult?(true, 18)",
+        "(sleep 1.3; assert adult?(true, 18))",
+    );
+    let dir = project(CODE, "test/age_test.rb", &tests)?;
+    let root = dir.path();
+    let output = run(
+        root,
+        &[
+            "run",
+            "--dry-run-only",
+            "--reporters",
+            "progress-compact,json",
+            "--progress-interval",
+            "1",
+        ],
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    for phase in [
+        "original full suite files=1 pass=1/2",
+        "instrumented files=1 pass=2/2",
+    ] {
+        ensure!(
+            log.lines().any(|line| line.contains(phase)
+                && line.contains("tests=0/")
+                && line.contains("mutations=pending")),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
     let mut source = CODE.to_owned();
     for i in 0..100 {
@@ -441,7 +475,7 @@ fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
         let summary = log.lines().last().context("Missing compact summary")?;
         ensure!(
             summary.contains("phase=summary")
-                && summary.contains(&format!("completed={total}/{total}"))
+                && summary.contains(&format!("mutations={total}/{total}"))
                 && summary.contains(&format!("Ignored={ignored}")),
             "{log}"
         );
@@ -1930,6 +1964,8 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
                 "run",
                 "--shard",
                 "1/1",
+                "--coverage",
+                "off",
                 "--baseline-timeout",
                 "2",
                 "--reporters",
@@ -1947,8 +1983,9 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
         assert_eq!(output.status.code(), Some(2), "{stderr}");
         if reporters.starts_with("progress-compact") {
             ensure!(
-                stderr.contains("shard 1/1 phase=baseline original full suite files=1 tests=")
-                    && stderr.contains("phase=summary outcome=failed")
+                stderr.contains(
+                    "shard 1/1 phase=baseline original full suite files=1 pass=1/1 tests="
+                ) && stderr.contains("phase=summary outcome=failed")
                     && !stderr.contains("files=1 started"),
                 "{stderr}"
             );

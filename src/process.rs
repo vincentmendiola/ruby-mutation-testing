@@ -126,7 +126,14 @@ impl BaselineProgress {
         tests.iter().filter(|t| t.status != "excluded").count()
     }
 
-    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
+    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String, String) {
+        let eta = |done, count: Option<usize>| {
+            crate::report::eta(
+                self.start.elapsed().as_secs_f64(),
+                done,
+                count.and_then(|n| n.checked_sub(done)),
+            )
+        };
         if self.parallel > 0 {
             let completed: usize = (1..=self.parallel)
                 .filter_map(|id| {
@@ -137,7 +144,12 @@ impl BaselineProgress {
                         .ok()
                 })
                 .sum();
-            return (completed, self.initial.unwrap().to_string(), String::new());
+            return (
+                completed,
+                self.initial.unwrap().to_string(),
+                String::new(),
+                eta(completed, self.initial),
+            );
         }
         // A shorter pwrite can leave a partial UTF-8 character after the newline.
         let bytes = fs::read(&self.path).unwrap_or_default();
@@ -152,7 +164,7 @@ impl BaselineProgress {
             .next()
             .filter(|id| total.is_none() && safe_example(id))
             .map_or_else(String::new, |id| format!(" last={id}"));
-        (completed, count, last)
+        (completed, count, last, eta(completed, selected))
     }
 }
 
@@ -475,9 +487,14 @@ impl Worker {
         request["progress"] = json!(progress.path);
         let prefix = format!("shard {shard} baseline {}", progress.label);
         let show = |status: &str, total: Option<usize>| {
-            let (completed, count, last) = progress.snapshot(total);
+            let (completed, count, last, eta) = progress.snapshot(total);
+            let suffix = if status == "running" {
+                format!(" eta={eta}")
+            } else {
+                String::new()
+            };
             crate::stderr_line(format!(
-                "{prefix} {status} elapsed={:.1}s selected={count} completed={completed}{last}",
+                "{prefix} {status} elapsed={:.1}s selected={count} completed={completed}{last}{suffix}",
                 progress.start.elapsed().as_secs_f64()
             ))
         };

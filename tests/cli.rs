@@ -464,7 +464,8 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
             log.ends_with('\n')
                 && log.lines().all(|line| line.starts_with(&prefix))
                 && log.contains(&format!("{prefix}baseline original"))
-                && log.contains(&format!("{prefix}[1/")),
+                && log.contains(&format!("{prefix}[1/"))
+                && log.lines().any(|line| line.ends_with(" eta=0s")),
             "{log}"
         );
         Ok(())
@@ -538,6 +539,7 @@ fn compact_progress_distinguishes_baseline_passes() -> Result<()> {
         ensure!(
             log.lines().any(|line| line.contains(phase)
                 && line.contains("tests=0/")
+                && line.contains(" eta=? ")
                 && line.contains("mutations=pending")),
             "{log}"
         );
@@ -617,6 +619,7 @@ fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
         heartbeat |= log.lines().any(|line| {
             line.contains("phase=mutation")
                 && line.contains("elapsed=")
+                && line.contains(" eta=")
                 && line.contains("lib/age.rb:2")
         });
     }

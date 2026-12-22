@@ -36,6 +36,8 @@ bundle exec ruby-mutation-testing score reports/combined/mutation.json \
 
 Use the same clean checkout and plugin configuration. The check verifies the report commit and restores the source globs, ranges, exclusions and Rails mode of each suite. The check discovers expected edits on changed lines and matches their IDs and source against the report. Missing results or mismatched edits exit 2. The reported outcomes determine both scores, so edits ignored at runtime stay out of the denominator. Both checks compare before rounding. A missed minimum exits 1. With no scorable changed edits, only the overall check applies.
 
+Progress reporters show a rough remaining time per shard in seconds, for example `eta=42s`. Mutation estimates use the average rate of completed jobs across all workers since dispatch, excluding baseline time and results resolved before dispatch (including cache hits). Baseline heartbeats estimate only the current pass. `eta=?` means the total is unknown or no timed work has finished. Slow tests and retries can change the estimate.
+
 ### Compact progress
 
 In compact heartbeats and summaries, `mutations=` replaces `completed=`. During a baseline, `mutations=pending` and `tests=2/3` counts tests in the current pass. A `?` means the total is unknown. During mutation execution, `mutations=1/4` counts reported mutations in this shard. Separate baseline failure and timeout diagnostics still use `completed=` for tests.

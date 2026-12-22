@@ -5892,6 +5892,161 @@ end
     Ok(())
 }
 
+fn configure_rspec_ci(root: &Path, passes: &Path, mut cmd: Command, attempt: &str) -> Command {
+    cmd.env_remove("GITHUB_RUN_ID")
+        .env_remove("GITHUB_RUN_ATTEMPT")
+        .env("RMT_RUN_ID", "123")
+        .env("RMT_RUN_ATTEMPT", attempt)
+        .env("PASSES", passes)
+        .env("ORIGINAL_SOURCE", root.join(SOURCE));
+    cmd
+}
+
+fn run_rspec_ci(mut cmd: Command, args: &[&str]) -> Result<()> {
+    let output = cmd
+        .args(["-Ilib", "-I", concat!(env!("CARGO_MANIFEST_DIR"), "/lib")])
+        .args(args)
+        .output()?;
+    ensure!(
+        output.status.success()
+            && !String::from_utf8_lossy(&output.stderr).contains("Skipping RSpec baseline"),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn export_rspec_ci(ruby: &impl Fn(&[&str]) -> Result<()>, files: &[&str]) -> Result<()> {
+    for (index, file) in files.iter().enumerate() {
+        let name = format!("spec-{}", index + 1);
+        ruby(&[
+            "-rrspec/core",
+            "-e",
+            r#"require "simplecov"
+name = ARGV.shift
+SimpleCov.start do
+  command_name name
+  coverage_dir "coverage/#{name}"
+  merging true
+  parallel_tests false
+  track_tests
+  enable_coverage :branch
+  formats :json
+end
+require "ruby_mutation_testing/rspec_baseline"
+RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
+exit RSpec::Core::Runner.run(ARGV)"#,
+            &name,
+            &format!("spec/{file}_spec.rb"),
+        ])?;
+    }
+    ruby(&[
+        "-rsimplecov",
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+names = (1..ARGV.shift.to_i).map { |i| "spec-#{i}" }
+paths = names.map { |name| "coverage/#{name}/.resultset.json" }
+RubyMutationTesting::RSpecBaseline.collate(paths, expected: names) do
+  coverage_dir "coverage"
+  track_tests
+  enable_coverage :branch
+  formats :json
+end"#,
+        &files.len().to_string(),
+    ])
+}
+
+#[test]
+fn rspec_ci_reuses_only_a_selected_worker_prefix() -> Result<()> {
+    for dependent in [true, false] {
+        let first = if dependent {
+            "$ready = true"
+        } else {
+            "expect(age(1)).to eq(2)"
+        };
+        let second = if dependent {
+            "expect(age(1)).to eq(2); raise 'missing setup' unless $ready"
+        } else {
+            "expect(true).to be(true)"
+        };
+        let dir = project(
+            "def age(v)\n  v + 1\nend\n",
+            "spec/one_spec.rb",
+            &format!(
+                r#"require "age"
+def record(name)
+  return unless ENV["RMT_WORKER"] == "0"
+  original = File.binread("lib/age.rb") == File.binread(ENV.fetch("ORIGINAL_SOURCE"))
+  File.open(ENV.fetch("PASSES"), "a") {{ |f| f.puts [name, original ? "original" : "instrumented"].join(" ") }}
+end
+RSpec.describe "age", order: :defined do
+  it("first") {{ record("first"); {first} }}
+  it("second") {{ record("second"); {second} }}
+end
+"#
+            ),
+        )?;
+        let root = dir.path();
+        init_project(root)?;
+        let passes = tempfile::NamedTempFile::new()?;
+        let configure = |cmd| configure_rspec_ci(root, passes.path(), cmd, "1");
+        export_rspec_ci(
+            &|args| run_rspec_ci(configure(command(root, "ruby")?), args),
+            &["one"],
+        )?;
+        let invoke = |args: &[&str], status, reuse: &str| -> Result<()> {
+            let output = configure(cli(root)?)
+                .args([
+                    "run",
+                    "--mutate",
+                    "lib/age.rb:2",
+                    "--coverage-file",
+                    "coverage/coverage.json",
+                    "--coverage-manifest",
+                    "coverage/coverage-manifest.json",
+                    "--exclude-tag",
+                    "slow",
+                    "--reporters",
+                    "progress-compact,json",
+                    "--concurrency",
+                    "1",
+                    "--shard",
+                    "1/1",
+                ])
+                .args(args)
+                .output()?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                output.status.code() == Some(status) && log.contains(reuse),
+                "{log}"
+            );
+            Ok(())
+        };
+        let baseline = "reports/original.json";
+        let prepare = [
+            "--prepare-baseline",
+            baseline,
+            "--ci-baseline",
+            "coverage/rspec-baseline.json",
+        ];
+        if dependent {
+            invoke(&prepare, 2, "reuse=local")?;
+            assert_eq!(fs::read_to_string(passes.path())?, "second original\n");
+            assert!(!root.join(baseline).exists());
+        } else {
+            invoke(&prepare, 0, "reuse=ci")?;
+            assert_eq!(fs::read_to_string(passes.path())?, "");
+            invoke(&["--baseline-file", baseline], 0, "reuse=shared")?;
+            assert_eq!(fs::read_to_string(passes.path())?, "first instrumented\n");
+            let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+            assert_eq!(report["files"][SOURCE]["mutants"][0]["status"], "Killed");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn rspec_workers_supply_only_the_original_baseline() -> Result<()> {
     let dir = project(
@@ -5939,67 +6094,9 @@ end
     let passes = tempfile::NamedTempFile::new()?;
     fs::create_dir(root.join(".bundle"))?;
     fs::write(root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n")?;
-    let configure = |mut cmd: Command, attempt: &str| {
-        cmd.env_remove("GITHUB_RUN_ID")
-            .env_remove("GITHUB_RUN_ATTEMPT")
-            .env("RMT_RUN_ID", "123")
-            .env("RMT_RUN_ATTEMPT", attempt)
-            .env("PASSES", passes.path())
-            .env("ORIGINAL_SOURCE", root.join(SOURCE));
-        cmd
-    };
-    let ruby = |args: &[&str]| -> Result<()> {
-        let output = configure(command(root, "ruby")?, "1")
-            .args(["-Ilib", "-I", concat!(env!("CARGO_MANIFEST_DIR"), "/lib")])
-            .args(args)
-            .output()?;
-        ensure!(
-            output.status.success()
-                && !String::from_utf8_lossy(&output.stderr).contains("Skipping RSpec baseline"),
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    };
-    for (name, file) in [
-        ("spec-1", "spec/one_spec.rb"),
-        ("spec-2", "spec/two_spec.rb"),
-    ] {
-        ruby(&[
-            "-rrspec/core",
-            "-e",
-            r#"require "simplecov"
-name = ARGV.shift
-SimpleCov.start do
-  command_name name
-  coverage_dir "coverage/#{name}"
-  merging true
-  parallel_tests false
-  track_tests
-  enable_coverage :branch
-  formats :json
-end
-require "ruby_mutation_testing/rspec_baseline"
-RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])
-exit RSpec::Core::Runner.run(ARGV)"#,
-            name,
-            file,
-        ])?;
-    }
-    ruby(&[
-        "-rsimplecov",
-        "-rruby_mutation_testing/rspec_baseline",
-        "-e",
-        r#"
-paths = %w[spec-1 spec-2].map { |name| "coverage/#{name}/.resultset.json" }
-RubyMutationTesting::RSpecBaseline.collate(paths, expected: %w[spec-1 spec-2]) do
-  coverage_dir "coverage"
-  track_tests
-  enable_coverage :branch
-  formats :json
-end"#,
-    ])?;
+    let configure = |cmd, attempt: &str| configure_rspec_ci(root, passes.path(), cmd, attempt);
+    let ruby = |args: &[&str]| run_rspec_ci(configure(command(root, "ruby")?, "1"), args);
+    export_rspec_ci(&ruby, &["one", "two"])?;
     let baseline = "reports/original.json";
     let evidence = "coverage/rspec-baseline.json";
     let invoke =

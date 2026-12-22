@@ -5574,6 +5574,12 @@ fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result
     adapter: postgresql
     database: <%= ENV["OVERLAP"] && ENV["TEST_ENV_NUMBER"] == "2" ? "shop_test" : "archive_test#{ENV['TEST_ENV_NUMBER']}" %>
     database_tasks: false
+<% if ENV["CATALOG"] %>
+  catalog:
+    adapter: postgresql
+    database: catalog_test
+    username: reader
+<% end %>
 "#,
     )?;
     fs::write(
@@ -5592,7 +5598,7 @@ end
     )?;
     init_project(root)?;
     write_rspec_coverage(root)?;
-    for overlap in [false, true] {
+    for (catalog, overlap) in [(false, false), (true, false), (true, true)] {
         let workers = tempfile::tempdir()?;
         let mut cmd = cli(root)?;
         cmd.env_remove("DATABASE_URL")
@@ -5601,6 +5607,7 @@ end
             .env("RMT_RUN_ID", "123")
             .env("RMT_RUN_ATTEMPT", "1")
             .env_remove("OVERLAP")
+            .env_remove("CATALOG")
             .args([
                 "run",
                 "--rails",
@@ -5619,6 +5626,17 @@ end
                 "--coverage-file",
                 "coverage/coverage.json",
             ]);
+        if catalog {
+            cmd.env("CATALOG", "1")
+                .args(["--shared-read-only", "catalog"]);
+        }
+        if catalog && !overlap {
+            cmd.env("DATABASE_URL", "postgresql://localhost/shop_test")
+                .args([
+                    "--baseline-resource",
+                    "DATABASE_URL=postgresql://localhost/shop_test{parallel_tests}",
+                ]);
+        }
         if overlap {
             cmd.env("OVERLAP", "1");
         }

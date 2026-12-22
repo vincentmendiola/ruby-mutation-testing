@@ -9,7 +9,9 @@ module RubyMutationTesting
     def self.dependency = "minitest"
 
     def self.install(files:, exclude_test: [])
-      return if ENV.key?("RMT_WORKER") || !configured?
+      return if ENV.key?("RMT_WORKER") || !configured? || !Minitest.respond_to?(:run_all_suites)
+
+      require_relative "minitest_adapter"
 
       listener = new(files, exclude_test.map(&:to_s).sort)
       listener.attach
@@ -29,14 +31,13 @@ module RubyMutationTesting
 
     def attach
       observer = self
-      hook = Minitest.respond_to?(:run_all_suites) ? :run_all_suites : :__run
       Minitest.singleton_class.prepend(Module.new do
         define_method(:run) do |*args|
           observer.begin_run
           super(*args).tap { observer.completed(it) }
         end
 
-        define_method(hook) do |reporter, options|
+        define_method(:run_all_suites) do |reporter, options|
           observer.observe(reporter, options)
           super(reporter, options)
         end
@@ -51,9 +52,9 @@ module RubyMutationTesting
     def observe(reporter, options)
       @invalid = true if @count || !serial? || options.values_at(:include, :exclude, :filter).any?
       @invalid = true unless files_loaded?
-      @pending = Minitest::Runnable.runnables.flat_map do |suite|
-        suite.methods_matching(/^test_/).map { |name| "minitest:#{suite}##{name}" }
-      end.to_set
+      return if @invalid
+
+      @pending = expected_ids
       @count = @pending.size
       reporter << self
     rescue StandardError
@@ -75,6 +76,8 @@ module RubyMutationTesting
 
     def prerecord(klass, name)
       @invalid = true if @active || !observing?
+      return if @invalid
+
       @active = "minitest:#{klass}##{name}"
       @invalid = true unless @pending.delete?(@active)
       @startup ||= @formatter.snapshot
@@ -103,13 +106,22 @@ module RubyMutationTesting
                      id:, name: result.name, status: excluded ? "excluded" : status,)
     end
 
+    def expected_ids
+      Minitest::Runnable.runnables.flat_map do |suite|
+        suite.methods_matching(/^test_/).map { |name| "minitest:#{suite}##{name}" }
+      end.to_set
+    end
+
     def files_loaded?
       @test_files.any? && @test_files.uniq == @test_files && (@test_files - $LOADED_FEATURES).empty?
     end
 
     def serial?
-      order = Minitest.respond_to?(:run_all_suites) ? :run_order : :test_order
-      Minitest::Runnable.runnables.none? { it.public_send(order) == :parallel }
+      # Rails process workers can replay callbacks on the parent thread.
+      Minitest::Runnable.runnables.all? do |suite|
+        MinitestAdapter.standard_selection?(suite) && suite.method(:run).owner == Minitest::Runnable.singleton_class &&
+          suite.run_order != :parallel
+      end
     end
 
     def observing?

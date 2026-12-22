@@ -43,13 +43,21 @@ module RubyMutationTesting
       end)
     end
 
+    def self.standard_selection?(suite)
+      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
+
+      %i[methods_matching filter_runnable_methods run_suite].all? do |method|
+        suite.method(method).owner == Minitest::Runnable.singleton_class
+      end
+    end
+
     # Calling runnable_methods for a preview would reseed and shuffle Minitest.
     # Only count the stock, unfiltered selection before the first test.
     def report_count(options)
       return if options[:include] || options[:exclude]
 
       suites = Minitest::Runnable.runnables
-      return unless suites.all? { standard_selection?(it) }
+      return unless suites.all? { MinitestAdapter.standard_selection?(it) }
 
       count = suites.sum do |suite|
         methods = suite.methods_matching(/^test_/)
@@ -94,14 +102,6 @@ module RubyMutationTesting
 
       raise "Recursive minitest-reporters coverage hook. Skip Minitest::Reporters.use! when " \
             "ENV.key?('RMT_WORKER') and install reporters before SimpleCov.start in normal test runs."
-    end
-
-    def standard_selection?(suite)
-      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
-
-      %i[methods_matching filter_runnable_methods run_suite].all? do |method|
-        suite.method(method).owner == Minitest::Runnable.singleton_class
-      end
     end
 
     # Observe only methods selected by Minitest, including generated tests.

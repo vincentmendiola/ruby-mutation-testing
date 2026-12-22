@@ -10,6 +10,13 @@ Dir.mktmpdir do |dir|
       require_relative "age"
       class AgeTest < Minitest::Test
         parallelize_me! if ENV["MODE"] == "parallel"
+        if ENV["MODE"] == "custom"
+          def self.methods_matching(pattern)
+            raise "discovered twice" if @seen
+            @seen = true
+            super
+          end
+        end
 
         def test_age
           puts "called once"
@@ -43,7 +50,7 @@ Dir.mktmpdir do |dir|
            "commit", "-qm", "test: define serial suite", exception: true,)
 
     env = { "RMT_RUN_ID" => "123", "RMT_RUN_ATTEMPT" => "1", "MT_CPU" => "2" }
-    %w[serial failed interrupted parallel filtered missing].each do |mode|
+    %w[serial failed interrupted parallel filtered missing custom].each do |mode|
       args = mode == "filtered" ? %w[--name test_age] : []
       log, status = Open3.capture2e(env.merge("MODE" => mode), RbConfig.ruby, "-I", lib, "run.rb", *args)
       raise "#{mode}: #{log}" unless status.exitstatus == { "failed" => 1, "interrupted" => 42 }.fetch(mode, 0)

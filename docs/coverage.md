@@ -115,7 +115,7 @@ files.each { |file| require File.expand_path(file) }
 
 Collect each worker’s `.resultset.json`, `minitest-worker.json` and `minitest-baseline.json` together. Collate in a fresh process using the same require and `RubyMutationTesting::MinitestBaseline.collate` in the example above. Prepare with `--runner minitest --exclude-test 'minitest:AgeTest#test_slow' --ci-baseline coverage/minitest-baseline.json` alongside the same coverage, manifest and preparation paths. Omit the exclusion in both places if there are none.
 
-Use one successful unfiltered serial run per job, with standard Minitest method discovery and independent tests. Each listed file must be required. Parallel suites (including Rails process workers) cannot supply receipts. Excluded tests still execute in CI, so their side effects must not affect other tests. Preparation uses local execution for narrowed selections or when an excluded test ran first. Use CI evidence only for jobs that completed successfully, including all exit hooks.
+Use one successful unfiltered serial run per job, with standard Minitest 6 method discovery and independent tests. Each listed file must be required. Parallel suites (including Rails process workers) cannot supply receipts. Excluded tests still execute in CI, so their side effects must not affect other tests. Preparation uses local execution for narrowed selections or when an excluded test ran first. Use CI evidence only for jobs that completed successfully, including all exit hooks.
 
 ## Share the original baseline across mutation shards
 

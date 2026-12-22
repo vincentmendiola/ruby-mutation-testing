@@ -45,5 +45,7 @@ xcrun vtool -show-build "$binary" | awk '
   END { exit !(macos && minimum) }
 '
 ruby test/package.rb
+RMT_CROSS_TARGET=ruby ruby script/package.rb
+ruby test/portable_package.rb
 echo "Verified $package SHA-256 $sha"
 echo "gh workflow run publish.yml --ref $tag -f publish=$tag -f darwin_run=$run -f darwin_sha256=$sha"

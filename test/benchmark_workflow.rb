@@ -51,6 +51,20 @@ steps = publish.fetch("steps")
 gate = steps.index { it["name"]&.start_with?("Block publishing") }
 abort unless gate < steps.index { it["uses"]&.start_with?("rubygems/configure-") }
 
+verify = steps.find { it["name"]&.start_with?("Verify all") }.fetch("run")
+Dir.mktmpdir do |dir|
+  [*targets.map { "-#{it.fetch("platform")}" }, ""].each do |suffix|
+    name = "ruby-mutation-testing-1#{suffix}.gem"
+    File.write(File.join(dir, name), suffix)
+    File.write(File.join(dir, "#{name}.sha256"), "#{Digest::SHA256.hexdigest(suffix)}  #{name}\n")
+  end
+  [true, false].each do |valid|
+    File.write(File.join(dir, "ruby-mutation-testing-1.gem"), "changed") unless valid
+    _, status = Open3.capture2e({ "GITHUB_REF_NAME" => "v1" }, "bash", "-ec", verify, chdir: dir)
+    abort unless status.success? == valid
+  end
+end
+
 # Exercise the actual shell branches without posting issues or requesting credentials.
 report = jobs.fetch("report-regression").fetch("steps").first.fetch("run")
 stub = <<~BASH

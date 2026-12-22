@@ -175,6 +175,11 @@ end
 class LauncherTest < Minitest::Test
   Status = Struct.new(:exitstatus, :termsig)
   Child = Struct.new(:status, :arguments, :waited) do
+    def exec(*args)
+      self.arguments = args
+      raise Errno::ENOENT
+    end
+
     def spawn(*args)
       self.arguments = args
       123
@@ -202,6 +207,15 @@ class LauncherTest < Minitest::Test
     assert_equal [{ "RMT_LIB" => RubyMutationTesting::LIB }, [binary, binary], "run", "path with spaces"],
                  @child.arguments
     assert_equal 123, @child.waited
+  end
+
+  def test_missing_native_engine
+    _, error = capture_io { assert_equal 2, RubyMutationTesting.run("--version", replace: true) }
+    assert_includes error, "native gem"
+    assert_includes error, "force_ruby_platform"
+    binary = RubyMutationTesting::BINARY
+    assert_equal [{ "RMT_LIB" => RubyMutationTesting::LIB }, [binary, binary], "--version"], @child.arguments
+    assert_nil @child.waited
   end
 
   def test_returns_signal_status

@@ -115,7 +115,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gem-${{ matrix.platform }}
-          path: pkg/
+          path: pkg/*.gem*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.platform == 'x86_64-linux-gnu'
+        with:
+          name: gem-ruby
+          path: pkg/ruby/
           if-no-files-found: error
 
   dogfood:
@@ -204,12 +210,12 @@ jobs:
         with:
           pattern: gem-*
           merge-multiple: true
-      - name: Verify all five packages before pushing any
+      - name: Verify all six packages before pushing any
         run: |
           set -- ./*.gem
-          test "$#" -eq 5
-          for platform in {x86_64,aarch64}-linux-{gnu,musl} arm64-darwin; do
-            package="ruby-mutation-testing-${GITHUB_REF_NAME#v}-$platform.gem"
+          test "$#" -eq 6
+          for suffix in -{x86_64,aarch64}-linux-{gnu,musl} -arm64-darwin ""; do
+            package="ruby-mutation-testing-${GITHUB_REF_NAME#v}${suffix}.gem"
             test -f "$package"
             sha256sum --check "$package.sha256"
           done

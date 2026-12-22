@@ -7,7 +7,7 @@ require "json_schemer"
 require "net/http"
 require "open3"
 
-def install_project(dir, gemfile, spec)
+def install_project(dir, gemfile)
   ENV["GEM_PATH"] = Gem.path.join(File::PATH_SEPARATOR)
   ENV["GEM_HOME"] = File.join(dir, ".gems")
   ENV["PATH"] = "#{File.dirname(RbConfig.ruby)}:#{ENV.fetch("PATH")}"
@@ -47,6 +47,9 @@ def install_project(dir, gemfile, spec)
   CODE
 
   system("bundle", "install", "--local", "--no-cache", exception: true)
+end
+
+def verify_installation(gemfile, spec)
   verify = <<~RUBY
     installed = Gem.loaded_specs.fetch("ruby-mutation-testing").cache_file
     abort "Installed a different gem" unless FileUtils.compare_file(ARGV.first, installed)
@@ -113,7 +116,8 @@ gemfile = File.realpath("pkg/#{spec.file_name}")
 Dir.mktmpdir("rmt-consumer") do |dir|
   Dir.mkdir(File.join(dir, "project"))
   Dir.chdir(File.join(dir, "project")) do
-    install_project(dir, gemfile, spec)
+    install_project(dir, gemfile)
+    verify_installation(gemfile, spec)
     run_standalone
     system("bundle", "exec", "ruby", "-rruby_mutation_testing", "-e",
            'exit RubyMutationTesting.run("--version")', exception: true,)

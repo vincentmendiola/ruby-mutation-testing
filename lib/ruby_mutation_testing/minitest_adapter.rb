@@ -72,8 +72,9 @@ module RubyMutationTesting
     def check_reporter_hooks
       return unless Minitest::Test.method_defined?(:run_without_hooks)
 
-      original = Minitest::Test.instance_method(:run_without_hooks)
-      return unless original.super_method&.original_name == :run_with_hooks
+      hook = Minitest::Test.instance_method(:run_without_hooks).super_method
+      hook = hook.super_method while hook && hook.owner != Minitest::Test
+      return unless hook&.original_name == :run_with_hooks
 
       raise "Recursive minitest-reporters coverage hook. Skip Minitest::Reporters.use! when " \
             "ENV.key?('RMT_WORKER') and install reporters before SimpleCov.start in normal test runs."

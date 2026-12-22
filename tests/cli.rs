@@ -929,6 +929,7 @@ fn minitest_reporters_tracking_loop_fails_before_running_tests_or_retrying() -> 
         r#"require "minitest/autorun"
 require "age"
 class Minitest::Test
+  prepend(Module.new { def run = super }) if ENV["EXTRA_WRAPPER"] == "yes"
   alias run_without_hooks run
   def run_with_hooks
     raise "unsafe reporter hook entered twice" if @entered
@@ -945,19 +946,22 @@ end
     )?;
     let markers = tempfile::tempdir()?;
     let entered = markers.path().join("entered");
-    let output = cli(dir.path())?
-        .env("ENTERED", &entered)
-        .args(["run", "--verbose", "--retries", "2"])
-        .output()?;
-    let stderr = String::from_utf8(output.stderr)?;
-    ensure!(
-        output.status.code() == Some(2)
-            && stderr.contains("minitest-reporters")
-            && stderr.contains("RMT_WORKER")
-            && !stderr.contains("retrying")
-            && !entered.exists(),
-        "{stderr}"
-    );
+    for wrapped in ["no", "yes"] {
+        let output = cli(dir.path())?
+            .env("EXTRA_WRAPPER", wrapped)
+            .env("ENTERED", &entered)
+            .args(["run", "--verbose", "--retries", "2"])
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        ensure!(
+            output.status.code() == Some(2)
+                && stderr.contains("minitest-reporters")
+                && stderr.contains("RMT_WORKER")
+                && !stderr.contains("retrying")
+                && !entered.exists(),
+            "{stderr}"
+        );
+    }
 
     // The same aliases without the prepended tracker are safe.
     let safe = cli(dir.path())?

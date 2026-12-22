@@ -3994,6 +3994,41 @@ end
 }
 
 #[test]
+fn a_mutation_cannot_survive_by_skipping_a_selected_test() -> Result<()> {
+    let dir = project(
+        "def fee(n)\n  n + 1\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("checks a type") { expect(fee(3)).to be_a(Integer) }
+  it("normally checks the amount") do
+    skip if fee(3) == 2
+    expect(fee(3)).to eq(4)
+  end
+end
+"#,
+    )?;
+    for flags in [&[][..], &["--fast-first"]] {
+        rejects(
+            dir.path(),
+            &[
+                &[
+                    "run",
+                    "--static",
+                    "ignore",
+                    "--exclude",
+                    "MethodBody,NumericLiteral",
+                ][..],
+                flags,
+            ]
+            .concat(),
+            "Selected test skipped during mutation",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn rspec_fast_first_only_reorders_bailing_mutations() -> Result<()> {
     let dir = project(
         "def fee(n)\n  n + 1\nend\n",

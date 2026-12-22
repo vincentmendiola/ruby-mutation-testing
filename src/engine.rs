@@ -749,6 +749,7 @@ fn classify(site: &mut Site, mut r: Response) {
             r.error.as_deref().unwrap_or("Mutation exceeded time limit"),
         );
     }
+    let selected = r.tests.len();
     r.tests
         .retain(|t| t.status != "skipped" && t.status != "excluded");
     site.record["testsCompleted"] = json!(r.tests.len());
@@ -763,7 +764,9 @@ fn classify(site: &mut Site, mut r: Response) {
     } else {
         let failed: Vec<_> = r.tests.iter().filter(|t| t.status == "failed").collect();
         site.record["killedBy"] = json!(failed.iter().map(|t| &t.id).collect::<Vec<_>>());
-        if failed.is_empty() {
+        if failed.is_empty() && r.tests.len() != selected {
+            site.status("RuntimeError", "Selected test skipped during mutation");
+        } else if failed.is_empty() {
             site.status("Survived", "")
         } else {
             site.status(

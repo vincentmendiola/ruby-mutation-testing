@@ -688,6 +688,22 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn parallel_progress_tracks_the_entire_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut progress = BaselineProgress::parallel(dir.path(), 2, 6);
+        assert_eq!(progress.snapshot(None).3, "?");
+        fs::write(dir.path().join("1"), b"3 3 first\n")?;
+        fs::write(dir.path().join("2"), b"1 3 second\n")?;
+        progress.start -= Duration::from_secs(12);
+        let (done, count, _, eta) = progress.snapshot(None);
+        assert_eq!((done, count.as_str()), (4, "6"));
+        assert!(eta.ends_with('s') && eta != "0s");
+        fs::write(dir.path().join("2"), b"3 3 last\n")?;
+        assert_eq!(progress.snapshot(None).3, "0s");
+        Ok(())
+    }
+
+    #[test]
     fn worker_responses_require_a_private_directory() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let options = Options::try_parse_from(["run", "--runner", "minitest"])?;

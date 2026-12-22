@@ -136,13 +136,25 @@ pub async fn run(
             prepare(&options, &mut child).await?;
             let dir = tempfile::tempdir()?;
             let start = Instant::now();
-            let result = child
-                .run(
-                    batch,
-                    Some(dir.path()),
-                    options.baseline_timeout.saturating_mul(1000),
-                )
-                .await?;
+            let result = if options.compact.is_some() {
+                child
+                    .run(
+                        batch,
+                        Some(dir.path()),
+                        options.baseline_timeout.saturating_mul(1000),
+                    )
+                    .await?
+            } else {
+                child
+                    .baseline(
+                        &format!("original worker={id}"),
+                        "1/1",
+                        batch,
+                        Some(dir.path()),
+                        None,
+                    )
+                    .await?
+            };
             let elapsed = start.elapsed();
             let tests = original(result, true)
                 .with_context(|| format!("Original baseline worker {id} failed"))?;

@@ -120,7 +120,7 @@ For local preparation, the following example uses the gem's default numbering. P
 
 ```sh
 TEST_ENV_NUMBER='' DATABASE_URL=postgresql://localhost/shop_test \
-  bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+  bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-tag slow \
     --coverage-file coverage/coverage.json --coverage-manifest coverage/coverage-manifest.json \
     --ci-baseline coverage/rspec-baseline.json --prepare-baseline reports/original.json \
     --shard 1/8 --baseline-workers 8 --concurrency 1 \
@@ -132,7 +132,7 @@ For `--first-is-1`, use `TEST_ENV_NUMBER={shard}` and a database template such a
 
 ### Isolate resources on one machine
 
-For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the actual environment without setting it. By default, preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
+For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the parent environment. Parallel preparation sets the corresponding slots in child processes. By default, preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
 
 ```sh
 run_slot() {

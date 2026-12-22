@@ -940,22 +940,29 @@ fn classify(site: &mut Site, mut r: Response) {
             r.error.as_deref().unwrap_or("Mutation exceeded time limit"),
         );
     }
-    let selected = r.tests.len();
-    r.tests
-        .retain(|t| t.status != "skipped" && t.status != "excluded");
-    site.record["testsCompleted"] = json!(r.tests.len());
-    site.record["duration"] = json!(r.tests.iter().map(|t| t.duration_ms).sum::<u64>());
+    let summary = r.summary.unwrap_or_else(|| {
+        let selected = r.tests.len();
+        r.tests
+            .retain(|t| t.status != "skipped" && t.status != "excluded");
+        crate::process::Summary {
+            completed: r.tests.len(),
+            skipped: selected - r.tests.len(),
+            duration_ms: r.tests.iter().map(|t| t.duration_ms).sum(),
+        }
+    });
+    site.record["testsCompleted"] = json!(summary.completed);
+    site.record["duration"] = json!(summary.duration_ms);
     if r.compile_error {
         site.status("CompileError", r.error.unwrap_or_default())
     } else if let Some(e) = r.error {
         site.diagnostic = r.diagnostic;
         site.status("RuntimeError", e)
-    } else if r.tests.is_empty() {
+    } else if summary.completed == 0 {
         site.status("RuntimeError", "No tests executed")
     } else {
         let failed: Vec<_> = r.tests.iter().filter(|t| t.status == "failed").collect();
         site.record["killedBy"] = json!(failed.iter().map(|t| &t.id).collect::<Vec<_>>());
-        if failed.is_empty() && r.tests.len() != selected {
+        if failed.is_empty() && summary.skipped > 0 {
             site.status("RuntimeError", "Selected test skipped during mutation");
         } else if failed.is_empty() {
             site.status("Survived", "")
@@ -1088,7 +1095,12 @@ async fn execute(
             .file_scope
             .as_ref()
             .map_or(&base.files, |scope| &scope.files);
-        let mut req = json!({"files":files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        let mut req = json!({"files":files,"tests":tests,"active":site.index.to_string()});
+        if o.plugin.is_empty() {
+            req["failures_only"] = json!(true);
+        } else {
+            req["mutant"] = site.record.clone();
+        }
         // The same request reaches fresh workers and forked preload children.
         // Keep the selection intact and let RSpec order within its group tree.
         if o.fast_first
@@ -1097,11 +1109,8 @@ async fn execute(
             && let Some(ids) = tests.as_array().filter(|ids| ids.len() > 1)
             && let Some(times) = ids
                 .iter()
-                .map(|id| {
-                    let id = id.as_str()?;
-                    Some((id, base.durations.get(id)?))
-                })
-                .collect::<Option<BTreeMap<_, _>>>()
+                .map(|id| base.durations.get(id.as_str()?))
+                .collect::<Option<Vec<_>>>()
         {
             req["fast_first"] = json!(times);
         }
@@ -1480,12 +1489,22 @@ mod tests {
             "contexts":["spec.rb:1","rspec:a","spec.rb:2"],
             "coverage":{"fee.rb":{"lines":[1,1,1,null],"contexts":{"0":"1","1":"1","2":"2"}}}
         }))?;
+        let sites = fee_sites()?;
+        let weights: Vec<_> = costs(&o, &sites, &coverage, &original)?
+            .into_iter()
+            .map(|(_, cost)| cost)
+            .collect();
+        assert_eq!(weights, [2, 90, 92, 92]);
+        Ok(())
+    }
+
+    fn fee_sites() -> Result<Vec<Site>> {
         let source = "def fee(n)\n  n + 1\nend\n";
         let edit = mutate::generate("fee.rb", source, false)?
             .into_iter()
             .find(|e| e.replacement == "-")
             .context("fee addition")?;
-        let sites = (1..=4)
+        Ok((1..=4)
             .map(|line| Site {
                 path: "fee.rb".into(),
                 source: source.into(),
@@ -1498,12 +1517,21 @@ mod tests {
                 file_scope: None,
                 index: line - 1,
             })
-            .collect::<Vec<_>>();
-        let weights: Vec<_> = costs(&o, &sites, &coverage, &original)?
-            .into_iter()
-            .map(|(_, cost)| cost)
-            .collect();
-        assert_eq!(weights, [2, 90, 92, 92]);
+            .collect())
+    }
+
+    #[test]
+    fn mutation_summary_counts_passes_without_test_metadata() -> Result<()> {
+        for (skipped, status) in [(0, "Survived"), (1, "RuntimeError")] {
+            let mut site = fee_sites()?.remove(0);
+            let response = serde_json::from_value(json!({
+                "tests":[], "summary":{"completed":3,"skipped":skipped,"duration_ms":42}
+            }))?;
+            classify(&mut site, response);
+            assert_eq!(site.record["status"], status);
+            assert_eq!(site.record["testsCompleted"], 3);
+            assert_eq!(site.record["duration"], 42);
+        }
         Ok(())
     }
 

@@ -141,6 +141,19 @@ module RubyMutationTesting
     end
   end
 
+  # Send each test ID once, then restore the duration map before plugin hooks.
+  def self.parse_request(json)
+    request = JSON.parse(json)
+    times = request["fast_first"]
+    if times.is_a?(Array)
+      tests = request.fetch("tests")
+      raise "Mismatched example timings" unless tests.size == times.size
+
+      request["fast_first"] = tests.zip(times).to_h
+    end
+    request
+  end
+
   # The Rust supervisor starts this process as a Linux child subreaper.
   module Preloader
     class UnsafeThreads < RuntimeError; end
@@ -158,7 +171,7 @@ module RubyMutationTesting
       raise "Unsafe preload: application spawned children" unless child_pids.empty?
 
       File.write("#{@output}.ready", "")
-      $stdin.each_line { |line| run_child(JSON.parse(line)) }
+      $stdin.each_line { |line| run_child(RubyMutationTesting.parse_request(line)) }
     rescue UnsafeThreads => e
       write(error: e.message)
       exit 1
@@ -243,11 +256,16 @@ module RubyMutationTesting
 
   # Keep one complete snapshot even if the supervisor kills the process mid-test.
   class ExampleProgress
-    def initialize(output, bail)
+    attr_reader :ids
+
+    def initialize(output, bail, failures_only)
+      @ids = [] if failures_only
       @bail = bail
       @file = File.new("#{output}.active", "w", 0o600)
       @sequence = @completed = @duration_ms = 0
     end
+
+    def summary = { completed: @completed, skipped: @ids.size - @completed, duration_ms: @duration_ms }
 
     def start(id, example)
       @sequence += 1
@@ -255,6 +273,7 @@ module RubyMutationTesting
     end
 
     def finish(test, duration_ms)
+      @ids << test[:id] if @ids
       unless %w[skipped excluded].include?(test[:status])
         @completed += 1
         @duration_ms += duration_ms
@@ -328,7 +347,7 @@ module RubyMutationTesting
     def execute
       return if plugin_rejected?
 
-      @attempt = ExampleProgress.new(@output, @request["bail"]) if @request["active"]
+      @attempt = ExampleProgress.new(@output, @request["bail"], @request["failures_only"]) if @request["active"]
       files = @request.fetch("files")
       raise "No test files" if files.empty?
 
@@ -371,15 +390,17 @@ module RubyMutationTesting
       duration_ms = (seconds * 1000).round
       @attempt&.finish(test, duration_ms)
       @probes&.finish(test.fetch(:id))
+      progress(result: test) if @progress
+      return if @attempt&.ids && test[:status] != "failed"
+
       file, line = source
       path = Pathname(file).expand_path.relative_path_from(@root).to_s
       test[:message] = utf8_message(test[:message]) if test[:message]
       @results << test.merge(file: path, line:, duration_ms:).compact
-      progress(result: test) if @progress
     end
 
     def finish
-      ids = @results.map { |test| test[:id] }
+      ids = @attempt&.ids || @results.map { |test| test[:id] }
       raise "No tests executed" if ids.empty?
       raise "Duplicate test IDs" if ids.uniq.size != ids.size
 
@@ -388,15 +409,14 @@ module RubyMutationTesting
       write
     end
 
-    def failed?
-      @results.any? { |test| test[:status] == "failed" }
-    end
+    def failed? = @results.any? { |test| test[:status] == "failed" }
 
     def output_written? = @written
 
     def write(**extra)
       @plugins&.close
       extra[:error] = utf8_message(extra[:error]) if extra[:error]
+      extra[:summary] = @attempt.summary if @attempt&.ids
       extra[:probes] = @probes.counts if @probes
       extra[:context_groups] = @context_groups if @context_groups
       File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
@@ -460,4 +480,6 @@ module RubyMutationTesting
   end
 end
 
-RubyMutationTesting::Runner.new(JSON.parse(File.read(ARGV.shift))).run if $PROGRAM_NAME == __FILE__
+if $PROGRAM_NAME == __FILE__
+  RubyMutationTesting::Runner.new(RubyMutationTesting.parse_request(File.read(ARGV.shift))).run
+end

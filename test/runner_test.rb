@@ -7,6 +7,9 @@ require "tmpdir"
 
 require_relative "../lib/ruby_mutation_testing/runner"
 
+timings = RubyMutationTesting.parse_request(JSON.generate(tests: %w[b a], fast_first: [9, 3]))
+raise timings.inspect unless timings["fast_first"] == { "b" => 9, "a" => 3 }
+
 # The launcher's test double must not intercept the probe's PID check.
 RubyMutationTesting.const_set(:Process, Object.new)
 raise "Probe lost its runner" unless RubyMutationTesting.record_probe?(0)
@@ -64,14 +67,14 @@ cases = {
     require "minitest/autorun"
     require "age"
     class AgeTest < Minitest::Test
-      [18, 21].each { |age| define_method("test_#{age}") { assert adult?(age) } }
+      [18, 21].each { |age| define_method("test_#{age}") { assert adult?(age), "adult #{age}" } }
       def test_skipped = skip("pending")
     end
   RUBY_CASE
-  "rspec" => ["spec/age_spec.rb", <<~RUBY_CASE],
+  "rspec" => ["spec/age_spec.rb", <<~'RUBY_CASE'],
     require "age"
     RSpec.describe "age" do
-      [18, 21].each { |age| it(age.to_s) { expect(adult?(age)).to be(true) } }
+      [18, 21].each { |age| it(age.to_s) { expect(adult?(age)).to be(true), "adult #{age}" } }
       xit("pending") {}
     end
   RUBY_CASE
@@ -98,6 +101,32 @@ end
 
 def outcome(result)
   result.fetch("tests").map { it.values_at("id", "status") }
+end
+
+def verify_summary_selection(invoke, id)
+  passed = invoke.call(active: "good", failures_only: true, tests: [id])
+  raise passed.inspect if passed["error"]
+  raise passed.inspect unless passed["tests"] == [] && passed.dig("summary", "completed") == 1
+
+  missing = id.sub(/18|21|1:\d/, "999")
+  partial = invoke.call(active: "good", failures_only: true, tests: [id, missing])
+  raise partial.inspect unless partial.fetch("error").include?("Missing tests: #{[missing]}")
+end
+
+def verify_failures(failed, ids)
+  raise failed.inspect if failed["error"]
+  raise failed.inspect unless outcome(failed).sort == ids.sort.map { [it, "failed"] }
+  raise failed.inspect unless failed.fetch("tests").map { it.fetch("message") }.sort == ["adult 18", "adult 21"]
+end
+
+def verify_summary(invoke, baseline, ids)
+  verify_summary_selection(invoke, ids.first)
+  failed = invoke.call(active: "bad", failures_only: true, tests: baseline.map { it["id"] })
+  verify_failures(failed, ids)
+
+  duration = failed["tests"].sum { it.fetch("duration_ms") }
+  summary = failed.fetch("summary")
+  raise failed.inspect unless summary.values_at("completed", "skipped", "duration_ms") == [2, 1, duration]
 end
 
 def verify_isolation(dir, invoke, output, id)
@@ -159,8 +188,8 @@ cases.each do |framework, (file, source)|
     File.write(File.join(dir, file), source)
     File.write(File.join(dir, "lib/age.rb"), <<~CODE)
       def adult?(age)
-        raise "state leaked" if ENV["RMT_ACTIVE"] && $visited
-        $visited = true
+        raise "state leaked" if ENV["RMT_ACTIVE"] && $visited == age
+        $visited = age
         ENV["RMT_ACTIVE"] != "bad" && (if self; nil; else; nil; end; age >= 18)
       end
       raise "worker number lost" unless ENV["TEST_ENV_NUMBER"] == "2"
@@ -171,7 +200,7 @@ cases.each do |framework, (file, source)|
     request = File.join(dir, "request.json")
     invoke = lambda do |active: nil, input: "", **opts|
       FileUtils.rm_f(output)
-      File.write(request, JSON.generate(runner: framework, files: [file], output:, **opts))
+      File.write(request, JSON.generate(runner: framework, files: [file], output:, active:, **opts))
       env = { "RMT_ACTIVE" => active, "TEST_ENV_NUMBER" => "2" }
       log, status = Open3.capture2e(env, RbConfig.ruby, runner, request,
                                     chdir: dir, stdin_data: input,)
@@ -199,6 +228,7 @@ cases.each do |framework, (file, source)|
     missing = invoke.call(tests: [ids.first.sub(/18|21|1:\d/, "999")])
     raise missing.inspect unless missing["error"]
 
+    verify_summary(invoke, baseline, ids)
     verify_isolation(dir, invoke, output, ids.first)
     verify_minitest_exclusions(File.join(dir, file), invoke) if framework == "minitest"
   end

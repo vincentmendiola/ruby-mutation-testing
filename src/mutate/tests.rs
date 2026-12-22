@@ -33,7 +33,8 @@ fn heredoc_probes_require_a_single_plain_literal() {
         ("<<TEXT\n#{value}\nTEXT", 0),
         ("<<TEXT if value\nabc\nTEXT", 0),
         ("a = <<A; b = <<B\nabc\nA\ndef\nB", 0),
-        ("<<TEXT\nabc\nTEXT\n__LINE__", 0),
+        ("<<TEXT\nabc\nTEXT\n__LINE__", 1),
+        ("<<TEXT\nabc\nTEXT\n  .strip", 0),
     ] {
         let source = format!("def text(value)\n{body}\nend\n");
         let edits = generate("text.rb", &source, false).unwrap();
@@ -50,6 +51,28 @@ fn heredoc_probes_require_a_single_plain_literal() {
         }
         assert_eq!(probes.len(), expected, "{body}");
     }
+}
+
+#[test]
+fn clearing_a_heredoc_preserves_locations_for_non_visiting_tests() -> Result<()> {
+    for (opener, newline) in [("<<~TEXT", "\n"), ("<<'TEXT'", "\r\n")] {
+        let src = format!("def label\n  {opener}\n  abc\n  def\nTEXT\nend\ndef later\n  caller_locations(0, 1).first.lineno\nend\n").replace('\n', newline);
+        let edit = generate("x.rb", &src, false)?
+            .into_iter()
+            .find(|m| m.operator == "StringLiteral")
+            .unwrap();
+        let mut changed = src.clone();
+        changed.replace_range(edit.start..edit.end, &edit.replacement);
+        changed.push_str("raise unless method(:later).source_location[1] == 7 && later == 8\nraise unless label == ''\n");
+        assert!(
+            std::process::Command::new("ruby")
+                .args(["-e", &changed])
+                .status()?
+                .success(),
+            "{changed}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -81,7 +104,7 @@ fn heredocs_keep_openers_and_bodies_together() {
         "<<~SQL.strip",
         "<<~SQL",
     );
-    assert_edit(src, "query.rb", "StringLiteral", "  SELECT 1\n", "");
+    assert_edit(src, "query.rb", "StringLiteral", "  SELECT 1\nSQL", "SQL\n");
     for body in [
         "fetch(<<A.strip, keep)\nfirst arg\nA",
         "fetch(<<A, <<B.strip)\nfirst arg\nA\nsecond arg\nB",

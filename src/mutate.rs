@@ -27,6 +27,8 @@ pub struct Mutation {
     pub default_definition_line: Option<usize>,
     #[serde(skip)]
     pub inline_branch: bool,
+    #[serde(skip)]
+    pub heredoc_opener: Option<std::ops::Range<usize>>,
 }
 
 // (compiled start, template start, length), in bytes
@@ -171,7 +173,7 @@ pub fn generate_filtered(
         let mut heredocs = Heredocs::default();
         heredocs.visit(&result.node());
         if !heredocs.pairs.is_empty() {
-            edits.retain_mut(|m| heredocs.adjust(code, m));
+            edits.retain_mut(|m| m.heredoc_opener.is_some() || heredocs.adjust(code, m));
         }
     }
     if let Some((_, regions)) = &compiled {
@@ -530,6 +532,7 @@ impl Catalog<'_, '_> {
             operator: operator.into(),
             ignored: None,
             static_site,
+            heredoc_opener: None,
             array_entry,
             default_definition_line,
             inline_branch: self.parents.iter().rev().any(|node| {

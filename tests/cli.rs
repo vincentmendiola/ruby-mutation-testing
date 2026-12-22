@@ -13,6 +13,8 @@ const SOURCE: &str = "lib/age.rb";
 const REPORT: &str = "reports/mutation/mutation.json";
 const JOURNAL: &str = ".ruby-mutation-recovery.json";
 const CODE: &str = "def adult?(enabled, age)\n  enabled && age >= 18\nend\n";
+const DUPLICATE_EDITS: &str =
+    "def adult?(enabled, age)\n  !!enabled && age >= 18 if age.positive?\nend\n";
 const MINI: &str = r#"require "minitest/autorun"
 require "age"
 class AgeTest < Minitest::Test
@@ -165,9 +167,28 @@ fn write_coverage(root: &Path) -> Result<()> {
     fs::write(root.join("coverage.json"), coverage.to_string())?;
     Ok(())
 }
+
+fn assert_canonical_edits(edits: &[Value]) {
+    let unary_columns = edits
+        .iter()
+        .filter(|m| m["mutatorName"] == "UnaryOperator")
+        .map(|m| m["location"]["start"]["column"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(unary_columns, [3]);
+    // age.positive? starts at column 29.
+    let mut predicate = edits
+        .iter()
+        .filter(|m| m["location"]["start"]["column"] == 29);
+    assert!(!predicate.clone().any(|m| m["replacement"] == "nil"));
+    assert!(
+        predicate
+            .any(|m| m["mutatorName"] == "ConditionalExpression" && m["replacement"] == "false")
+    );
+}
+
 #[test]
 fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
-    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let dir = project(DUPLICATE_EDITS, "test/age_test.rb", MINI)?;
     let root = dir.path();
     init_project(root)?;
     write_coverage(root)?;
@@ -186,8 +207,10 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
             serde_json::from_slice(&run(root, &[&["discover"][..], args].concat())?.stdout)?;
         Ok(ids_of(&doc))
     };
-    let all = discover(&[])?;
-    assert!(all.len() > 1);
+    let doc: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+    let edits = doc["files"][SOURCE]["mutants"].as_array().unwrap();
+    assert_canonical_edits(edits);
+    let all = ids_of(&doc);
     let first = discover(&["--shard", "1/2"])?;
     assert_eq!(first, discover(&["--shard", "1/2"])?);
     let mut both = [first, discover(&["--shard", "2/2"])?].concat();
@@ -1555,11 +1578,12 @@ fn static_policy_and_invalid_input_are_explicit() -> Result<()> {
 
 #[test]
 fn incremental_run_reuses_exact_results_and_invalidates_edited_tests() -> Result<()> {
-    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let dir = project(DUPLICATE_EDITS, "test/age_test.rb", MINI)?;
     let root = dir.path();
     let first = mutants(root, &["--incremental"])?;
     let cached = mutants(root, &["--incremental"])?;
-    assert!(!first.is_empty() && cached.len() == first.len());
+    assert_canonical_edits(&first);
+    assert_eq!(cached.len(), first.len());
     for (a, b) in first.iter().zip(&cached) {
         assert_eq!(a["id"], b["id"]);
         assert_eq!(a["status"], b["status"]);

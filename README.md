@@ -144,6 +144,24 @@ For the first release, register `.github/workflows/publish.yml` as `publish.yml`
 
 Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.2.9`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
 
+### Retry a release when an Apple Silicon runner is unavailable
+
+For a completed release run, first verify its tag and commit and confirm that the macOS package job never acquired a runner. Check that publication never started and that the version is absent from RubyGems. If any platform was already published, stop and reconcile it before another push.
+
+```sh
+gh run view "$RUN_ID" --json headBranch,headSha,status,jobs --jq '{headBranch,headSha,status,jobs:[.jobs[]|{name,databaseId,conclusion}]}'
+```
+
+Use the `databaseId` of the cancelled `arm64-darwin` job for `MACOS_JOB_ID` and run `gh run rerun --job "$MACOS_JOB_ID"`. [Retrying one job](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) keeps the original commit and successful Linux artifacts. GitHub also reruns dependent jobs, including publication.
+
+If the retry also ends without a runner, verify the same conditions again. On tags with the `macos_runner` input, start a fresh dispatch for the unchanged tag with the alternate [GitHub-hosted Apple Silicon image](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). The default is `macos-15`.
+
+```sh
+gh workflow run publish.yml --ref "$TAG" -f publish="$TAG" -f macos_runner=macos-26
+```
+
+A fresh dispatch builds all five packages again. It accepts artifacts only from that run. Both images run the same platform, installation and checksum checks before publication.
+
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 
 ## License

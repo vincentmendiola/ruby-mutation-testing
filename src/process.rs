@@ -390,7 +390,7 @@ impl Worker {
         phase: &str,
         mut request: Value,
         coverage: Option<&Path>,
-        known: Option<usize>,
+        known: Option<&[Test]>,
     ) -> Result<Response> {
         let o = &self.options;
         let limit = o.baseline_timeout.saturating_mul(1000);
@@ -404,9 +404,12 @@ impl Worker {
         }
         let shard = o.shard.as_deref().unwrap_or("1/1");
         let files = request["files"].as_array().unwrap().len();
+        let selected = |tests: &[Test]| tests.iter().filter(|t| t.status != "excluded").count();
         let progress = BaselineProgress {
             label: format!("{phase} files={files}"),
-            initial: known.or_else(|| request["tests"].as_array().map(Vec::len)),
+            initial: known
+                .map(selected)
+                .or_else(|| request["tests"].as_array().map(Vec::len)),
             path: self.scratch.path().join(format!("progress-{}", self.seq)),
             start: std::time::Instant::now(),
         };
@@ -439,7 +442,7 @@ impl Worker {
                     } else if response.error.is_some() {
                         show("failed", None)?;
                     } else if compact.is_none() {
-                        show("finished", Some(response.tests.len()))?;
+                        show("finished", Some(selected(&response.tests)))?;
                     }
                     return Ok(response);
                 }

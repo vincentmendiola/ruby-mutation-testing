@@ -234,6 +234,7 @@ module RubyMutationTesting
       @request = request
       $stdout.sync = true if request["runner_log"]
       @results = []
+      @completed = 0
       @progress = File.new(request["progress"], "w", 0o600) if request["progress"]
       @probes = Hash.new { |hash, id| hash[id] = {} } if request["track_probes"]
       @output = request.fetch("output")
@@ -294,13 +295,14 @@ module RubyMutationTesting
       end
     end
 
-    def progress(selected = nil)
+    def progress(selected = nil, result: nil)
       return unless @progress
 
+      @completed += 1 if result && result[:status] != "excluded"
       @selected = selected if selected
       @last_test = yield if block_given?
       # Overwrite one bounded line. Readers ignore any tail from a longer ID.
-      @progress.pwrite("#{@results.size} #{@selected} #{@last_test.to_s.byteslice(0, 512)}\n", 0)
+      @progress.pwrite("#{@completed} #{@selected} #{@last_test.to_s.byteslice(0, 512)}\n", 0)
     end
 
     def start_example
@@ -324,7 +326,7 @@ module RubyMutationTesting
       path = Pathname(file).expand_path.relative_path_from(@root).to_s
       test[:message] = test[:message]&.scrub
       @results << test.merge(file: path, line:, duration_ms:).compact
-      progress if @progress
+      progress(result: test) if @progress
     end
 
     def finish

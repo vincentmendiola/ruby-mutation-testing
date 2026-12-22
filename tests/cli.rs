@@ -1007,6 +1007,108 @@ end
 }
 
 #[test]
+fn shared_line_child_hit_runs_a_fresh_edit_with_all_examples() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? 42 : nil\nend\ndef enabled?\n  true\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  2.times { |i| it("parent #{i}") { expect(fee(false)).to be_nil } }
+  it "charges in a child" do
+    expect(enabled?).to be(true) # Include this example in the imported baseline.
+    expect(system({"RMT_ACTIVE" => nil}, RbConfig.ruby, "-Ilib", "-rage", "-e", "exit fee(true) == 42")).to be(true)
+  end
+  it("unrelated") { expect(true).to be(true) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
+        let cases = mutants(
+            root,
+            &[&["--static", "ignore", "--no-bail"][..], extra].concat(),
+        )?;
+        let edit = cases
+            .iter()
+            .find(|m| m["replacement"] == "0")
+            .context("42 to 0")?;
+        assert_eq!(
+            edit["killedBy"],
+            serde_json::json!(["rspec:spec/fee_spec.rb[1:3]"]),
+            "{edit}"
+        );
+        assert_eq!(edit["testsCompleted"], 4, "{edit}");
+        assert!(edit.get("coveredBy").is_none(), "{edit}");
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_line_keeps_suite_setup_from_an_unselected_spec() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? 42 + 0 : nil\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it "checks the fee" do
+    raise "missing setup" unless $ready
+    expect(fee(true)).to be_even
+  end
+end
+"#,
+    )?;
+    fs::write(
+        dir.path().join("spec/a_setup_spec.rb"),
+        r#"require "age"
+RSpec.configure { |c| c.before(:suite) { $ready = true } }
+RSpec.describe "setup" do
+  it("skips the fee") { expect(fee(false)).to be_nil }
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore"])?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "-")
+        .context("addition")?;
+    assert_eq!(edit["status"], "Survived", "{edit}");
+    let killed = cases
+        .iter()
+        .find(|m| m["replacement"] == "1" && m["location"]["start"]["column"] == 15)
+        .context("0 to 1")?;
+    assert_eq!(killed["status"], "Killed", "{killed}");
+    assert_eq!(killed["testsCompleted"], 1, "{killed}");
+    Ok(())
+}
+
+#[test]
+fn shared_line_confirms_a_memoized_value_with_the_other_candidate() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? ($fee ||= 42) : nil\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("warms the cache") { fee(true) }
+  it("checks the cached fee") { expect(fee(true)).to eq(42) }
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore"])?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "0")
+        .context("42 to 0")?;
+    assert_eq!(
+        edit["killedBy"],
+        serde_json::json!(["rspec:spec/fee_spec.rb[1:2]"]),
+        "{edit}"
+    );
+    Ok(())
+}
+
+#[test]
 fn declaration_defaults_select_only_omitted_arguments_locally_and_on_import() -> Result<()> {
     let dir = project(
         "def fee(pos = true, kw: true, unused: true)\n  [pos, kw, unused]\nend\n",

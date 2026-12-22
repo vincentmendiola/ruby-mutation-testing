@@ -269,7 +269,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     {
         "1/1"
     } else {
-        "1/?"
+        "1/2"
     };
     let start = Instant::now();
     let mut tests = original(

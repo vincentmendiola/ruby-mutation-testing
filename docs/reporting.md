@@ -20,7 +20,7 @@ Override the output directory with `--output` or choose individual paths with `-
 
 In compact heartbeats and summaries, `mutations=` replaces `completed=`. During a baseline, `mutations=pending` and `tests=2/3` counts tests in the current pass. A `?` means the total is unknown. During mutation execution, `mutations=1/4` counts reported mutations in this shard. Separate baseline failure and timeout diagnostics still use `completed=` for tests.
 
-The original suite shows `pass=1/1` when instrumentation is ruled out, or `pass=1/?` until coverage and switch placement determine whether another pass is needed. An instrumented run shows `pass=2/2`. Shared example discovery and a full-suite startup rerun use separate labels, `pass=discovery` and `pass=rerun`. A shard that skips baseline work emits no baseline heartbeat.
+The original suite shows `pass=1/1` when instrumentation is ruled out, or `pass=1/2` when an instrumented pass is planned. Coverage results or unsuccessful switch placement can still cause the runner to skip the second pass. An instrumented run shows `pass=2/2`. Shared example discovery and a full-suite startup rerun use separate labels, `pass=discovery` and `pass=rerun`. A shard that skips baseline work emits no baseline heartbeat.
 
 ### Timeouts
 

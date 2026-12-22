@@ -397,7 +397,7 @@ fn compact_progress_distinguishes_baseline_passes() -> Result<()> {
     )?;
     let log = String::from_utf8(output.stderr)?;
     for phase in [
-        "original full suite files=1 pass=1/?",
+        "original full suite files=1 pass=1/2",
         "instrumented files=1 pass=2/2",
     ] {
         ensure!(

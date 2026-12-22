@@ -82,13 +82,17 @@ pub struct BaselineProgress {
     start: std::time::Instant,
 }
 
-impl BaselineProgress {
-    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
-        static SAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(
+pub fn safe_example(id: &str) -> bool {
+    static SAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
                 r"\A(?:rspec:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb\[[0-9:]+\]|minitest:[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.rb:[0-9]+)\z",
             ).unwrap()
-        });
+    });
+    id.len() <= 512 && SAFE.is_match(id)
+}
+
+impl BaselineProgress {
+    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
         // A shorter pwrite can leave a partial UTF-8 character after the newline.
         let bytes = fs::read(&self.path).unwrap_or_default();
         let snapshot = String::from_utf8_lossy(&bytes);
@@ -100,7 +104,7 @@ impl BaselineProgress {
         let count = selected.map_or_else(|| "?".into(), |n| n.to_string());
         let last = fields
             .next()
-            .filter(|id| total.is_none() && SAFE.is_match(id))
+            .filter(|id| total.is_none() && safe_example(id))
             .map_or_else(String::new, |id| format!(" last={id}"));
         (completed, count, last)
     }
@@ -110,13 +114,17 @@ impl BaselineProgress {
 // The sequence number distinguishes consecutive runs even if the ID is reused.
 #[derive(Debug, Default, Deserialize, PartialEq)]
 pub struct ExampleProgress {
-    sequence: usize,
+    pub sequence: usize,
+    pub example: Option<String>,
+    pub started_ms: Option<u64>,
+    #[serde(default)]
+    pub bailed: bool,
     pub id: Option<String>,
     pub completed: usize,
     pub duration_ms: u64,
 }
 
-fn example_progress(path: &Path) -> Option<ExampleProgress> {
+pub fn example_progress(path: &Path) -> Option<ExampleProgress> {
     let data = fs::read(path).ok()?;
     serde_json::from_slice(data.split(|b| *b == b'\n').next()?).ok()
 }
@@ -469,6 +477,16 @@ impl Worker {
             let preloaded = self.parent.is_some();
             let limit = request["example_timeout_ms"].as_u64();
             let path = output.with_extension("json.active");
+            if let Some(state) = &self.options.compact
+                && let Some(tests) = request["tests"].as_array()
+                && request["active"].is_string()
+            {
+                state
+                    .lock()
+                    .unwrap()
+                    .attempt(self.worker, path.clone(), tests.len());
+                request["compact"] = json!(true);
+            }
             let started = std::time::Instant::now();
             let result = tokio::select! {
                 response = self.execute(&request, &output) => Ok(response),

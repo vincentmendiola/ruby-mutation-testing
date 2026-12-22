@@ -1186,8 +1186,7 @@ pub async fn run(mut o: Options, mut project: Project) -> Result<bool> {
     loop {
         tokio::select! {
             result = &mut run => {
-                let outcome = if matches!(result, Ok(true)) { "passed" } else { "failed" };
-                state.lock().unwrap().print(&format!("summary outcome={outcome}"))?;
+                state.lock().unwrap().summary(matches!(result, Ok(true)))?;
                 return result;
             }
             _ = tokio::time::sleep(interval) => state.lock().unwrap().heartbeat()?,
@@ -1239,6 +1238,10 @@ async fn run_inner(
         },
     );
     if o.dry_run_only || o.prepare_baseline.is_some() {
+        if let Some(state) = &o.compact {
+            state.lock().unwrap().baseline_tests =
+                crate::process::BaselineProgress::selected(&base.tests);
+        }
         if !o.quiet {
             let passed = base.tests.iter().filter(|t| t.status == "passed").count();
             crate::stderr_line(if passed == 0 {

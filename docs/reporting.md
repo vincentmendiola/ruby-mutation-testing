@@ -20,6 +20,8 @@ Override the output directory with `--output` or choose individual paths with `-
 
 In compact heartbeats and summaries, `mutations=` replaces `completed=`. During a baseline, `mutations=pending` and `tests=2/3` counts tests in the current pass. A `?` means the total is unknown. During mutation execution, `mutations=1/4` counts reported mutations in this shard. Separate baseline failure and timeout diagnostics still use `completed=` for tests.
 
+A successful `--prepare-baseline` or `--dry-run-only` command ends with `phase=prepare-baseline` or `phase=dry-run-only`, the completed test count (for example, `tests=2/2`) and `mutations=not-run`. The count includes skipped tests and excludes filtered tests. To collect shard results, look for `phase=summary`. An empty shard reports `mutations=0/0`.
+
 The original suite shows `pass=1/1` when instrumentation is ruled out, or `pass=1/2` when an instrumented pass is planned. Coverage results or unsuccessful switch placement can still cause the runner to skip the second pass. An instrumented run shows `pass=2/2`. Shared example discovery and a full-suite startup rerun use separate labels, `pass=discovery` and `pass=rerun`. A shard that skips baseline work emits no baseline heartbeat.
 
 During mutation execution, `progress-compact` shows the oldest active mutation’s elapsed time and completed examples out of those selected for this attempt. Each retry or full-suite confirmation starts its own count. The heartbeat shows the current example’s elapsed time and, when safe, its RSpec ID or Minitest source location. Between examples it shows `example=between`, with `startup` and `teardown` before and after the selection.

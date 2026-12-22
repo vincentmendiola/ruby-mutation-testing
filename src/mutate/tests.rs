@@ -27,6 +27,59 @@ fn lambda_defaults_do_not_inherit_outer_array_contexts() {
 }
 
 #[test]
+fn heredocs_keep_openers_and_bodies_together() {
+    for body in [
+        "<<~SQL.strip\n  SELECT 1 FROM widgets\nSQL",
+        "<<~SQL.strip\r\n  SELECT #{id}\r\nSQL",
+        "fetch(<<A, <<B)\nfirst arg\nA\nsecond arg\nB",
+        "require <<'LIB'\nmy_library\nLIB",
+        "<<`CMD`\necho hello\nCMD",
+        "<<`CMD`\necho #{name}\nCMD",
+    ] {
+        let src = format!("def query\n{body}\nend\n");
+        assert_edit(&src, "query.rb", "MethodBody", body, "nil");
+    }
+    let call = "fetch(<<~SQL)\n  SELECT 1\nSQL";
+    assert_edit(
+        &format!("def query\nv = {call}\nv\nend"),
+        "query.rb",
+        "CallExpression",
+        call,
+        "nil",
+    );
+    let src = "def query\n<<~SQL.strip\n  SELECT 1\nSQL\nend";
+    assert_edit(
+        src,
+        "query.rb",
+        "MethodExpression",
+        "<<~SQL.strip",
+        "<<~SQL",
+    );
+    assert_edit(src, "query.rb", "StringLiteral", "  SELECT 1\n", "");
+    for body in [
+        "fetch(<<A.strip, keep)\nfirst arg\nA",
+        "fetch(<<A, <<B.strip)\nfirst arg\nA\nsecond arg\nB",
+        "fetch(<<A, other(\nfirst arg\nA\n  2))",
+        "first(<<A); second(<<B)\nfirst arg\nA\nsecond arg\nB",
+        "\"value #{<<~SQL.strip} after\"\n SELECT 1\nSQL",
+        "<<~SQL\n SELECT 1\nSQL\n .strip",
+        "<<~SQL.strip(<<~OTHER)\n select\nSQL\n extra\nOTHER",
+    ] {
+        let src = format!("def query\n{body}\nend\n");
+        let edits = generate("query.rb", &src, false).unwrap();
+        assert!(edits.iter().any(|m| m.operator == "MethodBody"));
+        for m in edits {
+            let mut changed = src.clone();
+            changed.replace_range(m.start..m.end, &m.replacement);
+            assert!(
+                ruby_prism::parse(changed.as_bytes()).is_success(),
+                "{m:?}\n{changed}"
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_spans_and_grammar() {
     for (src, id, before, after) in [
         ("def adult?(age) = age >= 18", "EqualityOperator", ">=", ">"),

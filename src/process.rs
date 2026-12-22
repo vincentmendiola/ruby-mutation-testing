@@ -394,6 +394,7 @@ impl Worker {
     pub async fn baseline(
         &mut self,
         phase: &str,
+        pass: &str,
         mut request: Value,
         coverage: Option<&Path>,
         known: Option<&[Test]>,
@@ -430,7 +431,10 @@ impl Worker {
         };
         let compact = o.compact.clone();
         if let Some(state) = &compact {
-            state.lock().unwrap().baseline = Some(progress.clone());
+            state.lock().unwrap().baseline = Some(BaselineProgress {
+                label: format!("{} pass={pass}", progress.label),
+                ..progress.clone()
+            });
         } else {
             show("started", None)?;
         }

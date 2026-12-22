@@ -335,6 +335,10 @@ impl Catalog<'_, '_> {
         if c.is_safe_navigation()
             && c.arguments().is_none()
             && c.block().is_none()
+            && !self
+                .parents
+                .iter()
+                .any(|p| matches!(p, Node::DefinedNode { .. }))
             && let Some(receiver) = c.receiver()
             && receiver.as_call_node().is_some()
         {

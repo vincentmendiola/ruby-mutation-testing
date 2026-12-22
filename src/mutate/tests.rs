@@ -1075,6 +1075,11 @@ fn safe_reads_keep_the_outermost_active_nil_edit() {
 
 #[test]
 fn safe_reads_preserve_distinct_or_unpaired_receiver_edits() {
+    // defined?(nil&.strip) returns nil, whereas defined?(nil) returns "nil".
+    let defined = "defined?(x.name&.strip)";
+    for span in ["x.name", "x.name&.strip"] {
+        assert_edit(defined, "x.rb", "CallExpression", span, "nil");
+    }
     for src in [
         "x.name.strip",
         "x.name&.strip(saved = work)",

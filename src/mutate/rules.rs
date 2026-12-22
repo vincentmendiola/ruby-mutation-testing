@@ -420,6 +420,21 @@ impl Catalog<'_, '_> {
             || c.block().is_some()
             || c.opening_loc().is_some()
         {
+            // Typed Prism children can skip branch-enter hooks. Compare the
+            // actual predicate span so calls in branch bodies still return nil.
+            // Until only emits true, so its nil edit stays distinct.
+            let predicate = self.parents.last().and_then(|p| {
+                p.as_if_node()
+                    .map(|n| n.predicate())
+                    .or_else(|| p.as_unless_node().map(|n| n.predicate()))
+                    .or_else(|| p.as_while_node().map(|n| n.predicate()))
+            });
+            if predicate.is_some_and(|p| {
+                p.location().start() == c.location().start()
+                    && p.location().end() == c.location().end()
+            }) {
+                return;
+            }
             let statement = self
                 .parents
                 .last()

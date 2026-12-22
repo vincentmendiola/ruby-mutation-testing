@@ -87,6 +87,64 @@ fn exact_spans_and_grammar() {
 }
 
 #[test]
+fn output_keys_match_byte_for_byte_source_equality() {
+    use std::collections::HashMap;
+    let mut edit = generate("x.rb", "true", false).unwrap().pop().unwrap();
+    for source in ["!¡!!!", "abababa", "éééx"] {
+        let mut keys = HashMap::new();
+        let mut outputs = HashMap::new();
+        for (start, _) in source.char_indices() {
+            for end in start + 1..=source.len() {
+                if !source.is_char_boundary(end) {
+                    continue;
+                }
+                for replacement in ["", "!", "é", "éé", "ab", "bab", "ababa"] {
+                    edit.start = start;
+                    edit.end = end;
+                    edit.replacement = replacement.into();
+                    let key = output_key(source.as_bytes(), &edit);
+                    let mut output = source.to_owned();
+                    output.replace_range(start..end, replacement);
+                    assert_eq!(keys.entry(output.clone()).or_insert(key.clone()), &key);
+                    assert_eq!(outputs.entry(key).or_insert(output.clone()), &output);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nil_and_false_coalesce_only_for_complete_truth_tests() {
+    let call = "request.ready?";
+    for source in [
+        "return :yes if request.ready?",
+        "submit unless request.ready?",
+        "while request.ready?; run; end",
+        "request.ready? ? submit : wait",
+    ] {
+        let edits = generate("x.rb", source, false).unwrap();
+        let at_call = |m: &&Mutation| &source[m.start..m.end] == call;
+        let mut matches = edits.iter().filter(at_call);
+        assert!(!matches.clone().any(|m| m.replacement == "nil"), "{source}");
+        assert!(
+            matches.any(|m| m.operator == "ConditionalExpression" && m.replacement == "false"),
+            "{source}"
+        );
+    }
+    for source in [
+        "value = request.ready?",
+        "if value = request.ready?; run; end",
+        "run if request.ready? || notify()",
+        "run if check(request.ready?)",
+        "until request.ready?; run; end",
+        "ready ? request.ready? : wait",
+        "if enabled; request.ready?; end",
+    ] {
+        assert_edit(source, "x.rb", "CallExpression", call, "nil");
+    }
+}
+
+#[test]
 fn no_keyword_hash_or_comment_edits() {
     let src = "f(key: 'a >= b') # 1 == 2";
     let edits = generate("x.rb", src, false).unwrap();

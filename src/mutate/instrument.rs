@@ -192,6 +192,13 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         use Node::*;
         let loc = node.location();
+        // A switch copies the enclosing expression into its alternative. A
+        // second opener would consume the next heredoc even while disabled.
+        if heredoc_close(&node).is_some() {
+            for (range, _) in &mut self.stack {
+                *range = None;
+            }
+        }
         let eligible = matches!(
             node,
             CallNode { .. }

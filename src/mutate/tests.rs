@@ -766,6 +766,24 @@ fn rails_dsl_needs_evidence() {
 }
 
 #[test]
+fn switch_alternatives_never_copy_heredoc_openers() -> Result<()> {
+    for value in ["abc", "abc #{n}"] {
+        let source = format!(
+            "def check(n)\n  wrap([String(<<~SQL.strip), n << 1])\n    {value}\n  SQL\nend\ndef other\n  <<~SQL\n    next\n  SQL\nend"
+        );
+        let edits = generate("x.rb", &source, false)?;
+        let find = |op: &str| edits.iter().position(|m| m.operator == op).unwrap();
+        let strip = find("MethodExpression");
+        let shift = find("BitwiseOperator");
+        let (ruby, placed) =
+            instrument_partial(&source, &[(strip, &edits[strip]), (shift, &edits[shift])]).unwrap();
+        assert_eq!(placed, HashSet::from([shift]), "{ruby}");
+        assert_eq!(ruby.matches("<<~SQL").count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn activation_matches_isolated_mutants() {
     let src = r##"def check(x) = (x >= 18 && x < 21) && "age " "#{x + 1}""##;
     let edits = generate("a.rb", src, false).unwrap();

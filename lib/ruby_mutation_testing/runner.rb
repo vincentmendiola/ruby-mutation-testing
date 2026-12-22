@@ -141,6 +141,19 @@ module RubyMutationTesting
     end
   end
 
+  # Send each test ID once, then restore the duration map before plugin hooks.
+  def self.parse_request(json)
+    request = JSON.parse(json)
+    times = request["fast_first"]
+    if times.is_a?(Array)
+      tests = request.fetch("tests")
+      raise "Mismatched example timings" unless tests.size == times.size
+
+      request["fast_first"] = tests.zip(times).to_h
+    end
+    request
+  end
+
   # The Rust supervisor starts this process as a Linux child subreaper.
   module Preloader
     class UnsafeThreads < RuntimeError; end
@@ -158,7 +171,7 @@ module RubyMutationTesting
       raise "Unsafe preload: application spawned children" unless child_pids.empty?
 
       File.write("#{@output}.ready", "")
-      $stdin.each_line { |line| run_child(JSON.parse(line)) }
+      $stdin.each_line { |line| run_child(RubyMutationTesting.parse_request(line)) }
     rescue UnsafeThreads => e
       write(error: e.message)
       exit 1
@@ -467,4 +480,6 @@ module RubyMutationTesting
   end
 end
 
-RubyMutationTesting::Runner.new(JSON.parse(File.read(ARGV.shift))).run if $PROGRAM_NAME == __FILE__
+if $PROGRAM_NAME == __FILE__
+  RubyMutationTesting::Runner.new(RubyMutationTesting.parse_request(File.read(ARGV.shift))).run
+end

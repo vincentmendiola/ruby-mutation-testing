@@ -7,6 +7,9 @@ require "tmpdir"
 
 require_relative "../lib/ruby_mutation_testing/runner"
 
+timings = RubyMutationTesting.parse_request(JSON.generate(tests: %w[b a], fast_first: [9, 3]))
+raise timings.inspect unless timings["fast_first"] == { "b" => 9, "a" => 3 }
+
 # The launcher's test double must not intercept the probe's PID check.
 RubyMutationTesting.const_set(:Process, Object.new)
 raise "Probe lost its runner" unless RubyMutationTesting.record_probe?(0)
@@ -100,11 +103,20 @@ def outcome(result)
   result.fetch("tests").map { it.values_at("id", "status") }
 end
 
-def verify_summary(invoke, baseline, ids)
-  passed = invoke.call(active: "good", failures_only: true, tests: [ids.first])
+def verify_summary_selection(invoke, id)
+  passed = invoke.call(active: "good", failures_only: true, tests: [id])
+  raise passed.inspect if passed["error"]
   raise passed.inspect unless passed["tests"] == [] && passed.dig("summary", "completed") == 1
 
+  missing = id.sub(/18|21|1:\d/, "999")
+  partial = invoke.call(active: "good", failures_only: true, tests: [id, missing])
+  raise partial.inspect unless partial.fetch("error").include?("Missing tests: #{[missing]}")
+end
+
+def verify_summary(invoke, baseline, ids)
+  verify_summary_selection(invoke, ids.first)
   failed = invoke.call(active: "bad", failures_only: true, tests: baseline.map { it["id"] })
+  raise failed.inspect if failed["error"]
   raise failed.inspect unless outcome(failed).sort == ids.sort.map { [it, "failed"] }
 
   duration = failed["tests"].sum { it.fetch("duration_ms") }

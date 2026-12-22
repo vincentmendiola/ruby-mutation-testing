@@ -1109,11 +1109,8 @@ async fn execute(
             && let Some(ids) = tests.as_array().filter(|ids| ids.len() > 1)
             && let Some(times) = ids
                 .iter()
-                .map(|id| {
-                    let id = id.as_str()?;
-                    Some((id, base.durations.get(id)?))
-                })
-                .collect::<Option<BTreeMap<_, _>>>()
+                .map(|id| base.durations.get(id.as_str()?))
+                .collect::<Option<Vec<_>>>()
         {
             req["fast_first"] = json!(times);
         }

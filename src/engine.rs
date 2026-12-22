@@ -15,9 +15,9 @@ use ruby_mutation_testing::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Write,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinSet};
@@ -940,12 +940,32 @@ async fn fresh(
     result
 }
 
+fn preload_eligible(o: &Options, base: &Baseline, site: &Site) -> bool {
+    cfg!(target_os = "linux")
+        && o.preload != Preload::Off
+        && o.checker.is_empty()
+        && o.plugin.is_empty()
+        && !site.edit.static_site
+        && base.switch_ids.contains(&site.index)
+}
+
+// Reserve one job per worker before any worker can claim the remaining jobs.
+fn dispatch<T>(jobs: Vec<T>, count: usize) -> impl Iterator<Item = impl Iterator<Item = T>> {
+    let mut jobs = jobs.into_iter();
+    let reserved: Vec<_> = jobs.by_ref().take(count).collect();
+    let pending = Arc::new(Mutex::new(jobs));
+    reserved.into_iter().map(move |first| {
+        let pending = pending.clone();
+        std::iter::once(first).chain(std::iter::from_fn(move || pending.lock().unwrap().next()))
+    })
+}
+
 async fn execute(
     o: Arc<Options>,
     base: Arc<Baseline>,
     files: Arc<Vec<String>>,
     id: usize,
-    mut jobs: Vec<Site>,
+    mut jobs: impl Iterator<Item = Site>,
     tx: mpsc::Sender<Site>,
 ) -> Result<(usize, usize)> {
     let ws = Workspace::new(&o, &files)?;
@@ -953,15 +973,6 @@ async fn execute(
     if let Some(cmd) = &o.build_command {
         ensure!(worker.shell(cmd).await?, "Worker build failed")
     }
-    let eligible = |site: &Site| {
-        cfg!(target_os = "linux")
-            && o.preload != Preload::Off
-            && o.checker.is_empty()
-            && o.plugin.is_empty()
-            && !site.edit.static_site
-            && base.switch_ids.contains(&site.index)
-    };
-    jobs.sort_by_key(|s| !eligible(s));
     let mut loaded = false;
     let mut preload_failed = false;
     let mut uses = 0;
@@ -989,9 +1000,9 @@ async fn execute(
             .saturating_add(slowest.div_ceil(2))
             .saturating_add(5000)
     });
-    let mut jobs = VecDeque::from(jobs);
+    let mut retry = None;
     let mut confirming = false;
-    while let Some(mut site) = jobs.pop_front() {
+    while let Some(mut site) = retry.take().or_else(|| jobs.next()) {
         let tests = if site.edit.static_site {
             &all_tests
         } else {
@@ -1041,7 +1052,7 @@ async fn execute(
         if let Some(ms) = example_timeout {
             req["example_timeout_ms"] = json!(ms);
         }
-        let can_preload = !preload_failed && eligible(&site);
+        let can_preload = !preload_failed && preload_eligible(&o, &base, &site);
         if can_preload {
             if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {
                 worker.stop();
@@ -1129,7 +1140,7 @@ async fn execute(
             } else {
                 site.record.as_object_mut().unwrap().remove("coveredBy");
             }
-            jobs.push_front(site);
+            retry = Some(site);
         } else {
             tx.send(site).await?;
         }
@@ -1297,23 +1308,13 @@ async fn run_inner(
         progress(&o, site, done, total)?;
     }
     let count = o.workers()?.min(jobs.len());
-    let mut buckets = vec![Vec::new(); count];
-    for (i, site) in jobs.into_iter().enumerate() {
-        buckets[i % count].push(site);
-    }
+    jobs.sort_by_key(|site| !preload_eligible(&o, &base, site));
     let files = Arc::new(project.files);
     let (tx, mut rx) = mpsc::channel(count.max(1));
     let mut workers = JoinSet::new();
-    for (n, bucket) in buckets.into_iter().enumerate() {
+    for (n, jobs) in dispatch(jobs, count).enumerate() {
         let id = n + 1;
-        let task = execute(
-            o.clone(),
-            base.clone(),
-            files.clone(),
-            id,
-            bucket,
-            tx.clone(),
-        );
+        let task = execute(o.clone(), base.clone(), files.clone(), id, jobs, tx.clone());
         let compact = o.compact.clone();
         workers.spawn(async move {
             let result = task.await;
@@ -1377,6 +1378,15 @@ async fn run_inner(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn idle_worker_claims_all_unreserved_jobs() {
+        let mut workers = dispatch(vec![1, 2, 3, 4, 5], 2);
+        let busy = workers.next().unwrap();
+        let idle = workers.next().unwrap();
+        assert_eq!(idle.collect::<Vec<_>>(), [2, 3, 4, 5]);
+        assert_eq!(busy.collect::<Vec<_>>(), [1]);
+    }
 
     #[test]
     fn cost_uses_distinct_passing_examples_and_falls_back_for_missing_evidence() -> Result<()> {

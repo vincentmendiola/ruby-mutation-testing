@@ -677,11 +677,13 @@ async fn baseline(
             switch_ids.remove(&index);
         }
     }
-    // A full selection can include setup-only files. Preserve that exact
-    // scope before an unrelated site widens the original baseline below.
-    if o.runner.as_deref() == Some("rspec") {
+    // Minitest requires files before filtering names. RSpec also needs setup-only
+    // files when the original candidates span the entire verified selection.
+    // Preserve that scope before any unrelated site widens the baseline.
+    {
+        let minitest = o.runner.as_deref() == Some("minitest");
         let count = tests.iter().filter(|t| t.status == "passed").count();
-        let scope = Arc::new(crate::project::RSpecScope {
+        let scope = Arc::new(crate::project::TestScope {
             digest: crate::shard::digest(&files)?,
             files: files.clone(),
         });
@@ -690,8 +692,12 @@ async fn baseline(
                 .line_candidates
                 .as_deref()
                 .unwrap_or(&site.record["coveredBy"]);
-            if ids.as_array().is_some_and(|ids| ids.len() == count) {
-                site.rspec_scope = Some(scope.clone());
+            if !site.edit.static_site
+                && ids
+                    .as_array()
+                    .is_some_and(|ids| minitest || ids.len() == count)
+            {
+                site.file_scope = Some(scope.clone());
             }
         }
     }
@@ -903,15 +909,19 @@ async fn execute(
             site.record.get("coveredBy").unwrap_or(&all_tests)
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
-        let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        let files = site
+            .file_scope
+            .as_ref()
+            .map_or(&base.files, |scope| &scope.files);
+        let mut req = json!({"files":files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
         let candidates = site.line_candidates.as_deref();
         // Load the same spec files as the line selection, including suite hooks,
         // while filtering execution down to the measured example IDs.
         if o.runner.as_deref() == Some("rspec") {
-            if site.edit.static_site || site.record.get("coveredBy").is_none() {
-                req["full_suite"] = json!(true);
-            } else if let Some(scope) = &site.rspec_scope {
-                req["files"] = json!(scope.files);
+            if site.edit.static_site
+                || site.record.get("coveredBy").is_none()
+                || site.file_scope.is_some()
+            {
                 req["full_suite"] = json!(true);
             } else if let Some(ids) = candidates.and_then(Value::as_array) {
                 let paths = ids

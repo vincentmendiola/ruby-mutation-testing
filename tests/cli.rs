@@ -3170,6 +3170,79 @@ fn rejects_overlapping_worker_databases() -> Result<()> {
 }
 
 #[test]
+fn a_conflicting_minitest_probe_only_widens_its_own_file_scope() -> Result<()> {
+    let dir = project(
+        &format!(
+            "{CODE}LIMIT = 18\ndef fee(flag)\n  flag ? 42 : nil\nend\ndef enabled?\n  true\nend\n"
+        ),
+        "test/age_test.rb",
+        r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_adult = assert adult?(true, $age || 19)
+  def test_first = assert_nil fee(false)
+  def test_second = assert_nil fee(false)
+  def test_third = (assert_equal(42, fee(true)) if enabled?)
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(root.join("test/setup_test.rb"), "$age = 18\n")?;
+    init_project(root)?;
+    write_coverage(root)?;
+    let path = root.join("coverage.json");
+    let mut map: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    map["contexts"] = serde_json::json!([
+        "test/age_test.rb:4",
+        "test/age_test.rb:5",
+        "test/age_test.rb:6",
+        "test/age_test.rb:7"
+    ]);
+    // The fourth test also hits line 6, but only line 9 names it.
+    map["coverage"][SOURCE] = serde_json::json!({
+        "lines":[1,1,null,1,1,3,null,1,1,null],
+        "contexts":{"0":"2","1":"20","2":"20","3":"100"}
+    });
+    fs::write(&path, map.to_string())?;
+    let run_scope = |scope: &str| {
+        mutants(
+            root,
+            &[
+                "--mutate",
+                scope,
+                "--incremental",
+                "--static",
+                "run",
+                "--coverage-file",
+                "coverage.json",
+            ],
+        )
+    };
+    let initial = run_scope("lib/age.rb:2,lib/age.rb:6,lib/age.rb:9")?;
+    assert!(
+        initial
+            .iter()
+            .any(|m| m["coverageReason"]
+                == "Expression reached by a test missing from line coverage"),
+        "{initial:?}"
+    );
+    let age = initial
+        .iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")?;
+    assert_eq!(age["status"], "Survived", "{age}");
+    let expanded = run_scope("lib/age.rb:2,lib/age.rb:4")?;
+    let changed = expanded
+        .iter()
+        .find(|m| m["id"] == age["id"])
+        .context("same comparison")?;
+    assert_eq!(age["coveredBy"], changed["coveredBy"]);
+    assert_ne!(changed["reused"], true, "{changed}");
+    assert_eq!(changed["status"], "Killed", "{changed}");
+    Ok(())
+}
+
+#[test]
 fn imported_incremental_selection_invalidates_when_scope_adds_suite_setup() -> Result<()> {
     let dir = project(
         &format!("{CODE}LIMIT = 18\n"),

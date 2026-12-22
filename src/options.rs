@@ -84,7 +84,7 @@ pub struct Options {
     #[arg(skip)]
     #[serde(skip)]
     pub partition: Option<crate::shard::Partition>,
-    /// JSON shard reports, for the merge command only
+    /// JSON shard reports, for merge or combine
     #[arg(value_name = "SHARD_REPORT")]
     pub inputs: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "per-test")]

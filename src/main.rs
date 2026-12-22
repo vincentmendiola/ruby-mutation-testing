@@ -159,7 +159,7 @@ fn execute() -> Result<bool> {
     }
     if action == "help" || args.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "ruby-mutation-testing [init|discover|run|merge REPORT...|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
+            "ruby-mutation-testing [init|discover|run|merge REPORT...|combine REPORT...|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
         );
         Options::command().print_long_help()?;
         return Ok(true);
@@ -175,20 +175,20 @@ fn execute() -> Result<bool> {
             workspace::recover()?;
             return Ok(true);
         }
-        "run" | "discover" | "init" | "merge" => {}
+        "run" | "discover" | "init" | "merge" | "combine" => {}
         _ => bail!("Unknown subcommand {action}"),
     }
     let mut o = Options::parse_options(args)?;
-    if action == "merge" {
+    if matches!(action.as_str(), "merge" | "combine") {
         ensure!(
             o.shard.is_none() && o.ids_file.is_none() && !o.dry_run_only,
-            "merge requires completed reports, not a new selection"
+            "{action} requires completed reports, not a new selection"
         );
-        return shard::merge(&o);
+        return shard::merge(&o, action == "combine");
     }
     ensure!(
         o.inputs.is_empty(),
-        "Unexpected arguments. Only merge accepts report paths"
+        "Unexpected arguments. Only merge and combine accept report paths"
     );
     if action == "init" {
         let mut config = json!({"version":1,"coverage":"per-test","reporters":["clear-text","progress","html","json"]});

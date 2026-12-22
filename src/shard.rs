@@ -18,6 +18,8 @@ pub struct Partition {
     number: Option<u32>,
     total: Option<u32>,
     inputs: String,
+    commit: Option<String>,
+    run: String,
     selection: String,
 }
 
@@ -33,7 +35,7 @@ fn digest(value: impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
 }
 
-fn inputs(o: &Options, p: &Project) -> Result<String> {
+fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> {
     let mut h = Sha256::new();
     let settings = json!([
         p.runtime,
@@ -67,8 +69,7 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
         o.in_place,
         o.max_worker_reuse
     ]);
-    update(&mut h, "settings", &serde_json::to_vec(&settings)?);
-    if env::current_dir()?
+    let commit = if env::current_dir()?
         .ancestors()
         .any(|dir| dir.join(".git").exists())
     {
@@ -80,12 +81,25 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
             "Cannot identify the commit for sharding"
         );
         update(&mut h, "HEAD", &head.stdout);
-    }
+        Some(String::from_utf8(head.stdout)?.trim().to_owned())
+    } else {
+        None
+    };
     for name in ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RMT_RUN_ID"] {
         if let Ok(id) = env::var(name) {
             update(&mut h, name, id.as_bytes());
         }
     }
+    // These must match across suites. Test selection, plugins, coverage
+    // artifacts and other runner inputs are checked within each suite.
+    update(&mut h, "runtime", p.runtime.as_bytes());
+    update(
+        &mut h,
+        "base",
+        p.merge_base.as_deref().unwrap_or_default().as_bytes(),
+    );
+    let run = format!("{:x}", h.clone().finalize());
+    update(&mut h, "settings", &serde_json::to_vec(&settings)?);
     for (name, path) in [
         (
             "coverage",
@@ -103,7 +117,7 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
             );
         }
     }
-    Ok(crate::cache::project_inputs(h, o, p, None)?.0)
+    Ok((crate::cache::project_inputs(h, o, p, None)?.0, commit, run))
 }
 
 fn identity(path: &str, source: &str, m: &Value) -> Result<String> {
@@ -166,11 +180,15 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         "ID file contains mutations outside the selection"
     );
     p.sites = selected;
+    let (inputs, commit, run) = inputs(o, p)?;
+    let config = crate::document(o, &[], &[]);
     o.partition = Some(Partition {
         number,
         total,
-        inputs: inputs(o, p)?,
-        selection: digest(selection)?,
+        selection: digest((&selection, &config["config"], &commit, &run, &inputs))?,
+        inputs,
+        commit,
+        run,
     });
     o.threshold = None;
     o.reporters.retain(|r| r != "dashboard");
@@ -180,50 +198,34 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
     Ok(())
 }
 
-pub fn merge(o: &Options) -> Result<bool> {
-    ensure!(!o.inputs.is_empty(), "merge needs JSON shard reports");
-    let mut expected = None;
-    let mut numbers = HashSet::new();
-    let mut selection = BTreeMap::new();
-    let mut tests = BTreeMap::new();
-    let mut merged = crate::document(o, &[], &[]);
-    for path in &o.inputs {
-        let mut part: Value = serde_json::from_reader(
-            fs::File::open(path).with_context(|| path.display().to_string())?,
-        )
-        .with_context(|| format!("Invalid report {}", path.display()))?;
-        ensure!(
-            part["schemaVersion"] == merged["schemaVersion"]
-                && part["framework"] == merged["framework"],
-            "Incompatible report version"
-        );
-        ensure!(
-            part.get("partial").is_none() && part.get("testPaths").is_none(),
-            "Expected completed shard results, not a partial or discovery report"
-        );
-        let mut config = part["config"].take();
-        let mut meta: Partition = serde_json::from_value(
-            config
-                .as_object_mut()
-                .and_then(|v| v.remove("shard"))
-                .context("Expected a shard report")?,
-        )?;
+#[derive(Default)]
+struct Suite {
+    config: Value,
+    expected: Option<Partition>,
+    numbers: HashSet<u32>,
+    selection: BTreeMap<String, String>,
+    files: BTreeMap<String, Value>,
+    tests: BTreeMap<String, (String, Value)>,
+}
+
+impl Suite {
+    fn add(&mut self, part: Value, config: Value, mut meta: Partition) -> Result<()> {
         let index = meta.number.take();
         if let Some(total) = meta.total {
             let i = index.context("Missing shard number")?;
             ensure!(
-                i > 0 && i <= total && numbers.insert(i),
+                i > 0 && i <= total && self.numbers.insert(i),
                 "Duplicate or invalid shard {i}/{total}"
             );
         } else {
             ensure!(index.is_none(), "Missing shard count");
         }
-        if expected.is_none() {
-            merged["config"] = config.clone();
-            expected = Some(meta.clone());
+        if self.expected.is_none() {
+            self.config = config.clone();
+            self.expected = Some(meta.clone());
         }
         ensure!(
-            expected.as_ref() == Some(&meta) && config == merged["config"],
+            self.expected.as_ref() == Some(&meta) && config == self.config,
             "Mixed shard inputs"
         );
         for (path, file) in part["files"].as_object().context("Missing files")? {
@@ -261,13 +263,13 @@ pub fn merge(o: &Options) -> Result<bool> {
                     "Failed, pending or invalid mutation {id}"
                 );
                 ensure!(
-                    selection
+                    self.selection
                         .insert(id.to_owned(), identity(path, &source, m)?)
                         .is_none(),
                     "Overlapping mutation {id}"
                 );
             }
-            let target = &mut merged["files"][path];
+            let target = self.files.entry(path.clone()).or_default();
             if target.is_null() {
                 *target = file.clone();
             } else {
@@ -285,40 +287,201 @@ pub fn merge(o: &Options) -> Result<bool> {
             for test in file["tests"].as_array().context("Missing tests")? {
                 let id = test["id"].as_str().context("Missing test ID")?;
                 let entry = (path.clone(), test.clone());
-                if let Some(old) = tests.insert(id.to_owned(), entry.clone()) {
+                if let Some(old) = self.tests.insert(id.to_owned(), entry.clone()) {
                     ensure!(old == entry, "Conflicting test {id}");
                 }
             }
         }
+        Ok(())
     }
-    let meta = expected.context("Missing shard metadata")?;
-    ensure!(
-        meta.total.is_none_or(|n| numbers.len() == n as usize),
-        "Incomplete shard set"
-    );
-    ensure!(
-        digest(selection)? == meta.selection,
-        "Incomplete or inconsistent mutation selection"
-    );
-    for file in merged["files"]
-        .as_object_mut()
-        .context("Missing files")?
-        .values_mut()
-    {
-        let mutants = file["mutants"].as_array_mut().context("Missing mutants")?;
-        for mutant in mutants.iter() {
-            for key in ["coveredBy", "killedBy"] {
-                if let Some(ids) = mutant.get(key) {
-                    for id in ids.as_array().context("Invalid test references")? {
-                        let id = id.as_str().context("Invalid test ID")?;
-                        ensure!(tests.contains_key(id), "Unknown test {id} in {key}");
+
+    fn validate(&self) -> Result<&Partition> {
+        let meta = self.expected.as_ref().context("Missing shard metadata")?;
+        ensure!(
+            meta.total.is_none_or(|n| self.numbers.len() == n as usize),
+            "Incomplete shard set"
+        );
+        ensure!(
+            digest((
+                &self.selection,
+                &self.config,
+                &meta.commit,
+                &meta.run,
+                &meta.inputs
+            ))? == meta.selection,
+            "Incomplete or inconsistent mutation selection"
+        );
+        for file in self.files.values() {
+            for mutant in file["mutants"].as_array().context("Missing mutants")? {
+                for key in ["coveredBy", "killedBy"] {
+                    if let Some(ids) = mutant.get(key) {
+                        for id in ids.as_array().context("Invalid test references")? {
+                            let id = id.as_str().context("Invalid test ID")?;
+                            ensure!(self.tests.contains_key(id), "Unknown test {id} in {key}");
+                        }
                     }
                 }
             }
         }
-        mutants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Ok(meta)
     }
-    for (path, test) in tests.into_values() {
+}
+
+fn combine_result(first: &mut Value, mut second: Value) -> Result<()> {
+    // Ignored and uncovered suites provided no verdict. A compile failure
+    // cannot confirm survival. A detection in either suite is definitive.
+    let priority = |m: &Value| match m["status"].as_str() {
+        Some("Killed") => 5,
+        Some("Timeout") => 4,
+        Some("CompileError") => 3,
+        Some("Survived") => 2,
+        Some("NoCoverage") => 1,
+        _ => 0,
+    };
+    if priority(&second) > priority(first) {
+        std::mem::swap(first, &mut second);
+    }
+    if second["status"] == "Ignored" {
+        return Ok(());
+    }
+    for key in ["coveredBy", "killedBy"] {
+        if key == "coveredBy" && (first.get(key).is_none() || second.get(key).is_none()) {
+            first.as_object_mut().unwrap().remove(key);
+        } else if let Some(ids) = second[key].as_array() {
+            let combined = first[key]
+                .as_array_mut()
+                .context("Missing test references")?;
+            combined.extend_from_slice(ids);
+            combined.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            combined.dedup();
+        }
+    }
+    for key in ["testsCompleted", "duration"] {
+        if let Some(value) = second.get(key) {
+            let total = first[key]
+                .as_u64()
+                .unwrap_or_default()
+                .checked_add(value.as_u64().context("Invalid test measurement")?)
+                .context("Test measurement overflow")?;
+            first[key] = json!(total);
+        }
+    }
+    Ok(())
+}
+
+fn combine(mut mini: Suite, spec: Suite) -> Result<Suite> {
+    let a = mini.validate()?;
+    let b = spec.validate()?;
+    ensure!(
+        a.commit.is_some()
+            && a.commit == b.commit
+            && a.run == b.run
+            && mini.config["pr"] == spec.config["pr"]
+            && mini.config["diffScope"] == spec.config["diffScope"],
+        "combine requires the same Git commit, run, Ruby runtime and diff scope"
+    );
+    for (id, identity) in &spec.selection {
+        ensure!(
+            mini.selection.get(id).is_none_or(|other| other == identity),
+            "Conflicting mutation {id}"
+        );
+    }
+    mini.config = json!({"commit":a.commit, "pr":mini.config["pr"], "diffScope":mini.config["diffScope"],
+        "runners":{"minitest":mini.config,"rspec":spec.config}});
+    for (id, test) in spec.tests {
+        ensure!(
+            mini.tests.insert(id.clone(), test).is_none(),
+            "Conflicting test {id}"
+        );
+    }
+    for (path, mut file) in spec.files {
+        let Some(target) = mini.files.get_mut(&path) else {
+            mini.files.insert(path, file);
+            continue;
+        };
+        ensure!(
+            target["source"] == file["source"] && target["language"] == file["language"],
+            "Conflicting source for {path}"
+        );
+        let items = target["mutants"]
+            .as_array_mut()
+            .context("Missing mutants")?;
+        let existing: BTreeMap<_, _> = items
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m["id"].as_str().unwrap().to_owned(), i))
+            .collect();
+        for m in file["mutants"]
+            .as_array_mut()
+            .context("Missing mutants")?
+            .drain(..)
+        {
+            if let Some(&i) = existing.get(m["id"].as_str().unwrap()) {
+                combine_result(&mut items[i], m)?;
+            } else {
+                items.push(m);
+            }
+        }
+    }
+    Ok(mini)
+}
+
+pub fn merge(o: &Options, both: bool) -> Result<bool> {
+    ensure!(!o.inputs.is_empty(), "Expected JSON shard reports");
+    let mut merged = crate::document(o, &[], &[]);
+    let mut mini = Suite::default();
+    let mut spec = Suite::default();
+    for path in &o.inputs {
+        let mut part: Value = serde_json::from_reader(
+            fs::File::open(path).with_context(|| path.display().to_string())?,
+        )
+        .with_context(|| format!("Invalid report {}", path.display()))?;
+        ensure!(
+            part["schemaVersion"] == merged["schemaVersion"]
+                && part["framework"] == merged["framework"],
+            "Incompatible report version"
+        );
+        ensure!(
+            part.get("partial").is_none() && part.get("testPaths").is_none(),
+            "Expected completed shard results, not a partial or discovery report"
+        );
+        let mut config = part["config"].take();
+        let meta: Partition = serde_json::from_value(
+            config
+                .as_object_mut()
+                .and_then(|v| v.remove("shard"))
+                .context("Expected a shard report")?,
+        )?;
+        let suite = if both {
+            match config["runner"].as_str() {
+                Some("minitest") => &mut mini,
+                Some("rspec") => &mut spec,
+                _ => anyhow::bail!("combine requires RSpec and Minitest shard reports"),
+            }
+        } else {
+            &mut mini
+        };
+        suite.add(part, config, meta)?;
+    }
+    let suite = if both {
+        ensure!(
+            mini.expected.is_some() && spec.expected.is_some(),
+            "combine requires both RSpec and Minitest shard reports"
+        );
+        combine(mini, spec)?
+    } else {
+        mini.validate()?;
+        mini
+    };
+    merged["config"] = suite.config;
+    for (path, mut file) in suite.files {
+        file["mutants"]
+            .as_array_mut()
+            .context("Missing mutants")?
+            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        merged["files"][path] = file;
+    }
+    for (path, test) in suite.tests.into_values() {
         let file = &mut merged["testFiles"][path];
         if file.is_null() {
             *file = json!({"tests":[]});

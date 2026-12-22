@@ -15,6 +15,15 @@ fn assert_edit(src: &str, path: &str, id: &str, original: &str, expected: &str) 
 }
 
 #[test]
+fn lambda_body_preserves_enclosing_default_probe() {
+    let edits = generate("callback.rb", "def f(cb = -> { false }) = cb.call", false).unwrap();
+    for operator in ["ArrowFunction", "BooleanLiteral"] {
+        let edit = edits.iter().find(|m| m.operator == operator).unwrap();
+        assert_eq!(edit.default_definition_line, Some(1), "{edit:?}");
+    }
+}
+
+#[test]
 fn lambda_defaults_do_not_inherit_outer_array_contexts() {
     let source = "def prices(v)\n  [\n    v + 1,\n    ->(x = Array([1,\n      v + 2,\n      3])) { x }\n  ]\nend";
     let offset = source.find("+ 2").unwrap();

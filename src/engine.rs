@@ -88,7 +88,7 @@ async fn narrow(
         } else if ignored_fallback(o, coverage, site) {
             Some("original full suite (ignored coverage fallback)")
         } else if probe_default(o, site) {
-            Some("original full suite (method default)")
+            Some("original full suite (parameter default)")
         } else if coverage.counterless(&site.path, site.line, site.end_line) {
             Some("original full suite (counterless expression)")
         } else {

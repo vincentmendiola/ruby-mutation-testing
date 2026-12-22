@@ -6532,7 +6532,7 @@ end
 #[test]
 fn minitest_workers_supply_only_the_original_baseline() -> Result<()> {
     let dir = project(
-        CODE,
+        "def adult?(enabled, age)\n  [\n    enabled,\n    age >= 18,\n  ].all?\nend\n",
         "test/age_test.rb",
         r#"require "minitest/autorun"
 require "age"
@@ -6660,7 +6660,8 @@ end"#,
         ids,
         [
             "minitest:AgeTest#test_age_17",
-            "minitest:AgeTest#test_age_18"
+            "minitest:AgeTest#test_age_18",
+            "minitest:AgeTest#test_slow"
         ]
     );
     let imported = outcomes("1")?;

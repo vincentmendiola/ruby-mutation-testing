@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -463,12 +463,27 @@ impl Worker {
             let mut group = self.spawn(request)?;
             Some(group.child.wait().await?)
         };
-        let data = fs::read(output).with_context(|| match status {
-            Some(s) => {
-                format!("Ruby runner exited without results ({s}). Check bundle and Ruby arguments")
-            }
-            None => "Ruby child exited without results".to_owned(),
-        })?;
+        let data =
+            match fs::read(output) {
+                Ok(data) => data,
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).context("Could not read Ruby runner results");
+                }
+                Err(e) => match status {
+                    Some(s) if s.signal().is_some() => {
+                        let hint = if s.signal() == Some(libc::SIGKILL) {
+                            ". Check resource limits or external cancellation"
+                        } else {
+                            ""
+                        };
+                        bail!("Ruby runner terminated before writing results ({s}){hint}");
+                    }
+                    Some(s) => return Err(e).context(format!(
+                        "Ruby runner exited without results ({s}). Check bundle and Ruby arguments"
+                    )),
+                    None => return Err(e).context("Ruby child exited without results"),
+                },
+            };
         let response: Response =
             serde_json::from_slice(&data).context("Invalid runner response")?;
         if let Some(error) = &response.error {

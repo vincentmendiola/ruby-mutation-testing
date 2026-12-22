@@ -108,6 +108,23 @@ With `--ci-baseline`, a selection can reuse the first examples from one CI worke
 
 The fallback reason identifies missing worker files (`worker-files`), an omitted earlier example or custom order (`order`), suite or group setup (`suite-hooks`, `context-hooks`), shared definitions (`shared-examples`) or missing hook and order information in older exports (`selection-metadata`). Reuse requires independent examples. Keep local baselines when helpers change behavior based on the filter or the total number of examples.
 
+## Skip the original Minitest replay
+
+Use the same clean checkout, SimpleCov settings, unique directories and run identity as above. Require `minitest/autorun` before starting SimpleCov and install the observer before loading any tests. Supply the exact files for this job. For example, after starting SimpleCov in a single job, run
+
+```ruby
+require "ruby_mutation_testing/minitest_baseline"
+files = Dir["test/**/*_test.rb", "test/**/test_*.rb"].uniq.sort
+RubyMutationTesting::MinitestBaseline.install(files:, exclude_test: ["minitest:AgeTest#test_slow"])
+files.each { |file| require File.expand_path(file) }
+```
+
+For `bin/rails test`, put the installation call in `test_helper.rb` after the SimpleCov block. Let Rails require the files and omit the `files.each` line. Match the list to the job’s actual files and to the mutation command’s `--tests` patterns. The default patterns above include `test/test_helper.rb`. Run with `PARALLEL_WORKERS=1` in each job. Rails line filters disable export.
+
+Collect each worker’s `.resultset.json`, `minitest-worker.json` and `minitest-baseline.json` together. Collate in a fresh process using the same require and `RubyMutationTesting::MinitestBaseline.collate` in the example above. Prepare with `--runner minitest --exclude-test 'minitest:AgeTest#test_slow' --ci-baseline coverage/minitest-baseline.json` alongside the same coverage, manifest and preparation paths. Omit the exclusion in both places if there are none.
+
+Use one successful unfiltered serial run per job, with standard Minitest 6 method discovery and independent tests. Each listed file must be required. Parallel suites (including Rails process workers) cannot supply receipts. Excluded tests still execute in CI, so their side effects must not affect other tests. Preparation uses local execution for narrowed selections or when an excluded test ran first. Use CI evidence only for jobs that completed successfully, including all exit hooks.
+
 ## Share the original baseline across mutation shards
 
 If multiple shards run the same original tests, prepare that pass once on the unmodified checkout. Use the same runner, source and test selection, exclusions, settings, Ruby environment and imported per-test coverage in every job. In GitHub Actions the CLI uses `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. Elsewhere, export a unique `RMT_RUN_ID` and `RMT_RUN_ATTEMPT` for the pipeline and change the attempt on every retry.

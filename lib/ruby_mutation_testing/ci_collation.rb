@@ -3,12 +3,12 @@
 module RubyMutationTesting
   # Collect only successful jobs from this checkout and workflow attempt.
   # SimpleCov resultsets alone do not record exit status or revision.
-  class RSpecBaseline
+  class CIBaseline
     class << self
       def collate(paths, expected:, &)
         directory = output_directory(paths, &)
         SimpleCov.collate(paths)
-        baseline = File.join(directory, "rspec-baseline.json")
+        baseline = File.join(directory, "#{runner}-baseline.json")
         manifest_path = File.join(directory, "coverage-manifest.json")
         remove_previous(baseline)
         remove_previous(manifest_path)
@@ -60,12 +60,12 @@ module RubyMutationTesting
 
       def worker(path, provenance)
         fields = provenance.transform_keys(&:to_s).merge("resultset_sha256" => Digest::SHA256.file(path).hexdigest)
-        receipt = read_payload(File.join(File.dirname(path), "rspec-worker.json"))
+        receipt = read_payload(File.join(File.dirname(path), "#{runner}-worker.json"))
         unless receipt == fields.merge("status" => "passed")
-          raise ArgumentError, "Missing or incompatible RSpec coverage shard receipt"
+          raise ArgumentError, "Missing or incompatible #{runner} coverage shard receipt"
         end
 
-        data = read_payload(File.join(File.dirname(path), "rspec-baseline.json"))
+        data = read_payload(File.join(File.dirname(path), "#{runner}-baseline.json"))
         data if data && data >= fields
       end
 
@@ -93,9 +93,9 @@ module RubyMutationTesting
       def coverage_manifest(expected, provenance, sha256)
         run_id = "#{provenance[:run_id]}-#{provenance[:attempt]}"
         shards = expected.map do |command_name|
-          { command_name:, status: "passed", commit: provenance[:commit], run_id:, runner: "rspec" }
+          { command_name:, status: "passed", commit: provenance[:commit], run_id:, runner: }
         end
-        JSON.generate(sha256:, run_id:, runner: "rspec", expected:, shards:)
+        JSON.generate(sha256:, run_id:, runner:, expected:, shards:)
       end
     end
   end

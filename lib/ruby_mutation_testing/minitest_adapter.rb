@@ -16,7 +16,7 @@ module RubyMutationTesting
       @bail = request["bail"]
       discovery = request["dry_run"] && request["baseline_discovery"]
       excluded = request.fetch("exclude_test", [])
-      finish_after_autorun
+      finish_after_autorun(request)
       require "minitest/autorun"
       files.each { |file| require File.expand_path(file) }
       check_reporter_hooks
@@ -43,13 +43,30 @@ module RubyMutationTesting
       end)
     end
 
+    def self.standard_selection?(suite)
+      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
+
+      return false unless standard_dispatch?(suite.method(:run_suite))
+
+      %i[methods_matching filter_runnable_methods].all? { suite.method(it).owner == Minitest::Runnable.singleton_class }
+    end
+
+    def self.standard_dispatch?(dispatch)
+      if defined?(Rails::LineFiltering::MT6) && dispatch.owner == Rails::LineFiltering::MT6
+        return false if Rails::TestUnit::Runner.filters.any? { |_, lines| lines.any? }
+
+        dispatch = dispatch.super_method
+      end
+      dispatch&.owner == Minitest::Runnable.singleton_class
+    end
+
     # Calling runnable_methods for a preview would reseed and shuffle Minitest.
     # Only count the stock, unfiltered selection before the first test.
     def report_count(options)
       return if options[:include] || options[:exclude]
 
       suites = Minitest::Runnable.runnables
-      return unless suites.all? { standard_selection?(it) }
+      return unless suites.all? { MinitestAdapter.standard_selection?(it) }
 
       count = suites.sum do |suite|
         methods = suite.methods_matching(/^test_/)
@@ -96,14 +113,6 @@ module RubyMutationTesting
             "ENV.key?('RMT_WORKER') and install reporters before SimpleCov.start in normal test runs."
     end
 
-    def standard_selection?(suite)
-      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
-
-      %i[methods_matching filter_runnable_methods run_suite].all? do |method|
-        suite.method(method).owner == Minitest::Runnable.singleton_class
-      end
-    end
-
     # Observe only methods selected by Minitest, including generated tests.
     def skip_tests(ids, discovery)
       ids = ids.to_set
@@ -141,7 +150,14 @@ module RubyMutationTesting
       @completed == false && @runner.failed? && error.status == 1
     end
 
-    def finish_after_autorun
+    def baseline_metadata(request)
+      return {} unless request["config_root"]
+
+      require_relative "minitest_baseline"
+      { baseline_runtime: MinitestBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")) }
+    end
+
+    def finish_after_autorun(request)
       runner = @runner
       hooks_completed = false
       Minitest.after_run { hooks_completed = true }
@@ -158,7 +174,7 @@ module RubyMutationTesting
         end
 
         begin
-          runner.finish
+          runner.finish(**baseline_metadata(request))
         rescue StandardError => e
           runner.write(error: e.full_message)
           exit 1

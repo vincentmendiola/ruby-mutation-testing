@@ -113,12 +113,30 @@ impl Active {
     }
 }
 
+pub fn eta(seconds: f64, done: usize, remaining: Option<usize>) -> String {
+    match remaining {
+        Some(0) => "0s".into(),
+        Some(n) if done > 0 => {
+            format!("{:.0}s", (seconds * n as f64 / done as f64).ceil())
+        }
+        _ => "?".into(),
+    }
+}
+
+fn mutation_eta(start: Option<(Instant, usize)>, completed: usize, total: usize) -> String {
+    let (seconds, done) = start.map_or((0., 0), |(time, skipped)| {
+        (time.elapsed().as_secs_f64(), completed - skipped)
+    });
+    eta(seconds, done, Some(total - completed))
+}
+
 // One clock per shard. The oldest active job stays visible even while other
 // workers finish a stream of shorter mutations.
 #[derive(Debug)]
 pub struct Compact {
     shard: String,
     started: Instant,
+    pub mutation_start: Option<(Instant, usize)>,
     total: usize,
     completed: usize,
     counts: BTreeMap<String, usize>,
@@ -133,6 +151,7 @@ impl Compact {
         Self {
             shard: o.shard.as_deref().unwrap_or("1/1").to_owned(),
             started: Instant::now(),
+            mutation_start: None,
             total,
             completed: 0,
             counts: BTreeMap::new(),
@@ -193,9 +212,9 @@ impl Compact {
 
     pub fn heartbeat(&self) -> io::Result<()> {
         if let Some(base) = &self.baseline {
-            let (completed, count, last) = base.snapshot(None);
+            let (completed, count, last, eta) = base.snapshot(None);
             return self.print(&format!(
-                "baseline {} tests={completed}/{count}{last}",
+                "baseline {} tests={completed}/{count}{last} eta={eta}",
                 base.label
             ));
         }
@@ -213,7 +232,10 @@ impl Compact {
         } else {
             "preparing".into()
         };
-        self.print(&phase)
+        self.print(&format!(
+            "{phase} eta={}",
+            mutation_eta(self.mutation_start, self.completed, self.total)
+        ))
     }
 
     pub fn summary(&self, passed: bool) -> io::Result<()> {
@@ -260,6 +282,7 @@ pub fn progress(
     mutant: &Value,
     completed: usize,
     total: usize,
+    start: Option<(Instant, usize)>,
 ) -> Result<()> {
     if o.reporter("event-recorder") {
         let mut payload = mutant.clone();
@@ -314,15 +337,19 @@ pub fn progress(
         );
     }
     if inline_progress(o) {
-        eprint!("\r[{completed}/{total}] mutations tested");
+        eprint!(
+            "\r[{completed}/{total}] mutations tested eta={}\x1b[K",
+            mutation_eta(start, completed, total)
+        );
     } else if o.reporter("progress") || o.reporter("progress-append-only") {
         let prefix = o
             .shard
             .as_ref()
             .map_or_else(String::new, |s| format!("shard {s} "));
         crate::stderr_line(format!(
-            "{prefix}[{completed}/{total}] {status} {}",
-            file.escape_default()
+            "{prefix}[{completed}/{total}] {status} {} eta={}",
+            file.escape_default(),
+            mutation_eta(start, completed, total)
         ))?;
     }
     Ok(())
@@ -796,6 +823,16 @@ mod tests {
     }
 
     #[test]
+    fn eta_uses_only_dispatched_work() {
+        assert_eq!(eta(5., 2, Some(3)), "8s");
+        assert_eq!(eta(5., 2, None), "?");
+        assert_eq!(mutation_eta(None, 8, 10), "?");
+        let start = Some((Instant::now(), 8));
+        assert_eq!(mutation_eta(start, 8, 10), "?");
+        assert_eq!(mutation_eta(start, 10, 10), "0s");
+    }
+
+    #[test]
     fn compare_before_rounding_a_score_for_display() {
         let killed = json!({"status":"Killed"});
         let missed = json!({"status":"NoCoverage"});
@@ -831,7 +868,7 @@ mod tests {
         .map(|(i, status)| json!({"id":i,"status":status,"replacement":"</code><script>"}))
         .collect();
         let report = json!({"files":{"a.rb":{"source":"<script>","mutants":items}}});
-        progress(&o, "a.rb", &items[0], 1, items.len())?;
+        progress(&o, "a.rb", &items[0], 1, items.len(), None)?;
         assert!(finish(&o, &report)?);
         assert_eq!(score(&report), Some(50.));
         assert_eq!(

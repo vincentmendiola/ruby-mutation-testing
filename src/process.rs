@@ -114,7 +114,7 @@ impl BaselineProgress {
         tests.iter().filter(|t| t.status != "excluded").count()
     }
 
-    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
+    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String, String) {
         // A shorter pwrite can leave a partial UTF-8 character after the newline.
         let bytes = fs::read(&self.path).unwrap_or_default();
         let snapshot = String::from_utf8_lossy(&bytes);
@@ -128,7 +128,12 @@ impl BaselineProgress {
             .next()
             .filter(|id| total.is_none() && safe_example(id))
             .map_or_else(String::new, |id| format!(" last={id}"));
-        (completed, count, last)
+        let eta = crate::report::eta(
+            self.start.elapsed().as_secs_f64(),
+            completed,
+            selected.and_then(|n| n.checked_sub(completed)),
+        );
+        (completed, count, last, eta)
     }
 }
 
@@ -446,9 +451,14 @@ impl Worker {
         request["progress"] = json!(progress.path);
         let prefix = format!("shard {shard} baseline {}", progress.label);
         let show = |status: &str, total: Option<usize>| {
-            let (completed, count, last) = progress.snapshot(total);
+            let (completed, count, last, eta) = progress.snapshot(total);
+            let suffix = if status == "running" {
+                format!(" eta={eta}")
+            } else {
+                String::new()
+            };
             crate::stderr_line(format!(
-                "{prefix} {status} elapsed={:.1}s selected={count} completed={completed}{last}",
+                "{prefix} {status} elapsed={:.1}s selected={count} completed={completed}{last}{suffix}",
                 progress.start.elapsed().as_secs_f64()
             ))
         };

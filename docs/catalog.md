@@ -29,7 +29,7 @@ The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2
 | UnaryOperator | Swap signs and remove negation or bitwise complement. |
 | UpdateOperator | Swap `+= 1` and `-= 1`. Ruby has no postfix increment or decrement. |
 
-Ruby also uses `NumericLiteral`, `Range`, `SymbolLiteral`, `MethodBody`, `DefaultArgument`, `KeywordDefault`, `ControlFlow`, `Delegation`, `Rescue`, `Ensure` and `NilGuard`. Exact duplicate edits appear once. A Rails-specific edit takes priority over an identical generic edit.
+Ruby also uses `NumericLiteral`, `Range`, `SymbolLiteral`, `MethodBody`, `DefaultArgument`, `KeywordDefault`, `ControlFlow`, `Delegation`, `Rescue`, `Ensure` and `NilGuard`. `NumericLiteral` replaces zero with one and other values with zero, preserving the Ruby type. For example, `0e0` becomes `1.0`, `2.5` becomes `0.0` and `0` becomes `1`. Exact duplicate edits appear once. A Rails-specific edit takes priority over an identical generic edit.
 
 ### Regex scope
 

@@ -295,6 +295,9 @@ impl Coverage {
             let branches = path.with_file_name("branches.json");
             if branches.try_exists()? {
                 report.branches = serde_json::from_slice(&fs::read(branches)?)?;
+                for entries in report.branches.values_mut() {
+                    entries.sort_unstable_by_key(|b| (b.line, b.column));
+                }
             }
         }
         if per_test {
@@ -455,13 +458,16 @@ impl Coverage {
     }
 
     pub fn branch_hits(&self, path: &str, line: usize, column: usize) -> Option<u64> {
-        let mut matching = self
-            .branches
-            .get(path)?
-            .iter()
-            .filter(|b| b.line == line && b.column == column);
-        let hits = matching.next()?.hits;
-        matching.next().is_none().then_some(hits)
+        let entries = self.branches.get(path)?;
+        let key = (line, column);
+        let first = entries.partition_point(|b| (b.line, b.column) < key);
+        let branch = entries.get(first)?;
+        // Overlapping branch counters cannot identify a unique switch.
+        ((branch.line, branch.column) == key
+            && !entries
+                .get(first + 1)
+                .is_some_and(|b| (b.line, b.column) == key))
+        .then_some(branch.hits)
     }
 }
 
@@ -485,7 +491,12 @@ mod tests {
         fs::write(&file, report.to_string())?;
         fs::write(
             dir.path().join("branches.json"),
-            r#"{"app.rb":[{"line":4,"column":6,"hits":0}]}"#,
+            r#"{"app.rb":[
+                {"line":5,"column":6,"hits":1},
+                {"line":4,"column":6,"hits":0},
+                {"line":5,"column":6,"hits":2},
+                {"line":4,"column":2,"hits":3}
+            ]}"#,
         )?;
         let coverage = Coverage::load(dir.path(), true, false, None)?;
         assert_eq!(coverage.candidates("app.rb", 1)?.unwrap(), ["<static>"]);
@@ -531,6 +542,9 @@ mod tests {
         }
         assert_eq!(coverage.branch_hits("app.rb", 4, 6), Some(0));
         assert_eq!(coverage.branch_hits("app.rb", 4, 7), None);
+        assert_eq!(coverage.branch_hits("app.rb", 4, 2), Some(3));
+        assert_eq!(coverage.branch_hits("app.rb", 5, 6), None);
+        assert_eq!(coverage.branch_hits("app.rb", 6, 6), None);
         for invalid in [json!([]), json!(null)] {
             report["contexts"] = invalid;
             fs::write(&file, report.to_string())?;

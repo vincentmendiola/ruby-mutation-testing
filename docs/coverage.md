@@ -4,6 +4,19 @@ Start SimpleCov 1.3.2 in the normal CI job before loading application code. With
 
 Pass the [public JSON report](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Formatters.md#json-schema-for-coveragejson) with `--coverage-file coverage/coverage.json`. Use a clean checkout of the exact tested commit, including the synthetic merge if CI used one. The command checks the report's Git commit against HEAD. A report alone cannot establish whether a single test job ran every intended test or had uncommitted changes. Publish artifacts only from successful jobs on clean checkouts. Untracked gems under the app’s `vendor/bundle/` are excluded from the import check. Tracked edits anywhere and untracked application code still invalidate the report.
 
+## Minitest reporters
+
+If you use [minitest-reporters](https://github.com/minitest-reporters/minitest-reporters), install it before `SimpleCov.start` in ordinary test runs. The mutation runner starts coverage before loading your helper. Skip the extra reporter inside its workers.
+
+```ruby
+unless ENV.key?("RMT_WORKER")
+  require "minitest/reporters"
+  Minitest::Reporters.use! # Keep your usual reporter arguments here.
+end
+```
+
+Installing the reporter after SimpleCov has wrapped `Minitest::Test#run` can make the two hooks call each other recursively, copying coverage counters before any test completes. The runner rejects this cycle before running tests.
+
 ## Exclude slow tests
 
 Keep the normal test job and its full SimpleCov report. In the mutation job, keep the same test files and declare exclusions to the runner. For example, to omit examples tagged `:slow` and one specific example, run the following.

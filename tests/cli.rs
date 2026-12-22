@@ -134,6 +134,49 @@ fn both_runners_distinguish_kills_survivors_and_short_circuits() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn binary_failures_keep_their_verdict_and_diagnostics() -> Result<()> {
+    let code = "def fee(n)\n  n + 1\nend\n";
+    for (file, tests, reason) in [
+        (
+            "spec/age_spec.rb",
+            r#"require "age"
+RSpec.describe "fee" do
+  it "compares binary data" do
+    jpeg = "\xff\xd8jpeg\n".b
+    expect(fee(3) == 4 ? jpeg : "".b).to eq(jpeg)
+  end
+end"#,
+            "��jpeg",
+        ),
+        (
+            "test/age_test.rb",
+            r#"require "minitest/autorun"
+require "age"
+class FeeTest < Minitest::Test
+  def test_fee = (flunk "image:\xff".b unless fee(3) == 4)
+end"#,
+            "image:�",
+        ),
+    ] {
+        let dir = project(code, file, tests)?;
+        let edits = mutants(dir.path(), &["--retries", "0"])?;
+        assert_eq!(edits.len(), 3);
+        for edit in edits {
+            assert_eq!(edit["status"], "Killed", "{edit}");
+            assert!(
+                edit["statusReason"].as_str().unwrap().contains(reason),
+                "{edit}"
+            );
+        }
+        fs::write(dir.path().join(file), r#"raise "startup:\xff".b"#)?;
+        rejects(dir.path(), &["run", "--retries", "0"], "startup:�")?;
+        fs::write(dir.path().join(file), r#"raise "café \xff 終""#)?;
+        rejects(dir.path(), &["run", "--retries", "0"], "café � 終")?;
+    }
+    Ok(())
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<()> {
     let out = command(root, "git")?
         .args([

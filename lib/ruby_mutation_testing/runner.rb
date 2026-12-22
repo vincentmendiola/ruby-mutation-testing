@@ -364,13 +364,16 @@ module RubyMutationTesting
       @captured_startup = true
     end
 
+    # Binary assertion diffs can contain bytes that scrub considers valid.
+    def utf8_message(text) = text.encode("UTF-8", invalid: :replace, undef: :replace)
+
     def record(source, seconds, **test)
       duration_ms = (seconds * 1000).round
       @attempt&.finish(test, duration_ms)
       @probes&.finish(test.fetch(:id))
       file, line = source
       path = Pathname(file).expand_path.relative_path_from(@root).to_s
-      test[:message] = test[:message]&.scrub
+      test[:message] = utf8_message(test[:message]) if test[:message]
       @results << test.merge(file: path, line:, duration_ms:).compact
       progress(result: test) if @progress
     end
@@ -393,6 +396,7 @@ module RubyMutationTesting
 
     def write(**extra)
       @plugins&.close
+      extra[:error] = utf8_message(extra[:error]) if extra[:error]
       extra[:probes] = @probes.counts if @probes
       extra[:context_groups] = @context_groups if @context_groups
       File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))

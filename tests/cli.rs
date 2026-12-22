@@ -230,6 +230,47 @@ fn assert_canonical_edits(edits: &[Value]) {
 }
 
 #[test]
+fn and_predicate_keeps_the_left_call_when_the_false_edit_is_unavailable() -> Result<()> {
+    let src = "def both(record)\n  return :yes if record.ready? && record.active?\n  :no\nend\n";
+    let dir = project(src, "spec/age_spec.rb", SPEC)?;
+    let root = dir.path();
+    fs::write(
+        root.join("hooks.rb"),
+        r#"
+class Hooks
+  def ignore(_path, _source, edit)
+    "filtered" if edit["replacement"] == "false"
+  end
+end
+RubyMutationTesting.register("sample", Hooks.new)
+"#,
+    )?;
+    let discover = |args: &[&str]| -> Result<_> {
+        let doc: Value =
+            serde_json::from_slice(&run(root, &[&["discover"][..], args].concat())?.stdout)?;
+        let edits = doc["files"][SOURCE]["mutants"].as_array().unwrap();
+        Ok(edits
+            .iter()
+            .filter(|m| {
+                m["mutatorName"] == "CallExpression"
+                    && m["status"] == "Pending"
+                    && m["location"]["start"]["column"] == 18
+            })
+            .map(|m| m["id"].clone())
+            .collect::<Vec<_>>())
+    };
+    assert!(discover(&[])?.is_empty());
+    let left = discover(&["--exclude", "ConditionalExpression"])?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(discover(&["--plugin", "hooks.rb"])?, left);
+    assert_eq!(
+        discover(&["--mutate", "lib/age.rb,!lib/age.rb:2:40-2:40"])?,
+        left
+    );
+    Ok(())
+}
+
+#[test]
 fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
     let dir = project(DUPLICATE_EDITS, "test/age_test.rb", MINI)?;
     let root = dir.path();

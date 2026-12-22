@@ -390,17 +390,29 @@ pub fn discover(o: &mut Options) -> Result<Project> {
             .into();
         let mut starts = vec![0];
         starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-        let mut edits = mutate::generate_with_options(path, &source, o.rails, grammar)?;
-        if !o.plugin.is_empty() {
-            plugins::ignore(o, path, &source, &mut edits)?;
-        }
+        let edits = mutate::generate_filtered(path, &source, o.rails, grammar, |edits| {
+            plugins::ignore(o, path, &source, edits)?;
+            if sources.iter().any(|p| p.range.is_some()) {
+                edits.retain(|m| {
+                    selected(
+                        &sources,
+                        path,
+                        coordinate(&source, &starts, m.start),
+                        coordinate(&source, &starts, m.end),
+                    )
+                });
+            }
+            for edit in edits {
+                if o.exclude.contains(&edit.operator) {
+                    edit.ignored = Some("Excluded operator".into())
+                }
+            }
+            Ok(())
+        })?;
         let path: Arc<str> = path.as_str().into();
         for mut edit in edits {
             let (line, col) = coordinate(&source, &starts, edit.start);
             let (end_line, end_col) = coordinate(&source, &starts, edit.end);
-            if !selected(&sources, &path, (line, col), (end_line, end_col)) {
-                continue;
-            }
             if let Some(map) = &changes
                 && !map[path.as_ref()]
                     .iter()
@@ -425,9 +437,6 @@ pub fn discover(o: &mut Options) -> Result<Project> {
                 continue;
             }
             ensure!(found.insert(id.clone()), "duplicate mutant id {id}");
-            if o.exclude.contains(&edit.operator) {
-                edit.ignored = Some("Excluded operator".into())
-            }
             if edit.static_site && o.static_policy == Some(Static::Ignore) && edit.ignored.is_none()
             {
                 edit.ignored = Some("Static mutation excluded by policy".into())

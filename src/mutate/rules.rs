@@ -26,6 +26,23 @@ impl Catalog<'_, '_> {
     pub(super) fn rules(&mut self, n: &Node) {
         use Node::*;
         let loc = n.location();
+        // Even unreachable syntax can declare a local or set a lambda's arity.
+        if !self.and_calls.is_empty()
+            && (matches!(
+                n,
+                LocalVariableWriteNode { .. }
+                    | LocalVariableAndWriteNode { .. }
+                    | LocalVariableOrWriteNode { .. }
+                    | LocalVariableOperatorWriteNode { .. }
+                    | LocalVariableTargetNode { .. }
+                    | MatchWriteNode { .. }
+                    | MultiWriteNode { .. }
+                    | ItLocalVariableReadNode { .. }
+            ) || matches!(n, LocalVariableReadNode { .. })
+                && matches!(loc.as_slice(), [b'_', b'1'..=b'9']))
+        {
+            self.bindings.insert(loc.start() as usize);
+        }
         let parent = self.parents.last();
         match n {
             TrueNode { .. } => self.edit(loc, "false", "BooleanLiteral"),
@@ -154,11 +171,7 @@ impl Catalog<'_, '_> {
             }
             IfNode { .. } => self.condition(n.as_if_node().unwrap().predicate()),
             UnlessNode { .. } => self.condition(n.as_unless_node().unwrap().predicate()),
-            WhileNode { .. } => self.edit(
-                n.as_while_node().unwrap().predicate().location(),
-                "false",
-                "ConditionalExpression",
-            ),
+            WhileNode { .. } => self.false_condition(n.as_while_node().unwrap().predicate()),
             UntilNode { .. } => self.edit(
                 n.as_until_node().unwrap().predicate().location(),
                 "true",
@@ -228,11 +241,27 @@ impl Catalog<'_, '_> {
     }
     fn condition(&mut self, p: Node) {
         if !matches!(p, Node::TrueNode { .. } | Node::FalseNode { .. }) {
-            for value in ["true", "false"] {
-                self.edit(p.location(), value, "ConditionalExpression")
-            }
+            self.edit(p.location(), "true", "ConditionalExpression");
+            self.false_condition(p);
         }
     }
+
+    fn false_condition(&mut self, predicate: Node) {
+        self.edit(predicate.location(), "false", "ConditionalExpression");
+        // Only a direct truth test discards the difference between nil and false.
+        if let Some(and) = predicate.as_and_node()
+            && text(&and.operator_loc()) == "&&"
+            && let Some(call) = and.left().as_call_node()
+        {
+            let loc = predicate.location();
+            self.and_calls.push((
+                loc.start() as usize,
+                loc.end() as usize,
+                call.location().as_slice().len(),
+            ));
+        }
+    }
+
     fn assignment(&mut self, n: &Node) {
         macro_rules! operator {
             ($($kind:ident),*) => {$(

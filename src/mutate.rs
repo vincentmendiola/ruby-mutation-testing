@@ -125,6 +125,17 @@ pub fn generate_with_options(
     rails: bool,
     version: Version,
 ) -> Result<Vec<Mutation>> {
+    generate_filtered(path, source, rails, version, |_| Ok(()))
+}
+
+/// Apply project filters before choosing between equivalent predicate edits.
+pub fn generate_filtered(
+    path: &str,
+    source: &str,
+    rails: bool,
+    version: Version,
+    select: impl FnOnce(&mut Vec<Mutation>) -> Result<()>,
+) -> Result<Vec<Mutation>> {
     let erb = path.ends_with(".erb");
     let compiled = erb
         .then(|| compile_erb(source))
@@ -150,6 +161,8 @@ pub fn generate_with_options(
         context: rails::Context::default(),
         parents: vec![],
         edits: vec![],
+        and_calls: vec![],
+        bindings: Default::default(),
     };
     catalog.visit(&result.node());
     let mut edits = catalog.edits;
@@ -230,6 +243,41 @@ pub fn generate_with_options(
                 m.ignored = (action == "disable").then(|| reason.trim().to_string());
             }
         }
+    }
+    select(&mut edits)?;
+    if !catalog.and_calls.is_empty() {
+        let active: HashSet<_> = edits
+            .iter()
+            .filter(|m| {
+                m.ignored.is_none()
+                    && m.operator == "ConditionalExpression"
+                    && m.replacement == "false"
+            })
+            .map(|m| (m.start, m.end))
+            .collect();
+        let line_sensitive = code.contains("__LINE__");
+        let redundant: HashSet<_> = catalog
+            .and_calls
+            .into_iter()
+            .filter_map(|(start, end, len)| {
+                let skipped = start + len..end;
+                if catalog.bindings.range(skipped.clone()).next().is_some()
+                    || line_sensitive && code[skipped].contains('\n')
+                {
+                    return None;
+                }
+                let span = match &compiled {
+                    Some((_, regions)) => template_span(regions, start, end)?,
+                    None => (start, end),
+                };
+                active.contains(&span).then_some((span.0, span.0 + len))
+            })
+            .collect();
+        edits.retain(|m| {
+            m.operator != "CallExpression"
+                || m.replacement != "nil"
+                || !redundant.contains(&(m.start, m.end))
+        });
     }
     Ok(edits)
 }
@@ -364,12 +412,19 @@ struct Catalog<'a, 'pr> {
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
     edits: Vec<Mutation>,
+    // Predicate start, end and left-call length in compiled Ruby bytes.
+    and_calls: Vec<(usize, usize, usize)>,
+    bindings: std::collections::BTreeSet<usize>,
 }
 
 impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         // Module paths are dependency declarations, not string data.
         if dependency(node) {
+            // The skipped arguments may still bind locals or implicit parameters.
+            if !self.and_calls.is_empty() {
+                self.bindings.insert(node.location().start() as usize);
+            }
             return;
         }
         ruby_prism::visit_call_node(self, node);

@@ -4,7 +4,7 @@ Run `ruby-mutation-testing discover` to inspect each edit's original path, opera
 
 Discovery keeps one edit per distinct source result in a file. For example, deleting either `!` in `!!value` keeps the first edit and its original ID. If a call is the entire predicate of an `if`, `unless`, ternary or `while`, the `false` conditional edit already skips that call and takes the same branch as `nil`. Discovery keeps `false` in that case.
 
-For `if record.ready? && record.active?`, replacing the left call with `nil` skips both calls, just like replacing the whole condition with `false`. Discovery keeps the whole-condition edit when available. The left edit remains if the whole edit is filtered out or disabled, or if the right side can declare a local variable. Calls in `||` expressions and value contexts keep their distinct edits. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
+For `if record.ready? && record.active?`, replacing the left call with `nil` skips both calls, just like replacing the whole condition with `false`. Discovery keeps the whole-condition edit when available. The left edit remains if the whole edit is filtered out or disabled, or if dropping the right side could change a local binding, implicit block parameter or `__LINE__` value. Calls in `||` expressions and value contexts keep their distinct edits. Regenerate saved ID lists after upgrading so every shard uses the same catalog.
 
 ## Mapping from StrykerJS 10.2.0
 

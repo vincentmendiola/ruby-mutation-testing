@@ -22,33 +22,27 @@ fn arithmetic(op: &str) -> Option<&'static str> {
     })
 }
 
-// An unreachable assignment can still declare a local used after the predicate.
-#[derive(Default)]
-struct LocalBinding(bool);
-
-impl<'pr> Visit<'pr> for LocalBinding {
-    fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
-        use Node::*;
-        self.0 |= matches!(
-            node,
-            LocalVariableWriteNode { .. }
-                | LocalVariableAndWriteNode { .. }
-                | LocalVariableOrWriteNode { .. }
-                | LocalVariableOperatorWriteNode { .. }
-                | MatchWriteNode { .. }
-                | MultiWriteNode { .. }
-        );
-    }
-
-    fn visit_local_variable_target_node(&mut self, _: &ruby_prism::LocalVariableTargetNode<'pr>) {
-        self.0 = true;
-    }
-}
-
 impl Catalog<'_, '_> {
     pub(super) fn rules(&mut self, n: &Node) {
         use Node::*;
         let loc = n.location();
+        // Even unreachable syntax can declare a local or set a lambda's arity.
+        if !self.and_calls.is_empty()
+            && (matches!(
+                n,
+                LocalVariableWriteNode { .. }
+                    | LocalVariableAndWriteNode { .. }
+                    | LocalVariableOrWriteNode { .. }
+                    | LocalVariableOperatorWriteNode { .. }
+                    | LocalVariableTargetNode { .. }
+                    | MatchWriteNode { .. }
+                    | MultiWriteNode { .. }
+                    | ItLocalVariableReadNode { .. }
+            ) || matches!(n, LocalVariableReadNode { .. })
+                && matches!(loc.as_slice(), [b'_', b'1'..=b'9']))
+        {
+            self.bindings.insert(loc.start() as usize);
+        }
         let parent = self.parents.last();
         match n {
             TrueNode { .. } => self.edit(loc, "false", "BooleanLiteral"),
@@ -259,11 +253,6 @@ impl Catalog<'_, '_> {
             && text(&and.operator_loc()) == "&&"
             && let Some(call) = and.left().as_call_node()
         {
-            let mut binding = LocalBinding::default();
-            binding.visit(&and.right());
-            if binding.0 {
-                return;
-            }
             let loc = predicate.location();
             self.and_calls.push((
                 loc.start() as usize,

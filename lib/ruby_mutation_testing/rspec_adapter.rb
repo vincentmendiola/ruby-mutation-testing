@@ -68,6 +68,22 @@ module RubyMutationTesting
       end
     end
 
+    # Dropping a group's last example also drops its context hooks. Keep the
+    # innermost such group for each example, or every group on an unknown API.
+    def context_groups
+      groups = {}
+      RSpec.world.example_groups.flat_map(&:descendants).each do |group|
+        hooks = group.hooks
+        next if hooks.respond_to?(:all_hooks_for, true) &&
+                %i[before after].all? { hooks.send(:all_hooks_for, it, :context).empty? }
+
+        group.descendant_filtered_examples.each do |example|
+          groups["rspec:#{example.id.delete_prefix("./")}"] = group.id
+        end
+      end
+      groups
+    end
+
     def run(files, tests, bail, locations)
       reporter = RSpec.configuration.reporter.extend(SuiteFailure)
       reporter.register_listener(self, :start, :example_started, :example_finished)

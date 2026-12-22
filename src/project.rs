@@ -27,6 +27,7 @@ pub struct Site {
     pub record: Value,
     // Private runner details must never enter the serialized mutant record.
     pub diagnostic: Option<String>,
+    pub line_candidates: Option<Arc<Value>>,
     pub index: usize,
 }
 
@@ -434,6 +435,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
                 edit,
                 record,
                 diagnostic: None,
+                line_candidates: None,
                 index: sites.len(),
             };
             if let Some(reason) = site.edit.ignored.clone() {

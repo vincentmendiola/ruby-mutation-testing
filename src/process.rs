@@ -28,6 +28,8 @@ pub struct Response {
     pub tests: Vec<Test>,
     #[serde(default)]
     pub probes: std::collections::HashMap<usize, std::collections::BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub context_groups: std::collections::HashMap<String, String>,
     pub error: Option<String>,
     pub diagnostic: Option<String>,
     #[serde(default)]

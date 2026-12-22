@@ -5728,6 +5728,7 @@ fn minitest_fast_first_only_orders_standard_bailing_mutations() -> Result<()> {
             "Killed",
             2,
         ),
+        ("def self.run(...) = super", fast, check, "Killed", 2),
         ("def time = 0.001", fast, check, "Killed", 2),
     ] {
         fs::write(
@@ -5742,6 +5743,9 @@ class FeeTest < Minitest::Test
   def test_a = assert_kind_of Integer, fee(3)
   def test_b = {assertion} fee(3)
 end
+class SpareTest < Minitest::Test
+  def test_excluded = flunk
+end
 "#
             ),
         )?;
@@ -5751,7 +5755,8 @@ end
             "--exclude",
             "MethodBody,NumericLiteral",
         ];
-        let edits = mutants(dir.path(), &[&args[..], flags].concat())?;
+        let excluded = ["--exclude-test", "minitest:SpareTest#test_excluded"];
+        let edits = mutants(dir.path(), &[&args[..], flags, &excluded].concat())?;
         let edit = edits
             .iter()
             .find(|m| m["mutatorName"] == "ArithmeticOperator")

@@ -31,7 +31,8 @@ module RubyMutationTesting
       hook = Module.new
       hook.define_method(:filter_runnable_methods) do |options = {}|
         names = super(options)
-        next names unless names.size > 1 && MinitestSelection.standard?(self, hook) && run_order == :random
+        next names unless names.size > 1 && MinitestSelection.standard?(self, hook)
+        next names unless method(:run).owner == Minitest::Runnable.singleton_class && run_order == :random
 
         names.sort_by.with_index { |name, i| [durations.fetch("minitest:#{self}##{name}", Float::INFINITY), i] }
       end

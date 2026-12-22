@@ -274,7 +274,7 @@ In a temporary copy, the runner can narrow a shared Ruby line such as `flag ? 42
 
 Add `--fast-first` or set `"fast_first": true` in the configuration. For fail-fast mutations with verified timings, RSpec orders sibling groups by their fastest selected example and sibling examples by baseline duration. Ties keep their original order. The same selection and group hooks apply in fresh and preloaded workers. A survivor still requires the entire selection to pass.
 
-Minitest 6 sorts the selected methods inside each standard serial test class using its default random order to break ties. It preserves class order, explicit alphabetical order, custom selection and parallel execution. Minitest 5 keeps its usual order.
+Minitest 6 sorts the selected methods inside each standard serial test class using its default random order to break ties. It preserves class order, explicit alphabetical order, custom selection or dispatch, and parallel execution. Minitest 5 keeps its usual order.
 
 The default leaves suite order unchanged. Baselines, `--no-bail` and RSpec random or custom orders retain their normal ordering. Use fast-first with independent tests.
 

@@ -37,12 +37,15 @@ fn resource(name: &str, template: &str) -> bool {
         _ if name == "DATABASE_URL"
             || name.starts_with("RMT_") && name.ends_with("_DATABASE_URL") =>
         {
-            // The normal database URL checks still apply, including {worker}.
+            // A common final slot across all database names prevents both
+            // ambiguous digits and swapping shard/worker across connections.
             let path = template.split(['?', '#']).next().unwrap();
-            path.rsplit_once('/')
-                .is_some_and(|(_, db)| db.contains("{shard}"))
-                && !path.contains("{shard}{worker}")
-                && !path.contains("{worker}{shard}")
+            let Some((_, db)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let db = db.strip_suffix(".sqlite3").unwrap_or(db);
+            db.strip_suffix("{shard}")
+                .is_some_and(|prefix| prefix.ends_with(['_', '-', '.']))
         }
         _ => {
             name == "TMPDIR"
@@ -192,7 +195,7 @@ impl Original {
 fn only_resource_slots_can_vary() {
     assert!(resource(
         "RMT_DATABASE_URL",
-        "postgresql://localhost/test_{shard}_{worker}"
+        "postgresql://localhost/test_{worker}_{shard}"
     ));
     assert!(resource("TMPDIR", "/tmp/test-{shard}"));
     for (name, template) in [
@@ -201,6 +204,18 @@ fn only_resource_slots_can_vary() {
         ("TEST_ENV_NUMBER", "{shard}{shard}"),
         ("RMT_DATABASE_URL", "postgresql://host{shard}/test_{worker}"),
         ("RMT_DATABASE_URL", "postgresql://host/test_{worker}{shard}"),
+        (
+            "RMT_DATABASE_URL",
+            "postgresql://host/test_{shard}1{worker}",
+        ),
+        (
+            "RMT_DATABASE_URL",
+            "postgresql://host/test_{worker}1{shard}",
+        ),
+        (
+            "RMT_DATABASE_URL",
+            "postgresql://host/test_{shard}_{worker}",
+        ),
         ("REDIS_URL", "redis://host:{shard}/1"),
         ("REDIS_URL", "redis://host/1?slot={shard}"),
         ("REDIS_URL", "redis://host/{shard}?db=0"),

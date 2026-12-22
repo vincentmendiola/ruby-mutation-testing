@@ -76,7 +76,7 @@ run_slot 0 --prepare-baseline reports/original.json
 run_slot "$INDEX" --baseline-file reports/original.json --shard "$INDEX/8" --output "reports/shard-$INDEX"
 ```
 
-Each template has one `{shard}`. Supported names include `TEST_ENV_NUMBER`, `REDIS_DB`, `VALKEY_DB`, Redis and Valkey URLs with a numeric database path, `TMPDIR`, and names ending in `_NAMESPACE`, `_TMPDIR`, `_TMP_DIR`, `_CACHE_DIR` or `_STORAGE_ROOT`. A database URL may vary its database name, for example `RMT_DATABASE_URL=postgresql://localhost/store_test_{shard}_{worker}`. Retain the normal worker isolation and read-only database requirements. Templates verify the assigned resource names. Ensure every slot has equivalent fixtures.
+Each template has one `{shard}`. Supported names include `TEST_ENV_NUMBER`, `REDIS_DB`, `VALKEY_DB`, Redis and Valkey URLs with a numeric database path, `TMPDIR`, and names ending in `_NAMESPACE`, `_TMPDIR`, `_TMP_DIR`, `_CACHE_DIR` or `_STORAGE_ROOT`. For database URLs, put the shard number last in every database name, preceded by `_`, `-` or `.`. For example, use `RMT_DATABASE_URL=postgresql://localhost/store_test_{worker}_{shard}`. A trailing `.sqlite3` extension is allowed. This keeps shard and worker numbers distinct across named connections. Retain the normal worker isolation and read-only database requirements. Templates verify the assigned resource names. Ensure every slot has equivalent fixtures.
 
 Wrong slots, changed endpoints and altered templates fail. Other environment differences trigger a local run. Compact output prints `reuse=shared`, `reuse=local reason=selection` or `reuse=local reason=environment`.
 

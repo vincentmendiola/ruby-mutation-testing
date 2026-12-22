@@ -109,26 +109,6 @@ fn evidence(o: &Options, path: &Path) -> Result<Vec<Producer>> {
     Ok(export.workers)
 }
 
-// Use the current runner's filtered identities and order. SimpleCov locations
-// alone cannot distinguish multiple consumers of a shared definition.
-pub fn selected(discovery: Vec<Test>, mut recorded: HashMap<String, Test>) -> Result<Vec<Test>> {
-    ensure!(discovery.len() == recorded.len(), "selection");
-    let mut tests = Vec::with_capacity(discovery.len());
-    for test in discovery {
-        let saved = recorded.remove(&test.id).context("selection")?;
-        ensure!(
-            saved.file == test.file
-                && saved.line == test.line
-                && saved.name == test.name
-                && (test.status == "excluded") == (saved.status == "excluded"),
-            "selection"
-        );
-        tests.push(saved);
-    }
-    ensure!(tests.iter().any(|t| t.status == "passed"), "outcomes");
-    Ok(tests)
-}
-
 pub async fn load(
     o: &Options,
     project: &Project,
@@ -166,10 +146,7 @@ pub async fn load(
         .filter(|s| s.pending())
         .map(|s| s.path.as_ref())
         .collect();
-    let mut startup: Option<Startup> = None;
-    let mut recorded = HashMap::new();
-    let mut duration = 0u64;
-    for producer in workers {
+    let passes = workers.into_iter().map(|producer| {
         ensure!(producer.runtime == runtime, "runtime");
         ensure!(
             sources
@@ -177,43 +154,22 @@ pub async fn load(
                 .all(|path| producer.startup.validate_branches(path, &producer.branches)),
             "branches"
         );
-        if let Some(first) = &startup {
-            ensure!(
-                sources
-                    .iter()
-                    .all(|path| first.agrees(&producer.startup, path)),
-                "startup"
-            );
-        } else {
-            startup = Some(producer.startup);
-        }
         // An excluded first example can bring its group's setup into the
         // snapshot even though the mutation selection would skip that group.
         ensure!(producer.tests[0]["status"] != "excluded", "startup");
-        let mut examples = 0u64;
-        for value in producer.tests {
-            ensure!(value["duration_ms"].is_u64(), "timings");
-            let test: Test = serde_json::from_value(value).context("outcomes")?;
-            ensure!(
-                matches!(test.status.as_str(), "passed" | "skipped" | "excluded"),
-                "outcomes"
-            );
-            examples = examples.checked_add(test.duration_ms).context("timings")?;
-            ensure!(
-                recorded.insert(test.id.clone(), test).is_none(),
-                "duplicate"
-            );
-        }
-        // Disjoint files and group hooks contribute to the serial deadline.
-        // The overlap in worker boot costs cannot be separated from those hooks.
-        duration = duration
-            .checked_add(examples.max(producer.elapsed_ms))
-            .context("timings")?;
-    }
-    let elapsed = Duration::from_millis(duration);
-    Ok((
-        selected(discovery, recorded)?,
-        elapsed,
-        startup.context("startup")?,
-    ))
+        let tests = producer
+            .tests
+            .into_iter()
+            .map(|value| {
+                ensure!(value["duration_ms"].is_u64(), "timings");
+                serde_json::from_value(value).context("outcomes")
+            })
+            .collect::<Result<Vec<Test>>>()?;
+        Ok((
+            tests,
+            Duration::from_millis(producer.elapsed_ms),
+            producer.startup,
+        ))
+    });
+    super::combine(&sources, discovery, passes)
 }

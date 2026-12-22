@@ -12,15 +12,17 @@ module RubyMutationTesting
       @runner = runner
     end
 
-    def run(files, tests, bail, locations, excluded)
-      @bail = bail
+    def run(files, tests, locations, request)
+      @bail = request["bail"]
+      discovery = request["dry_run"] && request["baseline_discovery"]
+      excluded = request.fetch("exclude_test", [])
       finish_after_autorun
       require "minitest/autorun"
       files.each { |file| require File.expand_path(file) }
       names = tests.map { |id| id.delete_prefix("minitest:") }
       names = names_at(locations) unless locations.empty?
       hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
-      exclude(excluded) unless excluded.empty?
+      skip_tests(excluded, discovery) if discovery || !excluded.empty?
       attach(hook, filter, names)
     end
 
@@ -65,17 +67,17 @@ module RubyMutationTesting
     private
 
     # Observe only methods selected by Minitest, including generated tests.
-    def exclude(ids)
+    def skip_tests(ids, discovery)
       ids = ids.to_set
       @excluded = ids
-      skip_result = method(:excluded_result)
+      skip_result = method(:skipped_result)
       hook = Minitest.respond_to?(:run_all_suites) ? :run : :run_one_method
       dispatch = Module.new do
         define_method(hook) do |klass, name, reporter|
-          id = "minitest:#{klass}##{name}"
-          next super(klass, name, reporter) unless ids.include?(id)
+          excluded = ids.include?("minitest:#{klass}##{name}")
+          next super(klass, name, reporter) unless discovery || excluded
 
-          reporter.synchronize { reporter.record(skip_result.call(klass, name)) }
+          reporter.synchronize { reporter.record(skip_result.call(klass, name, excluded)) }
         end
       end
       # parallelize_me! overrides dispatch on the suite, bypassing Runnable.
@@ -83,14 +85,15 @@ module RubyMutationTesting
       Minitest::Runnable.runnables.each { |suite| suite.singleton_class.prepend(dispatch) }
     end
 
-    def excluded_result(klass, name)
+    def skipped_result(klass, name, excluded)
       # Report a skip through Minitest so even an excluded-only location
       # counts as a matched filter, without running setup or the test body.
       result = Minitest::Result.new(name)
       result.klass = klass.name
       result.source_location = klass.instance_method(name).source_location
       result.time = 0
-      result.failures << Minitest::Skip.new("Excluded from mutation testing")
+      message = excluded ? "Excluded from mutation testing" : "Discovery"
+      result.failures << Minitest::Skip.new(message)
       result
     end
 

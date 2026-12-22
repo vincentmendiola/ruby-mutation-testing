@@ -103,6 +103,9 @@ pub struct Options {
     pub coverage_file: Option<PathBuf>,
     #[arg(long)]
     pub coverage_manifest: Option<PathBuf>,
+    /// Maximum isolated processes for the original pass during preparation
+    #[arg(long, requires = "prepare_baseline", value_parser=clap::value_parser!(u32).range(1..=1024))]
+    pub baseline_workers: Option<u32>,
     /// Use verified RSpec CI evidence during preparation, or run locally on mismatch
     #[arg(long, value_name="FILE", requires_all=["prepare_baseline","coverage_manifest"])]
     pub ci_baseline: Option<PathBuf>,
@@ -531,7 +534,7 @@ impl Options {
             });
         }
         o.plugin.append(&mut o.append_plugin);
-        let workers = o.workers()?;
+        let workers = o.workers()?.max(o.baseline_workers.unwrap_or(1) as usize);
         if o.database_urls.len() > 1 {
             let mut owners = BTreeMap::new();
             for worker in 0..=workers {
@@ -566,17 +569,17 @@ impl Options {
             self.concurrency.parse()?
         };
         ensure!((1..=1024).contains(&count), "invalid worker count");
-        Ok(
-            if self.in_place
-                || self.database_urls.is_empty()
-                    && (Path::new("config/database.yml").exists()
-                        || std::env::var_os("DATABASE_URL").is_some())
-            {
-                1
-            } else {
-                count
-            },
-        )
+        Ok(if self.in_place || self.fixed_database() {
+            1
+        } else {
+            count
+        })
+    }
+
+    pub fn fixed_database(&self) -> bool {
+        self.database_urls.is_empty()
+            && (Path::new("config/database.yml").exists()
+                || std::env::var_os("DATABASE_URL").is_some())
     }
     pub fn log(&self, level: Level, message: &str) -> Result<()> {
         use std::io::Write;
@@ -618,7 +621,7 @@ fn example_timeout(value: &str) -> Result<u64> {
 }
 
 // Query options and credentials cannot establish database isolation.
-fn validate_database(url: &str, workers: bool) -> Result<&str> {
+pub(crate) fn validate_database(url: &str, workers: bool) -> Result<&str> {
     ensure!(
         !url.contains('#'),
         "DATABASE_URL must not contain a URI fragment"

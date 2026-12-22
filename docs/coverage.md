@@ -108,9 +108,31 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
 
 Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. For a mutation running the entire shared selection, the shard applies `--timeout-factor` and `--timeout-ms` to the slower of the shared original and its own successful instrumented pass. This gives busy shards a fixed deadline that reflects local load. Subsets and `--example-timeout-ms auto` still use the original timings. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for all concurrent jobs and workers.
 
+### Run a fresh original pass in parallel
+
+Give preparation `--baseline-workers 8` to use up to eight isolated Ruby processes when a verified CI export is unavailable. This works for RSpec and Minitest. The default is one. This option belongs on `--prepare-baseline` only. It is independent of `--concurrency`, so mutation shards can still use one worker each.
+
+The runner discovers the selected tests without running their bodies. It balances rerun files by eligible example count. Each worker loads the same setup files and runs only its assigned IDs. A failed worker stops preparation. Inconsistent startup counters, plugins, a fixed database without a verified slot, or fewer than two eligible files keep the serial path. The consuming shards still run their own disabled-switch checks. Use this with independent tests, equivalent fixtures and suite hooks that are safe to run in each process.
+
+For [parallel_tests](https://github.com/grosser/parallel_tests), name each CI worker in the SimpleCov example above with `name = "spec-#{ENV.fetch("TEST_ENV_NUMBER").then { it.empty? ? 1 : it }}"`. Set SimpleCov's `parallel_tests false` to keep each process's own resultset and let the separate collection step merge them. Run the existing `parallel_rspec` job as usual.
+
+For local preparation, the following example uses the gem's default numbering. Provision `shop_test`, `shop_test2` through `shop_test8` before running it. Supply the first slot's actual values to the CLI. Each child gets its own slot and the actual worker count in `PARALLEL_TEST_GROUPS`.
+
+```sh
+TEST_ENV_NUMBER='' DATABASE_URL=postgresql://localhost/shop_test \
+  bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-tag slow \
+    --coverage-file coverage/coverage.json --coverage-manifest coverage/coverage-manifest.json \
+    --ci-baseline coverage/rspec-baseline.json --prepare-baseline reports/original.json \
+    --shard 1/8 --baseline-workers 8 --concurrency 1 \
+    --baseline-resource 'TEST_ENV_NUMBER={parallel_tests}' \
+    --baseline-resource 'DATABASE_URL=postgresql://localhost/shop_test{parallel_tests}'
+```
+
+For `--first-is-1`, use `TEST_ENV_NUMBER={shard}` and a database template such as `shop_test_{shard}` with numbered slots starting at 1. Keep the same templates on the consumers. Each numbered resource limits preparation to the shard count. Keep queues and caches isolated as described below. When using `RMT_DATABASE_URL` and named connections, provision the preparation slot's worker databases for IDs 0 through the chosen limit. The usual `{worker}` substitution and read-only guards still apply.
+
 ### Isolate resources on one machine
 
-For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the actual environment without setting it. By default, preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
+For numbered shards, declare the same resource templates on preparation and consumption. The CLI checks the parent environment. Parallel preparation sets the corresponding slots in child processes. By default, preparation uses slot `0` and shard `I/N` uses slot `I`. For example, provision the corresponding Redis databases before running the following commands.
 
 ```sh
 run_slot() {

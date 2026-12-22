@@ -1,6 +1,7 @@
 //! Share just the original pass of a trusted CI run. Each shard still
 //! measures its own disabled switches and verifies the resulting test IDs.
 pub mod ci;
+pub mod parallel;
 
 use crate::{
     cache::update,
@@ -12,7 +13,13 @@ use ruby_mutation_testing::{Test, coverage::Startup};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, env, fs, io::Write, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    io::Write,
+    path::Path,
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 pub struct Original {
@@ -90,16 +97,32 @@ fn resource_value(
             .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit()),
         "Expected an uppercase test resource name"
     );
-    if name == "TEST_ENV_NUMBER" && template == "{parallel_tests}" {
+    let parallel_db = name == "DATABASE_URL"
+        && template.matches("{parallel_tests}").count() == 1
+        && template
+            .split('?')
+            .next()
+            .and_then(|url| url.rsplit_once('/'))
+            .is_some_and(|(_, db)| {
+                db.strip_suffix(".sqlite3")
+                    .unwrap_or(db)
+                    .ends_with("{parallel_tests}")
+            });
+    if name == "TEST_ENV_NUMBER" && template == "{parallel_tests}" || parallel_db {
         ensure!(
             slot > 0,
             "Use --shard 1/N to prepare a parallel_tests baseline"
         );
-        return Ok(if slot == 1 {
+        let number = if slot == 1 {
             String::new()
         } else {
             slot.to_string()
-        });
+        };
+        let value = template.replace("{parallel_tests}", &number);
+        if parallel_db {
+            crate::options::validate_database(&value, false)?;
+        }
+        return Ok(value);
     }
     let redis_db = match name {
         "REDIS_DB" | "VALKEY_DB" => Some(template),
@@ -190,6 +213,72 @@ pub fn environment(resources: &[String], slot: u32, total: Option<u32>) -> Resul
         update(&mut hash, "value", value.as_encoded_bytes());
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+// Use the current runner's filtered identities and order. SimpleCov locations
+// alone cannot distinguish multiple consumers of a shared definition.
+fn selected(discovery: Vec<Test>, mut recorded: HashMap<String, Test>) -> Result<Vec<Test>> {
+    ensure!(discovery.len() == recorded.len(), "selection");
+    let mut tests = Vec::with_capacity(discovery.len());
+    for test in discovery {
+        let saved = recorded.remove(&test.id).context("selection")?;
+        ensure!(
+            saved.file == test.file
+                && saved.line == test.line
+                && saved.name == test.name
+                && (test.status == "excluded") == (saved.status == "excluded"),
+            "selection"
+        );
+        tests.push(saved);
+    }
+    ensure!(tests.iter().any(|t| t.status == "passed"), "outcomes");
+    Ok(tests)
+}
+
+pub type Evidence = (Vec<Test>, Duration, Startup);
+
+fn combine(
+    sources: &HashSet<&str>,
+    discovery: Vec<Test>,
+    passes: impl Iterator<Item = Result<Evidence>>,
+) -> Result<Evidence> {
+    let mut startup: Option<Startup> = None;
+    let mut recorded = HashMap::new();
+    let mut duration = 0u64;
+    for pass in passes {
+        let (tests, elapsed, boot) = pass?;
+        if let Some(first) = &startup {
+            ensure!(
+                sources.iter().all(|path| first.agrees(&boot, path)),
+                "startup"
+            );
+        } else {
+            startup = Some(boot);
+        }
+        let mut examples = 0u64;
+        for test in tests {
+            ensure!(
+                matches!(test.status.as_str(), "passed" | "skipped" | "excluded"),
+                "outcomes"
+            );
+            examples = examples.checked_add(test.duration_ms).context("timings")?;
+            ensure!(
+                recorded.insert(test.id.clone(), test).is_none(),
+                "duplicate"
+            );
+        }
+        // Disjoint files and group hooks contribute to the serial deadline.
+        // The overlap in worker boot costs cannot be separated from those hooks.
+        duration = duration
+            .checked_add(examples.max(elapsed.as_millis() as u64))
+            .context("timings")?;
+    }
+    let elapsed = Duration::from_millis(duration);
+    Ok((
+        selected(discovery, recorded)?,
+        elapsed,
+        startup.context("startup")?,
+    ))
 }
 
 pub fn save(
@@ -343,6 +432,18 @@ fn isolated_resources_cover_every_slot_without_overlap() -> Result<()> {
         ("TEST_ENV_NUMBER", "{parallel_tests}", 1, ""),
         ("TEST_ENV_NUMBER", "{parallel_tests}", 2, "2"),
         (
+            "DATABASE_URL",
+            "postgresql://localhost/shop_test{parallel_tests}",
+            1,
+            "postgresql://localhost/shop_test",
+        ),
+        (
+            "DATABASE_URL",
+            "postgresql://localhost/shop_test{parallel_tests}",
+            2,
+            "postgresql://localhost/shop_test2",
+        ),
+        (
             "QUEUE_REDIS_URL",
             "redis://localhost:6379/{shard+1}",
             64,
@@ -362,6 +463,18 @@ fn isolated_resources_cover_every_slot_without_overlap() -> Result<()> {
         );
     }
     for (name, template) in [
+        (
+            "DATABASE_URL",
+            "postgresql://host{parallel_tests}/shop_test",
+        ),
+        (
+            "DATABASE_URL",
+            "postgresql://host/production{parallel_tests}",
+        ),
+        (
+            "DATABASE_URL",
+            "postgresql://host/shop_test?pool={parallel_tests}",
+        ),
         ("REDIS_DB", "{shard+64}"),
         ("REDIS_DB", "{shard+4294967295}"),
         ("REDIS_DB", "{shard+-1}"),

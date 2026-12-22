@@ -6661,7 +6661,11 @@ end
 #[test]
 fn minitest_workers_supply_only_the_original_baseline() -> Result<()> {
     let dir = project(
-        "def adult?(enabled, age)\n  [\n    enabled,\n    age >= 18,\n  ].all?\nend\n",
+        concat!(
+            "def adult?(enabled, age)\n  [\n    enabled,\n    age >= 18,\n  ].all?\nend\n",
+            "def fee(n)\n  n + 1\nend\n",
+            "def partial(n)\n  n - 1\nend\n",
+        ),
         "test/age_test.rb",
         r#"require "minitest/autorun"
 require "age"
@@ -6670,10 +6674,11 @@ class AgeTest < Minitest::Test
   [17, 18].each do |age|
     define_method("test_age_#{age}") do
       File.open(ENV.fetch("PASSES"), "a") { |f| f.puts age }
+      assert_equal age, partial(fee(age))
       assert_equal age == 18, adult?(true, age)
     end
   end
-  def test_slow = assert adult?(true, 19)
+  def test_slow = assert adult?(true, fee(18))
 end
 "#,
     )?;
@@ -6795,6 +6800,16 @@ end"#,
     );
     let imported = outcomes("1")?;
     fs::remove_file(root.join(baseline))?;
+    // Both generated tests share a definition line. Only fee also covers test_slow.
+    for (line, reuse, count) in [
+        ("lib/age.rb:8", "reuse=ci", 0),
+        ("lib/age.rb:11", "reuse=local reason=selection", 2),
+    ] {
+        fs::write(passes.path(), "")?;
+        invoke(&[&prepare[..], &["--mutate", line]].concat(), "1", reuse)?;
+        assert_eq!(fs::read_to_string(passes.path())?.lines().count(), count);
+        fs::remove_file(root.join(baseline))?;
+    }
     fs::write(passes.path(), "")?;
     invoke(&prepare, "2", "reuse=local")?;
     assert_eq!(fs::read_to_string(passes.path())?.lines().count(), 2);

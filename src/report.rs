@@ -2,7 +2,7 @@ use crate::options::Options;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
     io::{self, IsTerminal, Write},
     path::Path,
@@ -423,7 +423,73 @@ fn label(n: Option<f64>) -> String {
     n.map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}%"))
 }
 
-fn html_report(report: &Value, title: &str) -> String {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackCluster {
+    test_id: String,
+    message: String,
+    files: Vec<String>,
+    mutation_ids: Vec<String>,
+}
+
+impl FallbackCluster {
+    fn summary(&self) -> String {
+        format!(
+            "{} killed {} mutations across {} files with the same failure and no recorded covering tests",
+            self.test_id,
+            self.mutation_ids.len(),
+            self.files.len(),
+        )
+    }
+}
+
+pub fn fallback_clusters<'a>(
+    config: &Value,
+    files: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Vec<FallbackCluster> {
+    if config["coverage"] != "per-test" || config.get("shard").is_some() {
+        return vec![];
+    }
+    let mut groups = BTreeMap::new();
+    for (path, file) in files {
+        for m in mutants(file) {
+            if m["status"] != "Killed" || m["static"] == true || m.get("coveredBy").is_some() {
+                continue;
+            }
+            let (Some(id), Some(killers)) = (m["id"].as_str(), m["killedBy"].as_array()) else {
+                continue;
+            };
+            for test in killers.iter().filter_map(Value::as_str) {
+                let reason = if killers.len() == 1 {
+                    &m["statusReason"]
+                } else {
+                    &m["failureMessages"][test]
+                };
+                if let Some(message) = reason.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (paths, ids) = groups
+                        .entry((test, message))
+                        .or_insert_with(|| (BTreeSet::new(), BTreeSet::new()));
+                    paths.insert(path);
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    let mut clusters = Vec::new();
+    for ((test, message), (paths, ids)) in groups {
+        if paths.len() > 1 {
+            clusters.push(FallbackCluster {
+                test_id: test.to_owned(),
+                message: message.to_owned(),
+                files: paths.into_iter().cloned().collect(),
+                mutation_ids: ids.into_iter().map(str::to_owned).collect(),
+            });
+        }
+    }
+    clusters
+}
+
+fn html_report(report: &Value, title: &str, clusters: &[FallbackCluster]) -> String {
     let mut page = format!(
         r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title><style>
@@ -517,6 +583,18 @@ pre span{{display:block}}:target{{background:#fff1a8;scroll-margin-top:4rem}}
         sections.push_str("</pre></section>");
     }
     page.push_str("</tbody></table>");
+    if !clusters.is_empty() {
+        page.push_str("<h2>Repeated fallback failures</h2><p>Check for order dependence or shared state. Scores are unchanged.</p>");
+        for cluster in clusters {
+            page.push_str(&format!(
+                "<details><summary>{}</summary><pre>{}</pre><pre>{}</pre><p>Save these IDs for <code>run --ids-file</code></p><pre>{}</pre></details>",
+                html_escape(&cluster.summary()),
+                html_escape(&cluster.message),
+                html_escape(&cluster.files.join("\n")),
+                html_escape(&cluster.mutation_ids.join("\n")),
+            ));
+        }
+    }
     page.push_str(&sections);
     if !tests.is_empty() {
         page.push_str("<h2>Tests</h2><ol>");
@@ -643,6 +721,18 @@ fn meets(value: Option<f64>, threshold: Option<f64>) -> bool {
 }
 
 pub fn finish(o: &Options, report: &Value) -> Result<bool> {
+    let clusters = fallback_clusters(
+        &report["config"],
+        report["files"].as_object().into_iter().flatten(),
+    );
+    finish_with_clusters(o, report, &clusters)
+}
+
+pub fn finish_with_clusters(
+    o: &Options,
+    report: &Value,
+    clusters: &[FallbackCluster],
+) -> Result<bool> {
     let files = report["files"]
         .as_object()
         .context("Missing report files")?;
@@ -651,11 +741,21 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
         eprintln!();
     }
     if o.reporter("json") {
+        #[derive(serde::Serialize)]
+        struct LocalReport<'a> {
+            #[serde(flatten)]
+            report: &'a Value,
+            #[serde(
+                rename = "fallbackFailureClusters",
+                skip_serializing_if = "<[_]>::is_empty"
+            )]
+            clusters: &'a [FallbackCluster],
+        }
         save(
             &o.json_file
                 .clone()
                 .unwrap_or_else(|| o.output.join("mutation.json")),
-            serde_json::to_vec_pretty(report)?,
+            serde_json::to_vec_pretty(&LocalReport { report, clusters })?,
         )?;
     }
     let count = files.values().map(|f| mutants(f).len()).sum::<usize>();
@@ -714,6 +814,15 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
                     }
                 }
             }
+            if !clusters.is_empty() && !o.hide_tests && !o.hide_mutants {
+                println!("Repeated fallback failures (scores unchanged)");
+                for cluster in clusters {
+                    println!("  {}", cluster.summary().escape_debug());
+                    if o.verbose {
+                        println!("    {}", cluster.message.escape_debug());
+                    }
+                }
+            }
             let color = if value.is_none() {
                 0
             } else if value >= Some(f64::from(o.high)) {
@@ -741,7 +850,7 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
                 &o.html_file
                     .clone()
                     .unwrap_or_else(|| o.output.join("mutation.html")),
-                html_report(report, &title),
+                html_report(report, &title, clusters),
             )?;
         }
     }
@@ -840,6 +949,37 @@ mod tests {
             let value = percentage((0..total).map(|i| if i < hits { &killed } else { &missed }));
             assert_eq!(label(value), "75.00%");
             assert_eq!(meets(value, Some(75.)), pass);
+        }
+    }
+
+    #[test]
+    fn repeated_failures_require_unattributed_kills_across_files() {
+        let kill =
+            json!({"id":"1", "status":"Killed", "killedBy":["example"], "statusReason":"failure"});
+        let mut report = json!({"coverage":"per-test", "files":{
+            "a.rb":{"mutants":[kill, {"id":"2","status":"Killed","killedBy":["example"],"statusReason":"failure"}]},
+            "b.rb":{"mutants":[kill]}
+        }});
+        let count = |r: &Value| fallback_clusters(r, r["files"].as_object().unwrap()).len();
+        for (field, value) in [
+            ("coveredBy", json!(["example"])),
+            ("coveredBy", json!([])),
+            ("static", json!(true)),
+            ("killedBy", json!(["different"])),
+            ("statusReason", json!("other failure")),
+            ("status", json!("Survived")),
+        ] {
+            let mut other = kill.clone();
+            other["id"] = json!("3");
+            other[field] = value;
+            report["files"]["b.rb"]["mutants"][0] = other;
+            assert_eq!(count(&report), 0, "{field}");
+        }
+        report["files"]["b.rb"]["mutants"][0]["status"] = json!("Killed");
+        assert_eq!(count(&report), 1);
+        for mode in ["all", "off"] {
+            report["coverage"] = json!(mode);
+            assert_eq!(count(&report), 0);
         }
     }
 

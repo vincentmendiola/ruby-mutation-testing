@@ -108,6 +108,22 @@ Pass all original shard reports directly to `combine`. Each suite must be comple
 
 The score covers the union of mutation IDs. A kill by either suite wins, followed by a timeout, a compile error, survival, no coverage and finally ignored. Only a test that ran can establish survival. Ignored or uncovered suites supply no verdict against a passing suite. The report combines test IDs and sums completed tests and their duration. It omits `coveredBy` when an applicable suite lacked measured coverage. Use the original reports to inspect individual attempts.
 
+## Investigate repeated fallback failures
+
+A per-test run can fall back to the full suite when it cannot identify the covering tests. If the same example kills mutations in at least two source files with the same nonempty failure message, the local report flags the group. It compares messages after trimming surrounding whitespace. Only non-static kills without a `coveredBy` field qualify. With `--no-bail`, each failure is matched to its own example.
+
+The warning leaves every verdict, score and threshold unchanged. One example can legitimately exercise several files. Check for shared state or order dependence before drawing a conclusion. For sharded runs, look at `merge` or `combine`. Each runner is checked independently before combining verdicts.
+
+Clear text shows the test ID and counts. Use `--verbose` for the message. In HTML, expand the group to see the failure, affected files and a list you can save for `--ids-file`. With the JSON reporter, extract the first group like this.
+
+```sh
+jq -er '.fallbackFailureClusters[0].mutationIds[]' reports/combined/mutation.json > reports/replay.txt &&
+  bundle exec ruby-mutation-testing run --runner rspec --ids-file reports/replay.txt \
+    --force --output reports/replay
+```
+
+Use the original runner, source selection and coverage settings. Replace the shard option with the ID list. If the original run used `--fast-first`, repeat with the default order to compare results. The JSON field is omitted when there are no groups.
+
 ## Reading the HTML report
 
 Open the file in a browser. Select a file in the score table and use Tab to reach individual mutations. Press Enter or Space on a status to see its source link and available test IDs. Follow a source link to highlight the original line or a test link to see the test name and location. Browser Back returns to the mutation. The report omits coverage counts when the runner did not measure them. An explicit count of zero means no tests covered the mutation.

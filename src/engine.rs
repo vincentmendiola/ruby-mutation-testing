@@ -967,7 +967,7 @@ async fn baseline(
     })
 }
 
-fn classify(site: &mut Site, mut r: Response) {
+fn classify(site: &mut Site, mut r: Response, coverage: CoverageMode) {
     if let Some(timeout) = r.timeout {
         let progress = timeout.progress;
         site.record["testsCompleted"] = json!(progress.completed);
@@ -1010,6 +1010,20 @@ fn classify(site: &mut Site, mut r: Response) {
         } else if failed.is_empty() {
             site.status("Survived", "")
         } else {
+            // With --no-bail, the joined status reason cannot identify which
+            // failure belongs to which example after shards are merged.
+            if failed.len() > 1
+                && coverage == CoverageMode::PerTest
+                && site.record.get("coveredBy").is_none()
+                && !site.edit.static_site
+            {
+                site.record["failureMessages"] = json!(
+                    failed
+                        .iter()
+                        .filter_map(|t| Some((&t.id, t.message.as_deref()?)))
+                        .collect::<BTreeMap<_, _>>()
+                );
+            }
             site.status(
                 "Killed",
                 failed
@@ -1057,7 +1071,11 @@ async fn fresh(
                 return Ok(());
             }
         }
-        classify(site, worker.run(request, None, timeout_ms).await?);
+        classify(
+            site,
+            worker.run(request, None, timeout_ms).await?,
+            o.coverage,
+        );
         Ok(())
     }
     .await;
@@ -1237,7 +1255,7 @@ async fn execute(
                 loaded = false;
                 worker.stop();
             }
-            classify(&mut site, r);
+            classify(&mut site, r, o.coverage);
             uses += 1;
         } else {
             worker.stop();
@@ -1580,7 +1598,7 @@ mod tests {
             let response = serde_json::from_value(json!({
                 "tests":[], "summary":{"completed":3,"skipped":skipped,"duration_ms":42}
             }))?;
-            classify(&mut site, response);
+            classify(&mut site, response, CoverageMode::PerTest);
             assert_eq!(site.record["status"], status);
             assert_eq!(site.record["testsCompleted"], 3);
             assert_eq!(site.record["duration"], 42);

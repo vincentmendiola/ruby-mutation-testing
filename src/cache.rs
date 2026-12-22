@@ -373,6 +373,7 @@ impl Cache {
             "status",
             "statusReason",
             "killedBy",
+            "failureMessages",
             "duration",
             "testsCompleted",
         ] {

@@ -4012,6 +4012,64 @@ end
 }
 
 #[test]
+fn fallback_order_dependence_is_a_warning_only() -> Result<()> {
+    let source = "def unused(n)\n  # simplecov:disable\n  n + 1\n  # simplecov:enable\nend\n";
+    let dir = project(
+        source,
+        "spec/order_spec.rb",
+        r#"RSpec.describe "shared state" do
+  prepared = false
+  it("prepares state") { sleep 0.08; prepared = true }
+  it("relies on order") { raise "<missing state>" unless prepared }
+end
+"#,
+    )?;
+    let root = dir.path();
+    fs::write(root.join("lib/other.rb"), source.replace("unused", "other"))?;
+    // Only this file covers the code. It passes before the full-suite retry.
+    fs::write(
+        root.join("spec/smoke_spec.rb"),
+        r#"require "age"
+require "other"
+RSpec.describe("smoke") { it("calls both") { unused(1); other(2) } }
+"#,
+    )?;
+    let args = [
+        "run",
+        "--ignored-coverage",
+        "fallback",
+        "--exclude",
+        "MethodBody,NumericLiteral",
+        "--reporters",
+        "json,html,clear-text",
+    ];
+    let output = run(
+        root,
+        &[&args[..], &["--fast-first", "--threshold", "100"]].concat(),
+    )?;
+    assert!(String::from_utf8(output.stdout)?.contains("scores unchanged"));
+    let html = fs::read_to_string(root.join("reports/mutation/mutation.html"))?;
+    assert!(html.contains("&lt;missing state&gt;") && !html.contains("<missing state>"));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let cluster = &report["fallbackFailureClusters"][0];
+    assert_eq!(cluster["testId"], "rspec:spec/order_spec.rb[1:2]");
+    assert_eq!(cluster["mutationIds"].as_array().unwrap().len(), 2);
+    run(root, &args)?;
+    let normal: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert!(normal.get("fallbackFailureClusters").is_none());
+    for path in [SOURCE, "lib/other.rb"] {
+        assert!(
+            normal["files"][path]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["status"] == "Survived")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn merged_fallback_failure_cluster_replays_across_files() -> Result<()> {
     let source = "def age(value)\n  # simplecov:disable\n  value + 1\n  # simplecov:enable\nend\n";
     let dir = project(
@@ -4019,7 +4077,10 @@ fn merged_fallback_failure_cluster_replays_across_files() -> Result<()> {
         "spec/age_spec.rb",
         r#"require "age"
 require "next_age"
-RSpec.describe("increments") { it("adds twice") { expect(next_age(age(2))).to eq(4) } }
+RSpec.describe "increments" do
+  it("adds twice") { expect(next_age(age(2))).to eq(4) }
+  it("checks only the first edit") { expect(age(5)).to eq(6) }
+end
 "#,
     )?;
     let root = dir.path();
@@ -4034,6 +4095,8 @@ RSpec.describe("increments") { it("adds twice") { expect(next_age(age(2))).to eq
                 "run",
                 "--ids-file",
                 "ids",
+                "--exclude",
+                "MethodBody,NumericLiteral",
                 "--ignored-coverage",
                 "fallback",
                 "--no-bail",
@@ -4049,15 +4112,14 @@ RSpec.describe("increments") { it("adds twice") { expect(next_age(age(2))).to eq
     };
     let mut ids = Vec::new();
     for (file, output) in [(SOURCE, "reports/one"), (other, "reports/two")] {
-        let edit = discovered["files"][file]["mutants"]
-            .as_array()
-            .unwrap()
+        let edits = discovered["files"][file]["mutants"].as_array().unwrap();
+        let all: Vec<_> = edits.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        execute(&all.join("\n"), output)?;
+        let edit = edits
             .iter()
             .find(|m| m["replacement"] == "-")
             .context("missing addition")?;
-        let id = edit["id"].as_str().unwrap();
-        execute(id, output)?;
-        ids.push(id);
+        ids.push(edit["id"].as_str().unwrap());
     }
     ids.sort_unstable();
     let merged = run(
@@ -4070,21 +4132,25 @@ RSpec.describe("increments") { it("adds twice") { expect(next_age(age(2))).to eq
             "clear-text,json",
         ],
     )?;
-    assert!(String::from_utf8(merged.stdout)?.contains("Mutation score 100.00%"));
+    let text = String::from_utf8(merged.stdout)?;
+    assert!(text.contains("Mutation score 100.00%"));
+    assert!(text.contains("killed 2 mutations across 2 files"));
     let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
     let cluster = &report["fallbackFailureClusters"][0];
     assert_eq!(cluster["testId"], "rspec:spec/age_spec.rb[1:1]");
-    assert!(cluster["message"].as_str().unwrap().contains("expected: 4"));
+    let message = cluster["message"].as_str().unwrap();
+    assert!(message.contains("expected: 4") && !message.contains("expected: 6"));
     assert_eq!(cluster["files"], serde_json::json!([SOURCE, other]));
     let replay: Vec<String> = serde_json::from_value(cluster["mutationIds"].clone())?;
     assert_eq!(replay, ids);
     execute(&replay.join("\n"), "reports/replay")?;
     let rerun: Value =
         serde_json::from_slice(&fs::read(root.join("reports/replay/mutation.json"))?)?;
-    assert_eq!(
-        rerun["fallbackFailureClusters"],
-        report["fallbackFailureClusters"]
-    );
+    for path in [SOURCE, other] {
+        let edits = rerun["files"][path]["mutants"].as_array().unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0]["status"], "Killed");
+    }
     Ok(())
 }
 

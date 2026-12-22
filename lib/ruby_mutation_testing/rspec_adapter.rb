@@ -32,6 +32,28 @@ module RubyMutationTesting
       @root = "#{Dir.pwd}/"
     end
 
+    # RSpec resolves run_all_when_everything_filtered in announce_filters.
+    # Narrow its final selection before counting examples or running group hooks.
+    def filter(ids, tags, only)
+      return if !only && (ids + tags).empty?
+
+      @excluded = {}
+      tags = tags.map(&:to_sym)
+      reject_examples do |example|
+        id = "rspec:#{example.id.delete_prefix("./")}"
+        next true if only && !only.include?(id)
+
+        @excluded[id] = example if ids.include?(id) || tags.any? { example.metadata[it] }
+      end
+    end
+
+    def reject_examples(&)
+      RSpec.world.define_singleton_method(:announce_filters) do
+        super()
+        filtered_examples.each_value { |examples| examples.reject!(&) }
+      end
+    end
+
     def run(files, tests, bail, locations)
       reporter = RSpec.configuration.reporter.extend(SuiteFailure)
       reporter.register_listener(self, :start, :example_started, :example_finished)
@@ -40,8 +62,16 @@ module RubyMutationTesting
       end
       paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
       code = run_specs(reporter, [bail ? "--fail-fast" : "--no-fail-fast", *paths])
+      record_exclusions
       raise_suite_failure(reporter.suite_failure)
       raise "RSpec failed outside an example" if RSpec.world.non_example_failure || (code != 0 && !@runner.failed?)
+    end
+
+    def record_exclusions
+      @excluded&.each do |id, example|
+        @runner.record(example.metadata.values_at(:file_path, :line_number), 0,
+                       id:, name: example.full_description, status: "excluded",)
+      end
     end
 
     def run_specs(reporter, args)
@@ -70,7 +100,13 @@ module RubyMutationTesting
           .gsub(/[[:cntrl:]\p{Zl}\p{Zp}]/) { it.dump[1...-1] }
     end
 
-    def start(notification) = @runner.progress(notification.count)
+    def start(notification)
+      # A matched but deliberately excluded selection is valid. RSpec checks
+      # this setting after the start event, before executing the examples.
+      count = notification.count
+      RSpec.configuration.fail_if_no_examples = false if count.zero? && @excluded&.any?
+      @runner.progress(count)
+    end
 
     def example_started(notification)
       @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }

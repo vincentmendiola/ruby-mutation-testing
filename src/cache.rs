@@ -73,6 +73,8 @@ fn fingerprint(
         o.runner,
         o.rails,
         o.shared_read_only,
+        o.exclude_test,
+        o.exclude_tag,
         o.coverage,
         o.ignored_coverage,
         o.static_policy,

@@ -70,6 +70,7 @@ To distribute mutations across CI jobs, use [numbered shards or ID lists](docs/r
 | Inspect the run | `discover` emits JSON. `run --dry-run-only` validates the baseline without a score. |
 | Pick sources | Defaults include Ruby under lib and app, routes, initializers and ERB under app/views. Repeat `--mutate` for ordered globs, directories or ranges. `lib/age.rb:4:2-6:8` uses one-based lines and inclusive zero-based UTF-16 columns. Reports use one-based, end-exclusive positions. |
 | Pick tests | Set `--tests` independently. Defaults include `test/**/*_test.rb`, `test/**/test_*.rb` or `spec/**/*_spec.rb`. |
+| Omit tests | Repeat `--exclude-tag slow` for RSpec metadata or `--exclude-test 'minitest:AgeTest#test_slow'` for an exact Minitest or RSpec ID. [Exclusions and coverage](docs/coverage.md#exclude-slow-tests) |
 | Suppress changes | `--exclude` filters operator IDs. `--ignore` removes files from the working copy. Use [Ruby comment directives](docs/catalog.md) to keep local suppression reasons. |
 | Handle load-time changes | Explicitly set `--static run` for fresh processes or `--static ignore` to report them as ignored. No default decision is made when these sites occur. |
 | Change coverage | `per-test` requires attribution. Explicit `all` skips proven uncovered sites and uses the suite elsewhere. Explicit `off` runs selected tests without SimpleCov evidence. |

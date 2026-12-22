@@ -258,11 +258,9 @@ module RubyMutationTesting
       case @request["runner"]
       when "minitest"
         require_relative "minitest_adapter"
-        MinitestAdapter.new(self).run(files, tests, @request["bail"], locations)
+        MinitestAdapter.new(self).run(files, tests, @request["bail"], locations, @request.fetch("exclude_test", []))
       when "rspec"
-        require_relative "rspec_adapter"
-        RSpec.configuration.dry_run = true if @request["dry_run"]
-        RSpecAdapter.new(self).run(files, tests, @request["bail"], locations)
+        run_rspec(files, tests, locations)
         finish
       end
     end
@@ -325,6 +323,15 @@ module RubyMutationTesting
     end
 
     private
+
+    def run_rspec(files, tests, locations)
+      require_relative "rspec_adapter"
+      RSpec.configuration.dry_run = true if @request["dry_run"]
+      adapter = RSpecAdapter.new(self)
+      only = tests.to_set if @request["full_suite"]
+      adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)
+      adapter.run(files, only ? [] : tests, @request["bail"], locations)
+    end
 
     def plugin_rejected?
       return false if @request.fetch("plugins", []).empty?

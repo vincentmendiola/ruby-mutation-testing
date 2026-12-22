@@ -12,7 +12,7 @@ module RubyMutationTesting
       @runner = runner
     end
 
-    def run(files, tests, bail, locations)
+    def run(files, tests, bail, locations, excluded)
       @bail = bail
       finish_after_autorun
       require "minitest/autorun"
@@ -20,6 +20,7 @@ module RubyMutationTesting
       names = tests.map { |id| id.delete_prefix("minitest:") }
       names = names_at(locations) unless locations.empty?
       hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
+      exclude(excluded) unless excluded.empty?
       attach(hook, filter, names)
     end
 
@@ -48,19 +49,50 @@ module RubyMutationTesting
     end
 
     def record(result)
+      id = "minitest:#{result.klass}##{result.name}"
       status = if result.skipped?
-                 "skipped"
+                 @excluded&.include?(id) ? "excluded" : "skipped"
                else
                  result.passed? ? "passed" : "failed"
                end
       @runner.record(
         result.source_location, result.time, status:, message: result.failure&.message,
-                                             id: "minitest:#{result.klass}##{result.name}", name: result.name,
+                                             id:, name: result.name,
       )
       throw :rmt_bail if @bail && status == "failed"
     end
 
     private
+
+    # Observe only methods selected by Minitest, including generated tests.
+    def exclude(ids)
+      ids = ids.to_set
+      @excluded = ids
+      skip_result = method(:excluded_result)
+      hook = Minitest.respond_to?(:run_all_suites) ? :run : :run_one_method
+      dispatch = Module.new do
+        define_method(hook) do |klass, name, reporter|
+          id = "minitest:#{klass}##{name}"
+          next super(klass, name, reporter) unless ids.include?(id)
+
+          reporter.synchronize { reporter.record(skip_result.call(klass, name)) }
+        end
+      end
+      # parallelize_me! overrides dispatch on the suite, bypassing Runnable.
+      # Suite and method names can both contain '#', so match the whole ID.
+      Minitest::Runnable.runnables.each { |suite| suite.singleton_class.prepend(dispatch) }
+    end
+
+    def excluded_result(klass, name)
+      # Report a skip through Minitest so even an excluded-only location
+      # counts as a matched filter, without running setup or the test body.
+      result = Minitest::Result.new(name)
+      result.klass = klass.name
+      result.source_location = klass.instance_method(name).source_location
+      result.time = 0
+      result.failures << Minitest::Skip.new("Excluded from mutation testing")
+      result
+    end
 
     def expected_exit?(error)
       return error.success? if @completed == true

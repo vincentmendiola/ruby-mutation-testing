@@ -119,8 +119,9 @@ async fn narrow(
     if let Ok(response) = worker
         .baseline("discovery (shared examples)", discovery, None, None)
         .await
-        && let Ok(examples) = original(response)
+        && let Ok(examples) = original(response, true)
         && let Ok(ids) = coverage.matching(&locations, &examples)
+        && !ids.is_empty()
         && ids.iter().all(|id| {
             id.strip_prefix("rspec:")
                 .and_then(|id| id.rsplit_once('['))
@@ -136,7 +137,7 @@ async fn narrow(
     ))
 }
 
-fn original(response: Response) -> Result<Vec<Test>> {
+fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
     ensure!(!response.timeout, "Original tests timed out");
     if let Some(e) = response.diagnostic.or(response.error) {
         bail!("Original suite failed: {e}")
@@ -149,7 +150,11 @@ fn original(response: Response) -> Result<Vec<Test>> {
         )
     }
     ensure!(
-        response.tests.iter().any(|t| t.status == "passed"),
+        response
+            .tests
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "passed" | "excluded")
+                || allow_skips && t.status == "skipped"),
         "No passing tests were executed"
     );
     Ok(response.tests)
@@ -243,11 +248,31 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         worker
             .baseline(phase, request.clone(), capture.then_some(dir.path()), None)
             .await?,
+        imported.is_some(),
     )?;
     let mut elapsed = start.elapsed();
     let mut timeout_ms = o
         .timeout_ms
         .saturating_add((elapsed.as_secs_f64() * 1000. * o.timeout_factor) as u64);
+    if !tests.iter().any(|t| t.status == "passed") {
+        // Imported locations may resolve only to excluded or skipped examples.
+        // Verify the original map before treating that selection as uncovered.
+        for site in project.sites.iter_mut().filter(|s| s.pending()) {
+            if let Some(c) = &imported
+                && !site.edit.static_site
+                && !ignored_fallback(o, c, site)
+            {
+                c.matching(&keys(c, site)?, &tests)?;
+            }
+            site.status("NoCoverage", "No eligible tests reached this line");
+            site.record["coveredBy"] = json!([]);
+        }
+        report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
+        return Ok(Baseline {
+            tests,
+            ..Baseline::default()
+        });
+    }
     let startup = if capture {
         Startup::load(dir.path())?
     } else {
@@ -259,6 +284,12 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         imported
     };
 
+    // Keep all identities for validation, including shared example locations.
+    let inactive: HashSet<_> = tests
+        .iter()
+        .filter(|t| t.status != "passed")
+        .map(|t| &t.id)
+        .collect();
     let mut fallbacks = HashSet::new();
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
@@ -298,6 +329,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     }
                 } else {
                     let mut matched = c.matching(&contexts, &tests)?;
+                    matched.retain(|id| !inactive.contains(id));
                     matched.sort();
                     ids = Some(matched);
                 }
@@ -306,7 +338,11 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if !site.pending() {
             continue;
         }
-        if let Some(ids) = ids {
+        // A filtered runtime call can share a line with an initializer. Let
+        // the disabled switch distinguish a boot hit from a declaration.
+        if let Some(ids) = ids
+            && !(ids.is_empty() && uncertain.contains(&site.index))
+        {
             if ids.is_empty() {
                 site.status("NoCoverage", "No tests reached this line");
             }
@@ -408,7 +444,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             .await?;
         ensure!(!response.timeout, "Instrumented baseline timed out");
         let probes = std::mem::take(&mut response.probes);
-        let probe = original(response).context("Disabled mutation switches changed behavior")?;
+        let probe =
+            original(response, false).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
             suite
                 .iter()
@@ -459,7 +496,12 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     && counts.keys().all(|id| observed.contains_key(id))
                     && counts.values().sum::<u64>() == total
                 {
-                    site.record["coveredBy"] = json!(counts.keys().collect::<Vec<_>>());
+                    let eligible: Vec<_> =
+                        counts.keys().filter(|id| !inactive.contains(*id)).collect();
+                    if eligible.is_empty() {
+                        site.status("NoCoverage", "Only skipped tests reached this expression");
+                    }
+                    site.record["coveredBy"] = json!(eligible);
                 }
             }
             if hits == Some(0) {
@@ -511,6 +553,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 None,
             )
             .await?,
+            false,
         )?;
         elapsed = start.elapsed();
         timeout_ms = timeout_ms.max(
@@ -523,7 +566,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     let mut overhead_ms = elapsed.as_millis() as u64;
     if per_test && o.selected_timeout_floor_ms.is_some() {
         // Runners round to milliseconds. Keep rounding uncertainty in the overhead.
-        for test in &tests {
+        for test in tests.iter().filter(|t| t.status == "passed") {
             let ms = test.duration_ms.saturating_sub(1);
             if ms > overhead_ms || durations.insert(test.id.clone(), ms).is_some() {
                 durations.clear();
@@ -545,7 +588,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     })
 }
 
-fn classify(site: &mut Site, r: Response) {
+fn classify(site: &mut Site, mut r: Response) {
+    r.tests
+        .retain(|t| t.status != "skipped" && t.status != "excluded");
     site.record["testsCompleted"] = json!(r.tests.len());
     site.record["duration"] = json!(r.tests.iter().map(|t| t.duration_ms).sum::<u64>());
     if r.timeout {
@@ -647,6 +692,14 @@ async fn execute(
     let mut preload_failed = false;
     let mut uses = 0;
     let mut installed = HashMap::new();
+    let all_tests = json!(
+        base.tests
+            .iter()
+            .filter(|t| t.status == "passed")
+            .map(|t| &t.id)
+            .collect::<Vec<_>>()
+    );
+    let eligible_count = all_tests.as_array().unwrap().len();
     let example_timeout = o.example_timeout_ms.map(|ms| {
         if ms != 0 {
             return ms;
@@ -654,6 +707,7 @@ async fn execute(
         let slowest = base
             .tests
             .iter()
+            .filter(|t| t.status == "passed")
             .map(|t| t.duration_ms)
             .max()
             .unwrap_or_default();
@@ -661,7 +715,6 @@ async fn execute(
             .saturating_add(slowest.div_ceil(2))
             .saturating_add(5000)
     });
-    let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
     let mut jobs = VecDeque::from(jobs);
     let mut confirming = false;
     while let Some(mut site) = jobs.pop_front() {
@@ -672,6 +725,15 @@ async fn execute(
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
         let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        // A file with only skipped examples can still register suite hooks.
+        if o.runner.as_deref() == Some("rspec")
+            && eligible_count < base.tests.len()
+            && tests
+                .as_array()
+                .is_some_and(|ids| ids.len() == eligible_count)
+        {
+            req["full_suite"] = json!(true);
+        }
         if let Some(ms) = example_timeout {
             req["example_timeout_ms"] = json!(ms);
         }
@@ -716,7 +778,7 @@ async fn execute(
         let confirm = base.fallbacks.contains(&site.index)
             && tests
                 .as_array()
-                .is_some_and(|ids| ids.len() < base.tests.len());
+                .is_some_and(|ids| ids.len() < eligible_count);
         if let Some(state) = &o.compact {
             state
                 .lock()
@@ -843,10 +905,12 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
     );
     if o.dry_run_only {
         if !o.quiet {
-            crate::stderr_line(format!(
-                "Original suite passed ({} tests). No mutations executed.",
-                base.tests.len()
-            ))?;
+            let passed = base.tests.iter().filter(|t| t.status == "passed").count();
+            crate::stderr_line(if passed == 0 {
+                "No eligible tests. No mutations executed.".to_owned()
+            } else {
+                format!("Original suite passed ({passed} tests). No mutations executed.")
+            })?;
         }
         return Ok(true);
     }

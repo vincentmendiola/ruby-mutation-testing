@@ -304,18 +304,19 @@ impl Coverage {
         }
         let files: HashSet<_> = tests
             .iter()
-            .filter(|t| ids.contains(&t.id))
+            .filter(|t| t.status == "passed" && ids.contains(&t.id))
             .map(rerun)
             .collect();
-        if !files
-            .iter()
-            .all(|file| configured.iter().any(|p| p == file))
+        if files.is_empty()
+            || !files
+                .iter()
+                .all(|file| configured.iter().any(|p| p == file))
         {
             return None;
         }
         let mut selected: Vec<_> = tests
             .iter()
-            .filter(|t| files.contains(rerun(t)))
+            .filter(|t| t.status == "passed" && files.contains(rerun(t)))
             .map(|t| t.id.clone())
             .collect();
         selected.sort_unstable();

@@ -237,7 +237,7 @@ fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
 // test request. Index locations so planning doesn't scan the suite per edit.
 fn costs(
     o: &Options,
-    project: &Project,
+    sites: &[Site],
     coverage: &Coverage,
     original: &crate::baseline::Original,
 ) -> Result<Vec<(String, u128)>> {
@@ -254,8 +254,8 @@ fn costs(
             contexts.entry(key.to_owned()).or_default().push(index);
         }
     }
-    let mut estimates = Vec::with_capacity(project.sites.len());
-    for site in &project.sites {
+    let mut estimates = Vec::with_capacity(sites.len());
+    for site in sites {
         let time = if !site.pending()
             || site.edit.static_site && o.static_policy == Some(Static::Ignore)
         {
@@ -1135,7 +1135,7 @@ pub async fn run(mut o: Options, mut project: Project) -> Result<bool> {
         let original = saved.as_ref().context("Missing shared baseline")?;
         let estimates = costs(
             &o,
-            &project,
+            &project.sites,
             imported.as_ref().context("Missing coverage")?,
             original,
         )?;
@@ -1326,6 +1326,49 @@ async fn run_inner(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn cost_uses_distinct_passing_examples_and_falls_back_for_missing_evidence() -> Result<()> {
+        let o = Options::try_parse_from(["run"])?;
+        let original = serde_json::from_value(json!({
+            "inputs":"", "request":"", "environment":"", "elapsed":{"secs":1,"nanos":0},
+            "startup":{"lines":{},"branches":{}},
+            "tests":[
+                {"id":"rspec:a", "file":"spec.rb", "line":1, "name":"fast","duration_ms":2, "status":"passed"},
+                {"id":"rspec:b", "file":"spec.rb", "line":2, "name":"slow","duration_ms":90, "status":"passed"},
+                {"id":"rspec:c", "file":"spec.rb", "line":2, "name":"skip","duration_ms":700, "status":"skipped"}
+            ]
+        }))?;
+        let coverage = serde_json::from_value(json!({
+            "meta":{"schema_version":"1.0","line_coverage":true,"command_name":"RSpec"},
+            "contexts":["spec.rb:1","rspec:a","spec.rb:2"],
+            "coverage":{"fee.rb":{"lines":[1,1,1,null],"contexts":{"0":"1","1":"1","2":"2"}}}
+        }))?;
+        let source = "def fee(n)\n  n + 1\nend\n";
+        let edit = mutate::generate("fee.rb", source, false)?
+            .into_iter()
+            .find(|e| e.replacement == "-")
+            .context("fee addition")?;
+        let sites = (1..=4)
+            .map(|line| Site {
+                path: "fee.rb".into(),
+                source: source.into(),
+                edit: edit.clone(),
+                line,
+                end_line: line,
+                record: json!({"id":line.to_string(),"status":"Pending"}),
+                diagnostic: None,
+                line_candidates: None,
+                index: line - 1,
+            })
+            .collect::<Vec<_>>();
+        let weights: Vec<_> = costs(&o, &sites, &coverage, &original)?
+            .into_iter()
+            .map(|(_, cost)| cost)
+            .collect();
+        assert_eq!(weights, [2, 90, 92, 92]);
+        Ok(())
+    }
 
     #[test]
     fn selected_timeout_preserves_full_budget_for_unknown_or_full_selection() {

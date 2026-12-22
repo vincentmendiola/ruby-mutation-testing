@@ -101,6 +101,7 @@ pub struct BaselineProgress {
     path: PathBuf,
     parallel: usize,
     initial: Option<usize>,
+    sample: Option<(Duration, usize)>,
     start: std::time::Instant,
 }
 
@@ -120,6 +121,7 @@ impl BaselineProgress {
             path: path.to_owned(),
             parallel: workers,
             initial: Some(selected),
+            sample: None,
             start: std::time::Instant::now(),
         }
     }
@@ -128,11 +130,22 @@ impl BaselineProgress {
         tests.iter().filter(|t| t.status != "excluded").count()
     }
 
-    pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String, String) {
-        let eta = |done, count: Option<usize>| {
+    pub fn snapshot(&mut self, total: Option<usize>) -> (usize, String, String, String) {
+        let mut eta = |done: usize, count: Option<usize>| {
+            // Application boot precedes the first completion. Measure between
+            // advancing samples, retaining idle time and resetting on retries.
+            let elapsed = self.start.elapsed();
+            let (before, previous) = self.sample.unwrap_or((elapsed, 0));
+            if done != previous {
+                self.sample = (done > 0).then_some((elapsed, done));
+            }
             crate::report::eta(
-                self.start.elapsed().as_secs_f64(),
-                done,
+                (elapsed - before).as_secs_f64(),
+                if previous == 0 {
+                    0
+                } else {
+                    done.saturating_sub(previous)
+                },
                 count.and_then(|n| n.checked_sub(done)),
             )
         };
@@ -489,8 +502,9 @@ impl Worker {
         }
         let shard = o.shard.as_deref().unwrap_or("1/1");
         let files = request["files"].as_array().unwrap().len();
-        let progress = BaselineProgress {
+        let mut progress = BaselineProgress {
             label: format!("{phase} files={files}"),
+            sample: None,
             parallel: 0,
             initial: known
                 .map(BaselineProgress::selected)
@@ -500,7 +514,14 @@ impl Worker {
         };
         request["progress"] = json!(progress.path);
         let prefix = format!("shard {shard} baseline {}", progress.label);
-        let show = |status: &str, total: Option<usize>| {
+        let compact = o.compact.clone();
+        if let Some(state) = &compact {
+            state.lock().unwrap().baseline = Some(BaselineProgress {
+                label: format!("{} pass={pass}", progress.label),
+                ..progress.clone()
+            });
+        }
+        let mut show = |status: &str, total: Option<usize>| {
             let (completed, count, last, eta) = progress.snapshot(total);
             let suffix = if status == "running" {
                 format!(" eta={eta}")
@@ -512,13 +533,7 @@ impl Worker {
                 progress.start.elapsed().as_secs_f64()
             ))
         };
-        let compact = o.compact.clone();
-        if let Some(state) = &compact {
-            state.lock().unwrap().baseline = Some(BaselineProgress {
-                label: format!("{} pass={pass}", progress.label),
-                ..progress.clone()
-            });
-        } else {
+        if compact.is_none() {
             show("started", None)?;
         }
         let run = self.run(request, coverage, limit);
@@ -702,6 +717,26 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn baseline_eta_excludes_initial_application_startup() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut progress = BaselineProgress {
+            parallel: 0,
+            ..BaselineProgress::parallel(file.path(), 1, 141)
+        };
+        progress.start -= Duration::from_secs(10);
+        fs::write(file.path(), b"1 141 first\n")?;
+        assert_eq!(progress.snapshot(None).3, "?");
+        progress.start -= Duration::from_secs(10);
+        fs::write(file.path(), b"41 141 later\n")?;
+        // Forty examples in ten seconds with a hundred remaining.
+        assert!(matches!(progress.snapshot(None).3.as_str(), "25s" | "26s"));
+        fs::write(file.path(), b"2 141 retry\n")?;
+        assert_eq!(progress.snapshot(None).3, "?");
+        assert_eq!(progress.snapshot(Some(141)).3, "0s");
+        Ok(())
+    }
+
+    #[test]
     fn parallel_progress_tracks_the_entire_selection() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut progress = BaselineProgress::parallel(dir.path(), 2, 6);
@@ -711,7 +746,10 @@ mod tests {
         progress.start -= Duration::from_secs(12);
         let (done, count, _, eta) = progress.snapshot(None);
         assert_eq!((done, count.as_str()), (4, "6"));
-        assert!(eta.ends_with('s') && eta != "0s");
+        assert_eq!(eta, "?");
+        fs::write(dir.path().join("2"), b"2 3 second\n")?;
+        progress.start -= Duration::from_secs(2);
+        assert!(matches!(progress.snapshot(None).3.as_str(), "2s" | "3s"));
         fs::write(dir.path().join("2"), b"3 3 last\n")?;
         assert_eq!(progress.snapshot(None).3, "0s");
         Ok(())

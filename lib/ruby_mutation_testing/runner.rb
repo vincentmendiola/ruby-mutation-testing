@@ -274,7 +274,9 @@ module RubyMutationTesting
       @progress.pwrite("#{@results.size} #{@selected} #{@last_test.to_s.byteslice(0, 512)}\n", 0)
     end
 
-    def capture_startup
+    def start_example
+      @active ||= File.new("#{@output}.active", "w", 0o600) if @request["example_timeout_ms"]
+      @active&.pwrite("#{JSON.generate([@results.size, yield])}\n", 0)
       Thread.current[:rmt_probe_hits] = Hash.new(0) if @probes
       return if @captured_startup || !@request["coverage_dir"]
 
@@ -283,6 +285,7 @@ module RubyMutationTesting
     end
 
     def record(source, seconds, **test)
+      @active&.pwrite("\n", 0)
       if @probes
         counters = Thread.current[:rmt_probe_hits]
         Thread.current[:rmt_probe_hits] = nil

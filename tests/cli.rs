@@ -978,10 +978,7 @@ end
     init_project(root)?;
     write_rspec_coverage(root)?;
     for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
-        let cases = mutants(
-            root,
-            &[&["--static", "ignore", "--no-bail"][..], extra].concat(),
-        )?;
+        let cases = mutants(root, &[&["--static", "ignore"][..], extra].concat())?;
         let edit = cases
             .iter()
             .find(|m| m["replacement"] == "0" && m["location"]["start"]["column"] == 10)
@@ -997,7 +994,7 @@ end
             .iter()
             .find(|m| m["replacement"] == "0" && m["location"]["start"]["column"] == 15)
             .context("17 to 0")?;
-        assert_eq!(other["testsCompleted"], 2, "{other}");
+        assert_eq!(other["coveredBy"].as_array().unwrap().len(), 2, "{other}");
         assert_eq!(
             other["coverageReason"],
             "Could not attribute every expression hit to a test"
@@ -1055,6 +1052,7 @@ RSpec.describe "fee" do
   it("first") { expect(fee(false)).to be_nil }
   it("second") { expect(fee(false)).to be_nil }
   it("checks fee") { expect(fee(true)).to eq(42) if enabled? }
+  after(:context) { fee(true) } # Unattributed hits must not mask the conflict.
 end
 "#,
     )?;
@@ -1159,6 +1157,26 @@ end
         .context("42 to 0")?;
     assert_eq!(edit["status"], "Survived", "{edit}");
     assert_eq!(edit["testsCompleted"], 2);
+    Ok(())
+}
+
+#[test]
+fn shared_line_no_bail_collects_every_cached_failure() -> Result<()> {
+    let dir = project(
+        "def fee(flag)\n  flag ? ($fee ||= 42) : nil\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  2.times { |i| it("checks #{i}") { expect(fee(true)).to eq(42) } }
+end
+"#,
+    )?;
+    let cases = mutants(dir.path(), &["--static", "ignore", "--no-bail"])?;
+    let edit = cases
+        .iter()
+        .find(|m| m["replacement"] == "0")
+        .context("42 to 0")?;
+    assert_eq!(edit["killedBy"].as_array().unwrap().len(), 2, "{edit}");
     Ok(())
 }
 

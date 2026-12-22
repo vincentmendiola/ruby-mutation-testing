@@ -571,6 +571,24 @@ async fn baseline(
                 needs_probe.remove(&i);
                 continue;
             }
+            // A known conflicting visit invalidates line evidence even when
+            // a hook or another thread prevents a complete attribution.
+            if let Some(ids) = site.record["coveredBy"].as_array()
+                && let Some(counts) = probes.get(&i)
+                && counts.keys().any(|id| {
+                    !inactive.contains(id)
+                        && ids
+                            .binary_search_by_key(&Some(id.as_str()), Value::as_str)
+                            .is_err()
+                })
+            {
+                site.record["coverageReason"] =
+                    json!("Expression reached by a test missing from line coverage");
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+                unscoped = true;
+                needs_probe.remove(&i);
+                continue;
+            }
             if let Some(total) = hits {
                 let measured = needs_probe.remove(&i);
                 // Do not narrow on partial evidence from suite hooks or other threads.
@@ -584,17 +602,9 @@ async fn baseline(
                     let eligible: Vec<_> =
                         counts.keys().filter(|id| !inactive.contains(*id)).collect();
                     if let Some(ids) = site.record["coveredBy"].as_array() {
-                        if eligible.iter().any(|id| {
-                            ids.binary_search_by_key(&Some(id.as_str()), Value::as_str)
-                                .is_err()
-                        }) {
-                            site.record["coverageReason"] =
-                                json!("Expression reached by a test missing from line coverage");
-                            site.record.as_object_mut().unwrap().remove("coveredBy");
-                            unscoped = true;
-                            continue;
-                        }
-                        if eligible.is_empty() || eligible.len() == ids.len() {
+                        // --no-bail also collects failures in later tests
+                        // that only observe side effects of the expression.
+                        if o.no_bail || eligible.is_empty() || eligible.len() == ids.len() {
                             continue;
                         }
                         if !context_groups.is_empty() {

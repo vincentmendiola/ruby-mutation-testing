@@ -20,16 +20,16 @@ pub fn instrument_partial(
 }
 
 /// The byte ranges refer to the switched Ruby, before baseline-only probes.
-pub struct StringProbe {
+pub struct ExpressionProbe {
     pub start: usize,
     pub end: usize,
     pub ids: Vec<usize>,
 }
 
-pub fn instrument_with_strings(
+pub fn instrument_with_probes(
     source: &str,
     mutations: &[(usize, &Mutation)],
-    fragments: &mut Vec<StringProbe>,
+    fragments: &mut Vec<ExpressionProbe>,
 ) -> Option<(String, HashSet<usize>)> {
     switch_source(source, source, None, mutations, fragments)
 }
@@ -39,7 +39,7 @@ pub(super) fn switch_source(
     compiled: &str,
     regions: Option<&[Region]>,
     mutations: &[(usize, &Mutation)],
-    fragments: &mut Vec<StringProbe>,
+    fragments: &mut Vec<ExpressionProbe>,
 ) -> Option<(String, HashSet<usize>)> {
     let options = Options::default().partial_script(regions.is_some()).build();
     let parsed = ruby_prism::parse_with_options(compiled.as_bytes(), &options);
@@ -55,7 +55,7 @@ pub(super) fn switch_source(
         if !m.static_site
             && let Some(opener) = &m.heredoc_opener
         {
-            sites.fragments.push(StringProbe {
+            sites.fragments.push(ExpressionProbe {
                 start: opener.start,
                 end: opener.end,
                 ids: vec![id],
@@ -145,7 +145,7 @@ pub(super) fn switch_source(
     if !valid {
         return None;
     }
-    // Nested switches can move the closing quote without moving the opener.
+    // A nested switch can move the end of a probe without moving its start.
     let shifted = |pos| {
         pos + shifts[..shifts.partition_point(|&(at, _)| at < pos)]
             .last()
@@ -166,7 +166,7 @@ struct Sites<'a, 'pr> {
     regions: Option<&'a [Region]>,
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
-    fragments: Vec<StringProbe>,
+    fragments: Vec<ExpressionProbe>,
     erb_heredoc_lines: BTreeMap<usize, usize>,
     stack: Vec<(NodeRange, Node<'pr>)>,
 }
@@ -197,6 +197,43 @@ fn needs_parent(op: &str, parent: &Node) -> bool {
         ("&", "&" | "|" | "^") | ("**", "**" | "*" | "/" | "%") => true,
         ("**", "-") => call.arguments().is_none(),
         _ => false,
+    }
+}
+
+impl Sites<'_, '_> {
+    // A normal switch would duplicate newlines. Probe only a complete
+    // keyword value with its own closing delimiter, so no nested switch
+    // shares its end offset. Leave the mutation itself for fresh Ruby.
+    fn keyword_probe(&self, node: &Node) -> Option<ExpressionProbe> {
+        let [.., (_, Node::KeywordHashNode { .. }), (_, pair)] = self.stack.as_slice() else {
+            return None;
+        };
+        let loc = node.location();
+        let value = pair.as_assoc_node()?.value().location();
+        if value.start() != loc.start()
+            || value.end() != loc.end()
+            || loc.start_line() == loc.end_line()
+        {
+            return None;
+        }
+        let operator = match node {
+            Node::HashNode { .. } => "ObjectLiteral",
+            Node::CallNode { .. } if node.as_call_node()?.closing_loc()?.end() == loc.end() => {
+                "CallExpression"
+            }
+            _ => return None,
+        };
+        let (start, end) = (loc.start() as usize, loc.end() as usize);
+        let &(id, _) = self
+            .pending
+            .get(&start)?
+            .iter()
+            .find(|(_, edit)| edit.operator == operator && edit.end == end)?;
+        Some(ExpressionProbe {
+            start,
+            end,
+            ids: vec![id],
+        })
     }
 }
 
@@ -277,8 +314,12 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_leave(&mut self) {
         let (range, node) = self.stack.pop().unwrap();
         let Some((start, end)) = range else {
-            if self.regions.is_none()
-                && let Some(string) = node.as_interpolated_string_node()
+            if self.regions.is_some() {
+                return;
+            }
+            if let Some(probe) = self.keyword_probe(&node) {
+                self.fragments.push(probe);
+            } else if let Some(string) = node.as_interpolated_string_node()
                 && string.opening_loc().is_none()
                 && text(&node.location()).contains('\n')
                 && string
@@ -298,7 +339,7 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
                     }
                 }
                 if !ids.is_empty() {
-                    self.fragments.push(StringProbe {
+                    self.fragments.push(ExpressionProbe {
                         start: node.location().start() as usize,
                         end: node.location().end() as usize,
                         ids,

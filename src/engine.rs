@@ -311,12 +311,12 @@ fn costs(
     Ok(estimates)
 }
 
-// One baseline-only wrapper for all counterless parts of a string.
-// Keep the string itself (and its line numbers) intact. Ruby evaluates array
-// elements left to right, so an exception or nonlocal exit skips the second hit.
-fn probe_strings(
+// Baseline-only wrappers preserve the expression and its line numbers.
+// A continued string shares one wrapper across all its literal parts.
+// Ruby evaluates array elements left to right, so exceptions skip the second hit.
+fn probe_expressions(
     code: &str,
-    fragments: Vec<mutate::StringProbe>,
+    fragments: Vec<mutate::ExpressionProbe>,
     needs_probe: &BTreeSet<usize>,
     sites: &[Site],
     groups: &mut HashMap<usize, Vec<usize>>,
@@ -596,7 +596,7 @@ async fn baseline(
     let mut switched = HashMap::new();
     let mut switch_ids = HashSet::new();
     let mut markers = vec![];
-    let mut string_groups = HashMap::new();
+    let mut probe_groups = HashMap::new();
     let branch_dir = tempfile::tempdir()?;
     // Quote the absolute path for Ruby, including interpolation characters.
     let probe_dir =
@@ -619,28 +619,28 @@ async fn baseline(
             continue;
         }
         let mut fragments = vec![];
-        let Some((code, placed)) = mutate::instrument_with_strings(source, &edits, &mut fragments)
+        let Some((code, placed)) = mutate::instrument_with_probes(source, &edits, &mut fragments)
         else {
             continue;
         };
-        let strings = if per_test {
-            probe_strings(
+        let probed = if per_test {
+            probe_expressions(
                 &code,
                 fragments,
                 &needs_probe,
                 &project.sites,
-                &mut string_groups,
+                &mut probe_groups,
             )
         } else {
             None
         };
-        if placed.is_empty() && strings.is_none() {
+        if placed.is_empty() && probed.is_none() {
             continue;
         }
-        let baseline_code = strings.as_deref().unwrap_or(&code);
+        let baseline_code = probed.as_deref().unwrap_or(&code);
         // Count switches with missing or broad line evidence only in the disabled
         // baseline. Keep the actual preloader source free of tracing calls.
-        let disabled = if strings.is_some() || placed.iter().any(|id| needs_probe.contains(id)) {
+        let disabled = if probed.is_some() || placed.iter().any(|id| needs_probe.contains(id)) {
             request["track_probes"] = json!(per_test);
             pattern.replace_all(baseline_code, |m: &regex::Captures| {
                 if let Ok(id) = m[1].parse::<usize>()
@@ -727,7 +727,7 @@ async fn baseline(
         }
         let site_count = project.sites.len();
         for (i, id, line, col) in markers.iter().flat_map(|(id, line, col)| {
-            string_groups
+            probe_groups
                 .get(id)
                 .map(Vec::as_slice)
                 .unwrap_or(std::slice::from_ref(id))
@@ -766,9 +766,12 @@ async fn baseline(
                 needs_probe.remove(&i);
                 continue;
             }
-            if string_groups.contains_key(&id) && probes.get(&id) != probes.get(&(site_count + id))
-            {
-                site.record["coverageReason"] = json!("String did not finish evaluating");
+            if probe_groups.contains_key(&id) && probes.get(&id) != probes.get(&(site_count + id)) {
+                site.record["coverageReason"] = json!(if site.edit.operator == "StringLiteral" {
+                    "String did not finish evaluating"
+                } else {
+                    "Expression did not finish evaluating"
+                });
                 needs_probe.remove(&i);
                 continue;
             }

@@ -2250,7 +2250,7 @@ end
             root,
             &[
                 "--static",
-                "ignore",
+                if suite_visit { "run" } else { "ignore" },
                 "--mutate",
                 "lib/age.rb:9-12,lib/age.rb:19-22",
             ],

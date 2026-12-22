@@ -2885,13 +2885,13 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
         (
             "test/age_test.rb",
             "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
-            "completed=0 last=minitest:test/age_test.rb:3",
+            "selected=1 completed=0 last=minitest:test/age_test.rb:3",
             "progress,json",
         ),
         (
             "test/age_test.rb",
             "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
-            "completed=0 last=minitest:test/age_test.rb:3",
+            "selected=1 completed=0 last=minitest:test/age_test.rb:3",
             "progress-compact,json",
         ),
     ] {
@@ -5194,31 +5194,72 @@ end
 
 #[test]
 fn ci_shards_reuse_parallel_counterless_verification() -> Result<()> {
+    check_shared_verification(false)?;
+    check_shared_verification(true)
+}
+
+fn check_shared_verification(minitest: bool) -> Result<()> {
     let source = "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\ndef prices_at_boot(v)\n  v + 1\nend\nprices_at_boot(0)\n";
-    let spec = r#"require "age"
-# A discovery-only subprocess must not widen the real measurement.
+    let (price_file, tax_file, header, price_check, tax_check, pending) = if minitest {
+        (
+            "test/price_test.rb",
+            "test/tax_test.rb",
+            r#"require "minitest/autorun"
+class PricesTest < Minitest::Test
+  def test_fees"#,
+            "assert_equal [4, 5, 6, 7], prices(3)",
+            "assert_includes tax(3), 4",
+            "def test_pending = skip",
+        )
+    } else {
+        (
+            "spec/price_spec.rb",
+            "spec/tax_spec.rb",
+            r#"# A discovery-only subprocess must not widen the real measurement.
 Process.wait(fork { prices(1); exit! }) if RSpec.configuration.dry_run
 RSpec.describe "prices" do
-  it "adds fees" do
-    if ENV["PASSES"] && Dir["lib/*.rb"].any? { |path| File.read(path).include?("record_probe?") }
-      File.open(ENV.fetch("PASSES"), "a") { |f| f.write("prices #{Process.pid}\n") }
+  it "adds fees" do"#,
+            "expect(prices(3)).to eq([4, 5, 6, 7])",
+            "expect(tax(3)).to include(4)",
+            "xit('pending') {}",
+        )
+    };
+    let spec = format!(
+        r#"require "age"
+{header}
+    if ENV["PASSES"] && Dir["lib/*.rb"].any? {{ |path| File.read(path).include?("record_probe?") }}
+      File.open(ENV.fetch("PASSES"), "a") {{ |f| f.write("prices #{{Process.pid}}\n") }}
     end
-    expect(prices(3)).to eq([4, 5, 6, 7])
+    {price_check}
   end
 end
-"#;
-    let dir = project(source, "spec/price_spec.rb", spec)?;
+"#
+    );
+    let dir = project(source, price_file, &spec)?;
     let root = dir.path();
     fs::write(root.join("lib/tax.rb"), source.replace("prices", "tax"))?;
     fs::write(
-        root.join("spec/tax_spec.rb"),
+        root.join(tax_file),
         spec.replace("age", "tax")
+            .replace(price_check, tax_check)
+            .replace("PricesTest", "TaxTest")
             .replace("prices", "tax")
-            .replace("eq([4, 5, 6, 7])", "include(4)")
-            .replace("end\nend", "end\n  xit('pending') {}\nend"),
+            .replace("end\nend", &format!("end\n  {pending}\nend")),
     )?;
     init_project(root)?;
-    write_rspec_coverage(root)?;
+    if minitest {
+        let output = command(root, "ruby")?.args([
+            "-Ilib", "-rminitest/autorun", "-rsimplecov", "-e",
+            "SimpleCov.start { track_tests; formats :json; merging false }; Dir['test/*_test.rb'].each { |file| require_relative file }"
+        ]).output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        write_rspec_coverage(root)?;
+    }
     let passes = tempfile::NamedTempFile::new()?;
     let baseline = "reports/base.json";
     let invoke = |args: &[&str], shared: bool| -> Result<Output> {
@@ -5284,8 +5325,22 @@ end
                 "{log}"
             );
             let mut report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
-            for file in report["files"].as_object_mut().unwrap().values_mut() {
+            for (path, file) in report["files"].as_object_mut().unwrap() {
                 for mutant in file["mutants"].as_array_mut().unwrap() {
+                    if minitest
+                        && mutant["mutatorName"] == "ArithmeticOperator"
+                        && mutant["static"] != true
+                    {
+                        let suite = if path == SOURCE {
+                            "PricesTest"
+                        } else {
+                            "TaxTest"
+                        };
+                        assert_eq!(
+                            mutant["coveredBy"],
+                            serde_json::json!([format!("minitest:{suite}#test_fees")])
+                        );
+                    }
                     mutant.as_object_mut().unwrap().remove("duration");
                     mutant.as_object_mut().unwrap().remove("elapsed");
                 }

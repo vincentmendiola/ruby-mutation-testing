@@ -1443,6 +1443,65 @@ end
 }
 
 #[test]
+fn lambda_defaults_probe_omissions_and_preserve_unscoped_visits() -> Result<()> {
+    let source = "FILTER = ->(genres: [], flag: false) do\n  [genres, flag]\nend\n";
+    let spec = r#"require "age"
+RSpec.describe "filter" do
+  it("omits") { FILTER.call }
+  it("supplies") { FILTER.call(genres: ["x"], flag: true) }
+  context "shared" do
+    # setup
+    it("other") { expect(1).to eq(1) }
+  end
+end
+"#;
+    let dir = project(source, "spec/filter_spec.rb", spec)?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let args = ["--mutate", "lib/age.rb:1", "--static", "ignore"];
+    let cases = mutants(
+        root,
+        &[&args[..], &["--coverage-file", "coverage/coverage.json"]].concat(),
+    )?;
+    assert_eq!(cases.len(), 4, "{cases:?}");
+    for edit in cases {
+        assert_eq!(edit["testsCompleted"], 1, "{edit}");
+        assert_eq!(
+            edit["coveredBy"],
+            serde_json::json!(["rspec:spec/filter_spec.rb[1:1]"])
+        );
+    }
+    fs::write(
+        root.join("spec/filter_spec.rb"),
+        spec.replace("# setup", "before(:context) { FILTER.call }"),
+    )?;
+    let cases = mutants(root, &args)?;
+    assert_eq!(cases.len(), 4);
+    for edit in cases {
+        assert_eq!(edit["testsCompleted"], 3, "{edit}");
+        assert!(edit.get("coveredBy").is_none(), "{edit}");
+        assert_eq!(
+            edit["coverageReason"], "Could not attribute every expression hit to a test",
+            "{edit}"
+        );
+    }
+    fs::write(root.join("spec/filter_spec.rb"), spec)?;
+    fs::write(root.join(SOURCE), format!("{source}FILTER.call\n"))?;
+    let cases = mutants(root, &["--mutate", "lib/age.rb:1", "--static", "run"])?;
+    assert_eq!(cases.len(), 4);
+    for edit in cases {
+        assert_eq!(edit["static"], true, "{edit}");
+        assert_eq!(edit["testsCompleted"], 3, "{edit}");
+        assert!(
+            edit.get("coveredBy").is_none() && edit["coverageReason"].is_string(),
+            "{edit}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn declaration_defaults_preserve_setup_and_startup_hits() -> Result<()> {
     let dir = project(
         "def fee(extra: true)\n  extra\nend\n",

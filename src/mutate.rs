@@ -475,10 +475,12 @@ impl Catalog<'_, '_> {
         if start >= end || self.code.get(start..end).is_none_or(|s| s == replacement) {
             return;
         }
-        let static_site = !self
+        let definition = self
             .parents
             .iter()
-            .any(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
+            .rev()
+            .find(|p| matches!(p, Node::DefNode { .. } | Node::LambdaNode { .. }));
+        let static_site = definition.is_none();
         // Only use the entry of an array that is itself a statement. In a
         // nested array the line hit can belong solely to a deferred lambda.
         let array_entry = self
@@ -500,19 +502,15 @@ impl Catalog<'_, '_> {
             .map(|first| first.location())
             .filter(|loc| loc.start_line() == loc.end_line())
             .map(|loc| loc.start_line() as usize);
-        // A mutation within method parameters edits a default expression.
-        let default_definition_line = self
-            .parents
-            .iter()
-            .rev()
-            .find_map(|node| node.as_def_node())
-            .filter(|def| {
-                def.parameters().is_some_and(|params| {
-                    let loc = params.location();
-                    loc.start() as usize <= start && end <= loc.end() as usize
-                })
-            })
-            .map(|def| def.location().start_line() as usize);
+        let default_definition_line = definition.and_then(|node| {
+            let loc = if let Some(def) = node.as_def_node() {
+                def.parameters()?.location()
+            } else {
+                node.as_lambda_node()?.parameters()?.location()
+            };
+            (loc.start() as usize <= start && end <= loc.end() as usize)
+                .then(|| node.location().start_line() as usize)
+        });
         self.edits.push(Mutation {
             start,
             end,

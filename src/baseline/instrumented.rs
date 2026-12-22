@@ -102,6 +102,7 @@ impl Plan {
         mut response: Response,
         dir: &Path,
         elapsed: Duration,
+        allow_skips: bool,
     ) -> Result<Observation> {
         ensure!(
             response.timeout.is_none(),
@@ -109,8 +110,8 @@ impl Plan {
         );
         let probes = std::mem::take(&mut response.probes);
         let context_groups = std::mem::take(&mut response.context_groups);
-        let tests =
-            original(response, true).context("Disabled mutation switches changed behavior")?;
+        let tests = original(response, allow_skips)
+            .context("Disabled mutation switches changed behavior")?;
         let branches = Coverage::load(dir, self.track_tests, false, None)?;
         let startup = Startup::load(dir)?;
         let hits = self

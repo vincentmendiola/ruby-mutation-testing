@@ -87,7 +87,7 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-t
 
 The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. Preparation checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate includes each worker’s setup and group hooks. This can overestimate a shared boot.
 
-`reuse=ci` skips the original execution. A narrowed selection, custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. They still run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
+`reuse=ci` skips the original execution. A narrowed selection, custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. By default, they run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
 
 ## Share the original baseline across mutation shards
 
@@ -98,7 +98,7 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
   --coverage-file coverage/coverage.json --prepare-baseline reports/original.json
 ```
 
-Transfer that file as a trusted artifact to each shard in the same attempt. For `--ids-file` shards, keep generated lists under `reports/` or outside the checkout. Lists in the project inputs must be present and unchanged from preparation through consumption. Use a new file under `reports/`, `tmp/` or outside the checkout. The preparation step runs only the original selection. It saves test identities, outcomes and timings plus startup coverage. Treat it like the test report. The checksum detects accidental changes and cannot establish who produced the file.
+Transfer that file as a trusted artifact to each shard in the same attempt. For `--ids-file` shards, keep generated lists under `reports/` or outside the checkout. Lists in the project inputs must be present and unchanged from preparation through consumption. Use a new file under `reports/`, `tmp/` or outside the checkout. By default, preparation runs only the original selection. It saves test identities, outcomes and timings plus startup coverage. Treat it like the test report. The checksum detects accidental changes and cannot establish who produced the file.
 
 ```sh
 bundle exec ruby-mutation-testing run --runner rspec --static ignore \
@@ -106,13 +106,13 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
   --shard "$INDEX/8" --output "reports/shard-$INDEX"
 ```
 
-Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. For a mutation running the entire shared selection, the shard applies `--timeout-factor` and `--timeout-ms` to the slower of the shared original and its own successful instrumented pass. This gives busy shards a fixed deadline that reflects local load. Subsets and `--example-timeout-ms auto` still use the original timings. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for all concurrent jobs and workers.
+By default, each shard validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. For a mutation running the entire shared selection, the shard applies `--timeout-factor` and `--timeout-ms` to the slower of the shared original and its own successful instrumented pass. This gives busy shards a fixed deadline that reflects local load. Subsets and `--example-timeout-ms auto` still use the original timings. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for all concurrent jobs and workers.
 
 ### Run a fresh original pass in parallel
 
 Give preparation `--baseline-workers 8` to use up to eight isolated Ruby processes when a verified CI export is unavailable. This works for RSpec and Minitest. The default is one. This option belongs on `--prepare-baseline` only. It is independent of `--concurrency`, so mutation shards can still use one worker each.
 
-The runner discovers the selected tests without running their bodies. It balances rerun files by eligible example count. Each worker loads the same setup files and runs only its assigned IDs. A failed worker stops preparation. Inconsistent startup counters, plugins, a fixed database without a verified slot, or fewer than two eligible files keep the serial path. The consuming shards still run their own disabled-switch checks. Use this with independent tests, equivalent fixtures and suite hooks that are safe to run in each process.
+The runner discovers the selected tests without running their bodies. It balances rerun files by eligible example count. Each worker loads the same setup files and runs only its assigned IDs. A failed worker stops preparation. Inconsistent startup counters, plugins, a fixed database without a verified slot, or fewer than two eligible files keep the serial path. By default, consuming shards run their own disabled-switch checks. Use this with independent tests, equivalent fixtures and suite hooks that are safe to run in each process.
 
 For [parallel_tests](https://github.com/grosser/parallel_tests), name each CI worker in the SimpleCov example above with `name = "spec-#{ENV.fetch("TEST_ENV_NUMBER").then { it.empty? ? 1 : it }}"`. Set SimpleCov's `parallel_tests false` to keep each process's own resultset and let the separate collection step merge them. Run the existing `parallel_rspec` job as usual.
 
@@ -133,6 +133,26 @@ If the test primary in `config/database.yml` uses `shop_test<%= ENV["TEST_ENV_NU
 If the named connection `catalog` points to a separate PostgreSQL test fixture shared across workers, add `--shared-read-only catalog`. The usual read-only safeguards still apply. Preparation falls back to one worker if writable databases overlap or the configuration cannot establish isolation. A failed read-only check or a connection that differs from the verified configuration at runtime aborts preparation.
 
 For `--first-is-1`, use `TEST_ENV_NUMBER={shard}` and a database template such as `shop_test_{shard}` with numbered slots starting at 1. Keep the same templates on the consumers. Each numbered resource limits preparation to the shard count. Keep queues and caches isolated as described below. When using `RMT_DATABASE_URL` and named connections, provision the preparation slot's worker databases for IDs 0 through the chosen limit. The usual `{worker}` substitution and read-only guards still apply.
+
+### Share the disabled switch check
+
+For numbered shards, add `--share-instrumentation` to preparation and every consumer. Preparation checks the disabled switches for the entire mutation plan once. Each shard regenerates that plan locally, verifies its fingerprint and runs only its assigned mutations. Trust the producer and artifact as you would the original baseline. The fingerprint verifies compatibility. It cannot identify the producer.
+
+Use this only when the full configured suite runs and test outcomes and coverage are independent of worker IDs, resource values and execution order. Give each worker equivalent fixtures and isolated resources. For a suite without external resources, run preparation first, then distribute the file to both jobs in the same attempt.
+
+```sh
+run_shared() {
+  bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+    --coverage-file coverage/coverage.json --share-instrumentation "$@"
+}
+run_shared --shard 1/2 --baseline-workers 2 --prepare-baseline reports/shared.json
+run_shared --shard 1/2 --baseline-file reports/shared.json --output reports/shard-1
+run_shared --shard 2/2 --baseline-file reports/shared.json --output reports/shard-2
+```
+
+`--baseline-workers` limits each preparation pass. Look for `instrumentation=verified` during preparation and `instrumentation=shared` on consumers. A narrowed selection, PR filtering, plugins, extra Ruby arguments, checkers, build commands or unverified database isolation prevent sharing. A syntax or startup mismatch during preparation or a different switch plan on a shard also leaves the disabled check local. Look for `instrumentation=local` and its reason. Failed tests and invalid artifacts still stop the run.
+
+Full-suite deadlines use the slower of the original and disabled passes, summing worker times for parallel passes. Shared timings cannot account for contention on a busy shard. Omit `--share-instrumentation` to measure the disabled pass locally if full-suite mutations time out under load.
 
 ### Isolate resources on one machine
 

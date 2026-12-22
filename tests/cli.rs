@@ -4878,6 +4878,58 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
 }
 
 #[test]
+fn shared_switches_check_database_slots_beyond_preparation_workers() -> Result<()> {
+    let dir = project(
+        "def amounts(n)\n  [\n    n + 1,\n    n + 2,\n  ]\nend\n",
+        "spec/amounts_spec.rb",
+        "require 'age'\nRSpec.describe('amounts') { it { expect(amounts(2)).to eq([3,4]) } }",
+    )?;
+    let root = dir.path();
+    fs::create_dir(root.join("config"))?;
+    fs::write(
+        root.join("config/database.yml"),
+        r#"test:
+  adapter: sqlite3
+  database: shop_test<%= ENV['TEST_ENV_NUMBER'] == '3' ? '' : ENV['TEST_ENV_NUMBER'] %>.sqlite3
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let output = cli(root)?
+        .env_remove("DATABASE_URL")
+        .env("TEST_ENV_NUMBER", "")
+        .env("RMT_RUN_ID", "123")
+        .env("RMT_RUN_ATTEMPT", "1")
+        .args([
+            "run",
+            "--rails",
+            "--share-instrumentation",
+            "--shard",
+            "1/3",
+            "--prepare-baseline",
+            "reports/original.json",
+            "--baseline-workers",
+            "2",
+            "--baseline-resource",
+            "TEST_ENV_NUMBER={parallel_tests}",
+            "--coverage-file",
+            "coverage/coverage.json",
+            "--reporters",
+            "progress-compact,json",
+        ])
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{log}");
+    assert!(
+        log.contains("instrumentation=local reason=database-overlap"),
+        "{log}"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(root.join("reports/original.json"))?)?;
+    assert!(saved["original"]["instrumented"].is_null());
+    Ok(())
+}
+
+#[test]
 fn shared_switches_reject_broken_or_changed_inputs() -> Result<()> {
     use sha2::{Digest, Sha256};
     let source = "def amounts(n)\n  [\n    n + 1,\n    n + 2,\n  ]\nend\n";
@@ -5076,6 +5128,21 @@ end
         assert_eq!(actual, consume(false)?);
         assert_eq!(fs::read_to_string(passes.path())?.lines().count(), 2);
     }
+    fs::write(passes.path(), "")?;
+    let cost = invoke(
+        &[
+            "--shard",
+            "1/2",
+            "--shard-strategy",
+            "cost",
+            "--baseline-file",
+            baseline,
+            "--dry-run-only",
+        ],
+        true,
+    )?;
+    assert!(String::from_utf8_lossy(&cost.stderr).contains("instrumentation=shared"));
+    assert_eq!(fs::read_to_string(passes.path())?, "");
     Ok(())
 }
 

@@ -817,7 +817,7 @@ async fn baseline(
                         Some(&tests),
                     )
                     .await?;
-                plan.measure(response, branch_dir.path(), start.elapsed())?
+                plan.measure(response, branch_dir.path(), start.elapsed(), false)?
             };
             let mut outside = BTreeSet::new();
             for entry in std::fs::read_dir(branch_dir.path())? {
@@ -1808,6 +1808,52 @@ mod tests {
                 index: line - 1,
             })
             .collect())
+    }
+
+    #[test]
+    fn shared_switches_count_boot_once_and_keep_disjoint_worker_evidence() -> Result<()> {
+        use crate::baseline::instrumented::{Observation, combine};
+        let project = Project {
+            sites: fee_sites()?,
+            files: vec![],
+            tests: vec![],
+            runtime: String::new(),
+            ruby_build: String::new(),
+            merge_base: None,
+        };
+        let plan = Plan {
+            locations: vec![("fee.rb".into(), 2, 3)],
+            ..Plan::default()
+        };
+        let pass = |id: &str, boot: u64| -> Result<Observation> {
+            let test = serde_json::from_value(json!({
+                "id":id,"name":id,"file":"spec.rb","line":1,"status":"passed"
+            }))?;
+            Ok(Observation {
+                tests: vec![test],
+                elapsed: Duration::from_millis(20),
+                startup: serde_json::from_value(json!({
+                    "lines":{"fee.rb":[2]},
+                    "branches":{"fee.rb":[{"line":2,"column":3,"hits":boot}]}
+                }))?,
+                hits: vec![Some(boot + 1)],
+                probes: HashMap::from([(0, BTreeMap::from([(id.to_owned(), 1)]))]),
+                context_groups: HashMap::from([(id.to_owned(), format!("group-{id}"))]),
+            })
+        };
+        let merge = |boot| {
+            let passes = vec![pass("a", 2)?, pass("b", boot)?];
+            let tests = passes.iter().flat_map(|p| p.tests.clone()).collect();
+            combine(&plan, &project, tests, passes)
+        };
+        let measured = merge(2)?;
+        assert_eq!(measured.hits, [Some(4)]);
+        assert!(measured.startup.entered("fee.rb", 2, 3));
+        assert_eq!(measured.probes[&0].len(), 2);
+        assert_eq!(measured.context_groups["b"], "group-b");
+        assert_eq!(measured.elapsed, Duration::from_millis(40));
+        assert!(merge(1).is_err());
+        Ok(())
     }
 
     #[test]

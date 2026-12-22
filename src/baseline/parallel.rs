@@ -186,7 +186,7 @@ pub async fn instrumented(
         worker,
         request,
         Some(plan.clone()),
-        move |_, result, dir, elapsed| probe.measure(result, dir, elapsed),
+        move |_, result, dir, elapsed| probe.measure(result, dir, elapsed, true),
     )
     .await?
     else {

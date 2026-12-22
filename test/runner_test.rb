@@ -171,6 +171,10 @@ def verify_minitest_exclusions(path, invoke)
     end
   RUBY_CASE
   fast, slow, other = %w[fast slow unselected].map { "minitest:ParallelTest#test_#{it}" }
+  discovery = invoke.call(dry_run: true, baseline_discovery: true, locations: %w[test/age_test.rb:8 test/age_test.rb:9],
+                          exclude_test: [fast],)
+  raise discovery.inspect unless outcome(discovery).sort == [[fast, "excluded"], [slow, "skipped"]]
+
   mixed = invoke.call(tests: [fast, slow], exclude_test: [slow, other])
   raise mixed.inspect unless outcome(mixed).sort == [[fast, "passed"], [slow, "excluded"]]
 

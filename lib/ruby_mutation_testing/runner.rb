@@ -366,7 +366,7 @@ module RubyMutationTesting
       case @request["runner"]
       when "minitest"
         require_relative "minitest_adapter"
-        MinitestAdapter.new(self).run(files, tests, @request["bail"], locations, @request.fetch("exclude_test", []))
+        MinitestAdapter.new(self).run(files, tests, locations, @request)
       when "rspec"
         run_rspec(files, tests, locations)
         finish(**RSpecAdapter.baseline_metadata(@request))

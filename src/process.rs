@@ -117,6 +117,8 @@ pub struct ExampleProgress {
     pub sequence: usize,
     pub example: Option<String>,
     pub started_ms: Option<u64>,
+    #[serde(default)]
+    pub bailed: bool,
     pub id: Option<String>,
     pub completed: usize,
     pub duration_ms: u64,

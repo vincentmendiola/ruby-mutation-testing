@@ -104,7 +104,7 @@ impl Active {
             label
         } else if snapshot.sequence == 0 {
             "startup".into()
-        } else if snapshot.sequence >= *total {
+        } else if snapshot.bailed || snapshot.sequence >= *total {
             "teardown".into()
         } else {
             "between".into()

@@ -200,7 +200,8 @@ module RubyMutationTesting
 
   # Keep one complete snapshot even if the supervisor kills the process mid-test.
   class ExampleProgress
-    def initialize(output)
+    def initialize(output, bail)
+      @bail = bail
       @file = File.new("#{output}.active", "w", 0o600)
       @sequence = @completed = @duration_ms = 0
     end
@@ -215,13 +216,14 @@ module RubyMutationTesting
         @completed += 1
         @duration_ms += duration_ms
       end
-      write(nil)
+      write(nil, bailed: @bail && test[:status] == "failed")
     end
 
     private
 
-    def write(id, example = nil)
+    def write(id, example = nil, bailed: false)
       snapshot = { sequence: @sequence, id:, completed: @completed, duration_ms: @duration_ms }
+      snapshot[:bailed] = true if bailed
       if example
         snapshot[:example] = example
         snapshot[:started_ms] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
@@ -283,7 +285,7 @@ module RubyMutationTesting
     def execute
       return if plugin_rejected?
 
-      @attempt = ExampleProgress.new(@output) if @request["active"]
+      @attempt = ExampleProgress.new(@output, @request["bail"]) if @request["active"]
       files = @request.fetch("files")
       raise "No test files" if files.empty?
 

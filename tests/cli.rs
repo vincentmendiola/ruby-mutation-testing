@@ -2388,6 +2388,38 @@ end
 }
 
 #[test]
+fn compact_progress_recognizes_fail_fast_teardown() -> Result<()> {
+    let dir = project(
+        "def adult? = true\n",
+        "spec/age_spec.rb",
+        r#"require "age"
+RSpec.describe "age", order: :defined do
+  it("first") { expect(adult?).to be(true) }
+  it("second") { adult? }
+  after(:context) { sleep 1.3 if ENV["RMT_ACTIVE"] }
+end
+"#,
+    )?;
+    let output = run(
+        dir.path(),
+        &[
+            "run",
+            "--coverage",
+            "off",
+            "--exclude",
+            "MethodBody",
+            "--reporters",
+            "progress-compact",
+            "--progress-interval",
+            "1",
+        ],
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    ensure!(log.contains("examples=1/2 example=teardown"), "{log}");
+    Ok(())
+}
+
+#[test]
 fn compact_progress_drops_failed_workers_while_siblings_finish() -> Result<()> {
     let dir = project(
         "LIMIT = 18\ndef adult?(enabled, age)\n  age >= LIMIT\nend\n",

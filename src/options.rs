@@ -503,7 +503,7 @@ impl Options {
     pub fn log(&self, level: Level, message: &str) -> Result<()> {
         use std::io::Write;
         if self.log_level >= level && !self.quiet && (level != Level::Warn || !self.no_warnings) {
-            eprintln!("{message}")
+            crate::stderr_line(message.to_owned())?;
         }
         if let Some(path) = &self.log_file
             && self.file_log_level >= level

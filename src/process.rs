@@ -347,12 +347,12 @@ impl Worker {
                 .next()
                 .filter(|id| total.is_none() && safe.is_match(id))
                 .map_or_else(String::new, |id| format!(" last={id}"));
-            eprintln!(
+            crate::stderr_line(format!(
                 "{label} {status} elapsed={:.1}s selected={count} completed={completed}{last}",
                 start.elapsed().as_secs_f64()
-            );
+            ))
         };
-        show("started", None);
+        show("started", None)?;
         let run = self.run(request, coverage, limit);
         tokio::pin!(run);
         loop {
@@ -360,15 +360,15 @@ impl Worker {
                 result = &mut run => {
                     let response = result?;
                     if response.timeout {
-                        show("timed out", None);
+                        show("timed out", None)?;
                     } else if response.error.is_some() {
-                        show("failed", None);
+                        show("failed", None)?;
                     } else {
-                        show("finished", Some(response.tests.len()));
+                        show("finished", Some(response.tests.len()))?;
                     }
                     return Ok(response);
                 }
-                _ = sleep(Duration::from_secs(10)) => show("running", None),
+                _ = sleep(Duration::from_secs(10)) => show("running", None)?,
             }
         }
     }

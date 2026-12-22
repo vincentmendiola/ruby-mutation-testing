@@ -3529,3 +3529,101 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
     shard("rspec", "lib/extra.rb", "reports/spec")?;
     rejects(root, &combine, "same Git commit")
 }
+
+#[test]
+fn ci_shards_share_only_the_original_counterless_baseline() -> Result<()> {
+    let dir = project(
+        "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\n",
+        "spec/price_spec.rb",
+        r#"require "age"
+RSpec.configure do |config|
+  config.before(:suite) do
+    if ENV["RMT_WORKER"] == "0"
+      original = File.binread("lib/age.rb") == File.binread(ENV.fetch("ORIGINAL_SOURCE"))
+      File.open(ENV.fetch("PASSES"), "a") { |f| f.puts(original ? "original" : "instrumented") }
+    end
+  end
+end
+RSpec.describe "prices" do
+  it("adds fees") { expect(prices(3)).to eq([4, 5, 6, 7]) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    let baseline = "reports/base.json";
+    let invoke = |args: &[&str], attempt: &str, region: &str, expected: i32| -> Result<()> {
+        let output = cli(root)?
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", attempt)
+            .env("REGION", region)
+            .env("PASSES", passes.path())
+            .env("ORIGINAL_SOURCE", root.join(SOURCE))
+            .args([
+                "run",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--exclude",
+                "MethodBody,ArrayDeclaration",
+                "--reporters",
+                "json",
+                "--concurrency",
+                "1",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.code() == Some(expected),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    invoke(&["--prepare-baseline", baseline], "1", "east", 0)?;
+    assert_eq!(fs::read_to_string(passes.path())?, "original\n");
+    let shard = |number, output| {
+        [
+            "--baseline-file",
+            baseline,
+            "--shard",
+            number,
+            "--output",
+            output,
+        ]
+    };
+    for (number, output) in [("1/2", "reports/one"), ("2/2", "reports/two")] {
+        invoke(&shard(number, output), "1", "east", 0)?;
+        let report: Value =
+            serde_json::from_slice(&fs::read(root.join(output).join("mutation.json"))?)?;
+        let edits = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .context("Missing shard mutations")?;
+        assert!(
+            !edits.is_empty() && edits.iter().all(|edit| edit["status"] == "Killed"),
+            "{edits:?}"
+        );
+    }
+    run(
+        root,
+        &[
+            "merge",
+            "reports/one/mutation.json",
+            "reports/two/mutation.json",
+        ],
+    )?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "original\ninstrumented\ninstrumented\n"
+    );
+    let retry = shard("1/2", "reports/retry");
+    invoke(&retry, "1", "west", 0)?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "original\ninstrumented\ninstrumented\noriginal\ninstrumented\n"
+    );
+    invoke(&retry, "2", "east", 2)?;
+    fs::write(root.join(baseline), "{}")?;
+    invoke(&retry, "1", "east", 2)
+}

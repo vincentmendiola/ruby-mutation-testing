@@ -70,6 +70,23 @@ fn resources(o: &Options, slot: u32, count: Option<usize>) -> Result<Vec<(String
 // topology. Validate all consumer slots with the actual consumer environment.
 pub async fn consumer_slots(o: &Options, worker: &mut Worker) -> Result<Option<Value>> {
     let count = o.baseline_shards.context("Missing numbered shards")? as usize;
+    // A {worker} suffix alone repeats on every shard. Named writable
+    // connections also need a validated shard-specific database.
+    for name in o
+        .database_urls
+        .keys()
+        .filter(|name| !o.shared_read_only.contains(name))
+    {
+        let key = if name == "primary" {
+            "RMT_DATABASE_URL=".to_owned()
+        } else {
+            format!("RMT_{}_DATABASE_URL=", name.to_ascii_uppercase())
+        };
+        if !o.baseline_resource.iter().any(|r| r.starts_with(&key)) {
+            log(o, "instrumentation=local reason=unverified-database-slot")?;
+            return Ok(None);
+        }
+    }
     if !o.rails_slots() {
         return Ok(Some(Value::Null));
     }

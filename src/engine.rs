@@ -840,6 +840,18 @@ async fn baseline(
                 .collect::<BTreeMap<_, _>>()
         };
         let observed = outcomes(probe);
+        if sharing {
+            let identities: HashMap<_, _> = tests
+                .iter()
+                .map(|t| (&t.id, (&t.file, t.line, &t.name)))
+                .collect();
+            ensure!(
+                probe
+                    .iter()
+                    .all(|t| identities.get(&t.id) == Some(&(&t.file, t.line, &t.name))),
+                "Instrumented baseline changed test identities"
+            );
+        }
         ensure!(
             outcomes(&tests) == observed
                 && (!(reused || sharing)

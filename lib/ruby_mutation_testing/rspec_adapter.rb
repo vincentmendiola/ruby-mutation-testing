@@ -26,8 +26,9 @@ module RubyMutationTesting
       end
     end
 
-    def initialize(runner)
+    def initialize(runner, track_hooks: false)
       @runner = runner
+      @singleton_groups = {} if track_hooks
       RSpec.configuration.singleton_class.prepend(SuiteExit)
       @root = "#{Dir.pwd}/"
     end
@@ -37,6 +38,7 @@ module RubyMutationTesting
     def filter(ids, tags, only)
       return if !only && (ids + tags).empty?
 
+      @load_files = !only.nil?
       @excluded = {}
       tags = tags.map(&:to_sym)
       reject_examples do |example|
@@ -54,13 +56,40 @@ module RubyMutationTesting
       end
     end
 
+    # Dropping a group's last example also drops its context hooks. Keep the
+    # innermost such group for each example, or every group on an unknown API.
+    def context_groups
+      groups = {}
+      RSpec.world.example_groups.flat_map(&:descendants).each do |group|
+        next unless context_hooks?(group)
+
+        group.descendant_filtered_examples.each do |example|
+          groups["rspec:#{example.id.delete_prefix("./")}"] = group.id
+        end
+      end
+      groups.merge!(@singleton_groups)
+    end
+
+    def context_hooks?(group)
+      hooks = group.hooks
+      !hooks.respond_to?(:all_hooks_for, true) ||
+        %i[before after].any? { hooks.send(:all_hooks_for, it, :context).any? }
+    end
+
+    def spec_paths(files, tests)
+      return files if tests.empty?
+
+      ids = tests.map { |id| id.delete_prefix("rspec:") }
+      @load_files ? files + ids : ids
+    end
+
     def run(files, tests, bail, locations)
       reporter = RSpec.configuration.reporter.extend(SuiteFailure)
       reporter.register_listener(self, :start, :example_started, :example_finished)
       unless locations.empty?
         RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
       end
-      paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
+      paths = spec_paths(files, tests)
       code = run_specs(reporter, [bail ? "--fail-fast" : "--no-fail-fast", *paths])
       record_exclusions
       raise_suite_failure(reporter.suite_failure)
@@ -109,8 +138,15 @@ module RubyMutationTesting
     end
 
     def example_started(notification)
-      @runner.progress { "rspec:#{notification.example.id.delete_prefix("./")}" }
-      @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }
+      example = notification.example
+      # RSpec installs metadata-filtered context hooks on the example instance.
+      instance = example.example_group_instance if @singleton_groups
+      if instance && context_hooks?(instance.singleton_class)
+        id = "rspec:#{example.id.delete_prefix("./")}"
+        @singleton_groups[id] = id
+      end
+      @runner.progress { "rspec:#{example.id.delete_prefix("./")}" }
+      @runner.start_example { "rspec:#{example.id.delete_prefix("./")}" }
     end
 
     def example_finished(notification)

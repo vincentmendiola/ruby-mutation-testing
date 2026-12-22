@@ -17,6 +17,12 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Debug)]
+pub struct TestScope {
+    pub files: Vec<String>,
+    pub digest: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Site {
     pub path: Arc<str>,
@@ -27,6 +33,8 @@ pub struct Site {
     pub record: Value,
     // Private runner details must never enter the serialized mutant record.
     pub diagnostic: Option<String>,
+    pub line_candidates: Option<Arc<Value>>,
+    pub file_scope: Option<Arc<TestScope>>,
     pub index: usize,
 }
 
@@ -434,6 +442,8 @@ pub fn discover(o: &mut Options) -> Result<Project> {
                 edit,
                 record,
                 diagnostic: None,
+                line_candidates: None,
+                file_scope: None,
                 index: sites.len(),
             };
             if let Some(reason) = site.edit.ignored.clone() {

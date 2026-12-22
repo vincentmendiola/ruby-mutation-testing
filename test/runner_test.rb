@@ -7,6 +7,12 @@ require "tmpdir"
 
 require_relative "../lib/ruby_mutation_testing/runner"
 
+# The launcher's test double must not intercept the probe's PID check.
+RubyMutationTesting.const_set(:Process, Object.new)
+raise "Probe lost its runner" unless RubyMutationTesting.record_probe?(0)
+
+RubyMutationTesting.send(:remove_const, :Process)
+
 # Pause one start callback at the thread snapshot and start a second example.
 tracker = RubyMutationTesting::ProbeTracker.new
 paused = Queue.new

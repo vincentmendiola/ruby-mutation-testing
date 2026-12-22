@@ -4,11 +4,11 @@ require "json"
 
 # Runs test requests and records coverage for the mutation engine.
 module RubyMutationTesting
-  RUNNER_PID = Process.pid
+  RUNNER_PID = ::Process.pid
 
   # Forked children inherit the active test's counters but cannot update them.
   def self.record_probe?(id)
-    return false unless Process.pid == RUNNER_PID
+    return false unless ::Process.pid == RUNNER_PID
 
     hits = Fiber[:rmt_probe_hits]
     if hits
@@ -200,18 +200,18 @@ module RubyMutationTesting
     end
 
     def child_pids
-      File.read("/proc/self/task/#{Process.pid}/children").split.map { Integer(it) }
+      File.read("/proc/self/task/#{::Process.pid}/children").split.map { Integer(it) }
     end
 
     # Linux reparents each orphan to this worker. Repeat after each generation
     # until wait confirms no children remain, even if a /proc snapshot raced exit.
     def reap_descendants
       loop do
-        next if Process.wait(-1, Process::WNOHANG)
+        next if ::Process.wait(-1, ::Process::WNOHANG)
 
         child_pids.each do |pid|
-          Process.kill("KILL", pid)
-          Process.wait(pid)
+          ::Process.kill("KILL", pid)
+          ::Process.wait(pid)
         rescue Errno::ESRCH, Errno::ECHILD
           next
         end
@@ -232,7 +232,7 @@ module RubyMutationTesting
         write(error: e.full_message)
         exit 1
       end
-      _, status = Process.wait2(pid)
+      _, status = ::Process.wait2(pid)
       reap_descendants
       if !File.file?(output) || (!status.success? && !JSON.parse(File.read(output))["error"])
         File.write(output, JSON.generate(tests: [], error: "Worker child failed: #{status}"))
@@ -269,7 +269,7 @@ module RubyMutationTesting
       snapshot[:bailed] = true if bailed
       if example
         snapshot[:example] = example
-        snapshot[:started_ms] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+        snapshot[:started_ms] = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :millisecond)
       end
       @file.pwrite("#{JSON.generate(snapshot)}\n", 0)
     end
@@ -394,6 +394,7 @@ module RubyMutationTesting
     def write(**extra)
       @plugins&.close
       extra[:probes] = @probes.counts if @probes
+      extra[:context_groups] = @context_groups if @context_groups
       File.write("#{@output}.tmp", JSON.generate(tests: @results, **extra))
       File.rename("#{@output}.tmp", @output)
       @written = true
@@ -404,10 +405,11 @@ module RubyMutationTesting
     def run_rspec(files, tests, locations)
       require_relative "rspec_adapter"
       RSpec.configuration.dry_run = true if @request["dry_run"]
-      adapter = RSpecAdapter.new(self)
+      adapter = RSpecAdapter.new(self, track_hooks: @request["track_probes"])
       only = tests.to_set if @request["full_suite"]
       adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)
-      adapter.run(files, only ? [] : tests, @request["bail"], locations)
+      adapter.run(files, tests, @request["bail"], locations)
+      @context_groups = adapter.context_groups if @probes
     end
 
     def plugin_rejected?

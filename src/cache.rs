@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 #[derive(Serialize, Deserialize, Default)]
 struct Snapshot {
     version: u32,
@@ -28,10 +28,14 @@ struct Snapshot {
 struct Entry {
     path: String,
     offset: usize,
-    // A full-suite confirmation has no measured coveredBy. Keep its original
+    // A confirmation can broaden or remove coveredBy. Keep its original
     // candidate list for cache validation only.
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback_candidates: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_candidates: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_digest: Option<String>,
     record: Value,
 }
 struct State {
@@ -248,7 +252,7 @@ impl State {
                     .context("bad mutation offset")?,
                 &site.edit.operator,
                 &site.edit.replacement,
-                site.edit.static_site
+                site.edit.static_site,
             ))?)
         ))
     }
@@ -351,6 +355,8 @@ impl Cache {
         };
         let record = &old.record;
         if old.path != site.path.as_ref()
+            || old.line_candidates.as_ref() != site.line_candidates.as_deref()
+            || old.scope_digest.as_ref() != site.file_scope.as_ref().map(|scope| &scope.digest)
             || record["static"] != site.record["static"]
             || old
                 .fallback_candidates
@@ -373,7 +379,11 @@ impl Cache {
             }
         }
         if old.fallback_candidates.is_some() {
-            site.record.as_object_mut().unwrap().remove("coveredBy");
+            if let Some(ids) = record.get("coveredBy") {
+                site.record["coveredBy"] = ids.clone();
+            } else {
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+            }
         }
         site.record["reused"] = json!(true);
         Ok(true)
@@ -392,10 +402,12 @@ impl Cache {
                     .get(site.path.as_ref())
                     .copied()
                     .unwrap_or_default(),
+                line_candidates: plan.line_candidates.as_deref().cloned(),
+                scope_digest: plan.file_scope.as_ref().map(|scope| scope.digest.clone()),
                 fallback_candidates: plan
                     .record
                     .get("coveredBy")
-                    .filter(|_| site.record.get("coveredBy").is_none())
+                    .filter(|ids| Some(*ids) != site.record.get("coveredBy"))
                     .cloned(),
                 record: site.record.clone(),
             });
@@ -496,6 +508,8 @@ mod tests {
             line,
             end_line: line,
             diagnostic: None,
+            line_candidates: None,
+            file_scope: None,
             index,
             record: json!({"id":format!("{index}-{line}"),"status":"Pending","coveredBy":["a"],"line":line}),
         })
@@ -521,6 +535,39 @@ mod tests {
         cache.finish(&json!({}))?;
         drop(cache);
         assert!(Cache::open(&o, &p)?.reuse(&mut site(&p, 0)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_line_selection_survives_reuse() -> Result<()> {
+        let (_dir, mut o, p) = fixture()?;
+        o.mutate = vec!["age.rb:1-1".into()];
+        let mut cache = Cache::open(&o, &p)?;
+        let mut plan = site(&p, 0)?;
+        plan.line_candidates = Some(json!(["a", "b"]).into());
+        let mut result = plan.clone();
+        result.status("Killed", "failed");
+        result.record["coveredBy"] = json!(["a", "b"]);
+        result.record["killedBy"] = json!(["b"]);
+        cache.record(&result, &plan)?;
+        let mut changed = plan.clone();
+        changed.line_candidates = Some(json!(["a", "b", "c"]).into());
+        assert!(!cache.reuse(&mut changed)?);
+        assert!(cache.reuse(&mut plan)?);
+        assert_eq!(plan.record["coveredBy"], result.record["coveredBy"]);
+
+        // A new selection replaces the same mutant, even in a later scoped report.
+        let mut updated = changed.clone();
+        updated.status("Survived", "");
+        cache.record(&updated, &changed)?;
+        drop(cache);
+        let mut cache = Cache::open(&o, &p)?;
+        assert!(cache.reuse(&mut changed)?);
+        cache.finish(&json!({"files": {}}))?;
+        let view: Value = serde_json::from_slice(&fs::read(o.output.join("project.json"))?)?;
+        let mutants = view["files"][&p.files[0]]["mutants"].as_array().unwrap();
+        assert_eq!(mutants.len(), 1);
+        assert_eq!(mutants[0]["status"], "Survived");
         Ok(())
     }
 

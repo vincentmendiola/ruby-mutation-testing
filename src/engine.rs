@@ -64,6 +64,11 @@ fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
     Ok(vec!["*".into()])
 }
 
+fn rspec_path(id: &str) -> Option<&str> {
+    let (path, scope) = id.strip_prefix("rspec:")?.rsplit_once('[')?;
+    scope.ends_with(']').then_some(path)
+}
+
 async fn narrow(
     project: &Project,
     coverage: &Coverage,
@@ -138,14 +143,17 @@ async fn narrow(
         && let Ok(examples) = original(response, true)
         && let Ok(ids) = coverage.matching(&locations, &examples)
         && !ids.is_empty()
-        && ids.iter().all(|id| {
-            id.strip_prefix("rspec:")
-                .and_then(|id| id.rsplit_once('['))
-                .is_some_and(|(path, scope)| known.contains(path) && scope.ends_with(']'))
-        })
+        && let Some(consumers) = ids
+            .iter()
+            .map(|id| rspec_path(id))
+            .collect::<Option<BTreeSet<_>>>()
+        && consumers.iter().all(|path| known.contains(path))
     {
         request["tests"] = json!(ids);
-        return Ok((project.tests.clone(), "original (discovered examples)"));
+        return Ok((
+            consumers.into_iter().map(str::to_owned).collect(),
+            "original (discovered examples)",
+        ));
     }
     Ok((
         project.tests.clone(),
@@ -352,6 +360,7 @@ async fn baseline(
         .map(|t| &t.id)
         .collect();
     let mut fallbacks = HashSet::new();
+    let mut unscoped = false;
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
@@ -393,6 +402,15 @@ async fn baseline(
                     let mut matched = c.matching(&contexts, &tests)?;
                     matched.retain(|id| !inactive.contains(id));
                     matched.sort();
+                    // Only instrument shared lines where control flow can skip the edit.
+                    if per_test
+                        && matched.len() > 1
+                        && site.edit.inline_branch
+                        && site.path.ends_with(".rb")
+                        && !o.in_place
+                    {
+                        needs_probe.insert(site.index);
+                    }
                     ids = Some(matched);
                 }
             }
@@ -459,7 +477,7 @@ async fn baseline(
         let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
-        // Count switches without reliable line evidence only in the disabled
+        // Count switches with missing or broad line evidence only in the disabled
         // baseline. Keep the actual preloader source free of tracing calls.
         let disabled = if placed.iter().any(|id| needs_probe.contains(id)) {
             request["track_probes"] = json!(per_test);
@@ -511,6 +529,7 @@ async fn baseline(
             "Instrumented baseline timed out"
         );
         let probes = std::mem::take(&mut response.probes);
+        let context_groups = std::mem::take(&mut response.context_groups);
         let probe =
             original(response, false).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
@@ -554,7 +573,31 @@ async fn baseline(
                     site.record["coverageReason"] =
                         json!("Expression reached outside the runner process");
                 }
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+                unscoped = true;
                 switch_ids.remove(&i);
+                needs_probe.remove(&i);
+                continue;
+            }
+            // A known conflicting visit invalidates line evidence even when
+            // a hook or another thread prevents a complete attribution.
+            if let Some(ids) = site.record["coveredBy"].as_array()
+                && let Some(counts) = probes.get(&i)
+                && counts.keys().any(|id| {
+                    !inactive.contains(id)
+                        && ids
+                            .binary_search_by_key(&Some(id.as_str()), Value::as_str)
+                            .is_err()
+                })
+            {
+                site.record["coverageReason"] =
+                    json!("Expression reached by a test missing from line coverage");
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+                unscoped = true;
+                if narrowed {
+                    // The disabled switches never ran in the added tests.
+                    switch_ids.remove(&i);
+                }
                 needs_probe.remove(&i);
                 continue;
             }
@@ -570,7 +613,30 @@ async fn baseline(
                 {
                     let eligible: Vec<_> =
                         counts.keys().filter(|id| !inactive.contains(*id)).collect();
-                    if eligible.is_empty() {
+                    if let Some(ids) = site.record["coveredBy"].as_array() {
+                        // --no-bail also collects failures in later tests
+                        // that only observe side effects of the expression.
+                        if o.no_bail || eligible.is_empty() || eligible.len() == ids.len() {
+                            continue;
+                        }
+                        if !context_groups.is_empty() {
+                            let kept: HashSet<_> = eligible
+                                .iter()
+                                .filter_map(|id| context_groups.get(*id))
+                                .collect();
+                            if ids
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter_map(|id| context_groups.get(id))
+                                .any(|g| !kept.contains(g))
+                            {
+                                site.record["coverageReason"] =
+                                    json!("Preserved RSpec context hooks");
+                                continue;
+                            }
+                        }
+                        site.line_candidates = Some(site.record["coveredBy"].take().into());
+                    } else if eligible.is_empty() {
                         site.status("NoCoverage", "Only skipped tests reached this expression");
                     }
                     site.record["coveredBy"] = json!(eligible);
@@ -590,6 +656,10 @@ async fn baseline(
     }
     for &i in &needs_probe {
         let site = &mut project.sites[i];
+        // A missing switch leaves the original line selection intact.
+        if site.record.get("coveredBy").is_some() {
+            continue;
+        }
         ensure!(
             !o.in_place && !switch_ids.contains(&i),
             "Cannot verify expression coverage for {}:{} without a branch probe. Use a temporary copy and check instrumentation, or explicitly choose --coverage off.",
@@ -607,13 +677,38 @@ async fn baseline(
             switch_ids.remove(&index);
         }
     }
-    // Boot-time values may affect tests outside the imported selection.
+    // Minitest requires files before filtering names. RSpec also needs setup-only
+    // files when the original candidates span the entire verified selection.
+    // Preserve that scope before any unrelated site widens the baseline.
+    {
+        let minitest = o.runner.as_deref() == Some("minitest");
+        let count = tests.iter().filter(|t| t.status == "passed").count();
+        let scope = Arc::new(crate::project::TestScope {
+            digest: crate::shard::digest(&files)?,
+            files: files.clone(),
+        });
+        for site in project.sites.iter_mut().filter(|s| s.pending()) {
+            let ids = site
+                .line_candidates
+                .as_deref()
+                .unwrap_or(&site.record["coveredBy"]);
+            if !site.edit.static_site
+                && ids
+                    .as_array()
+                    .is_some_and(|ids| minitest || ids.len() == count)
+            {
+                site.file_scope = Some(scope.clone());
+            }
+        }
+    }
+    // Boot-time values or conflicting probes may affect tests outside the imported selection.
     // Verify the full suite on the original sources.
     if narrowed
-        && project
-            .sites
-            .iter()
-            .any(|s| s.pending() && s.edit.static_site)
+        && (unscoped
+            || project
+                .sites
+                .iter()
+                .any(|s| s.pending() && s.edit.static_site))
     {
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;
@@ -622,7 +717,11 @@ async fn baseline(
         let start = Instant::now();
         tests = original(
             full.baseline(
-                "original full suite rerun (startup mutation)",
+                if unscoped {
+                    "original full suite rerun (unscoped expression)"
+                } else {
+                    "original full suite rerun (startup mutation)"
+                },
                 "rerun",
                 json!({"files":files,"bail":false}),
                 None,
@@ -810,15 +909,29 @@ async fn execute(
             site.record.get("coveredBy").unwrap_or(&all_tests)
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
-        let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
-        // A file with only skipped examples can still register suite hooks.
-        if o.runner.as_deref() == Some("rspec")
-            && eligible_count < base.tests.len()
-            && tests
-                .as_array()
-                .is_some_and(|ids| ids.len() == eligible_count)
-        {
-            req["full_suite"] = json!(true);
+        let files = site
+            .file_scope
+            .as_ref()
+            .map_or(&base.files, |scope| &scope.files);
+        let mut req = json!({"files":files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        let candidates = site.line_candidates.as_deref();
+        // Load the same spec files as the line selection, including suite hooks,
+        // while filtering execution down to the measured example IDs.
+        if o.runner.as_deref() == Some("rspec") {
+            if site.edit.static_site
+                || site.record.get("coveredBy").is_none()
+                || site.file_scope.is_some()
+            {
+                req["full_suite"] = json!(true);
+            } else if let Some(ids) = candidates.and_then(Value::as_array) {
+                let paths = ids
+                    .iter()
+                    .map(|id| rspec_path(id.as_str()?))
+                    .collect::<Option<BTreeSet<_>>>()
+                    .context("Invalid RSpec example ID")?;
+                req["files"] = json!(paths);
+                req["full_suite"] = json!(true);
+            }
         }
         if let Some(ms) = example_timeout {
             req["example_timeout_ms"] = json!(ms);
@@ -861,10 +974,14 @@ async fn execute(
         }
         // SimpleCov can attribute before(:context) to the preceding spec. A
         // candidate kill is conclusive, but a survivor needs the full suite.
-        let confirm = base.fallbacks.contains(&site.index)
-            && tests
-                .as_array()
-                .is_some_and(|ids| ids.len() < eligible_count);
+        // A test can assert a value cached by an earlier example without
+        // reaching its expression. Confirm survivors against the original IDs.
+        let confirm = !confirming
+            && (candidates.is_some()
+                || (base.fallbacks.contains(&site.index)
+                    && tests
+                        .as_array()
+                        .is_some_and(|ids| ids.len() < eligible_count)));
         if let Some(state) = &o.compact {
             state
                 .lock()
@@ -902,7 +1019,11 @@ async fn execute(
         confirming = confirm && site.record["status"] == "Survived";
         if confirming {
             site.status("Pending", "");
-            site.record.as_object_mut().unwrap().remove("coveredBy");
+            if let Some(ids) = site.line_candidates.as_deref() {
+                site.record["coveredBy"] = ids.clone();
+            } else {
+                site.record.as_object_mut().unwrap().remove("coveredBy");
+            }
             jobs.push_front(site);
         } else {
             tx.send(site).await?;

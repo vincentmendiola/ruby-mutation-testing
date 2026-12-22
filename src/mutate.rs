@@ -25,6 +25,8 @@ pub struct Mutation {
     pub array_entry: Option<usize>,
     #[serde(skip)]
     pub default_definition_line: Option<usize>,
+    #[serde(skip)]
+    pub inline_branch: bool,
 }
 
 // (compiled start, template start, length), in bytes
@@ -465,6 +467,16 @@ impl Catalog<'_, '_> {
             static_site,
             array_entry,
             default_definition_line,
+            inline_branch: self.parents.iter().rev().any(|node| {
+                let loc = node.location();
+                matches!(
+                    node,
+                    Node::IfNode { .. }
+                        | Node::UnlessNode { .. }
+                        | Node::AndNode { .. }
+                        | Node::OrNode { .. }
+                ) && loc.start_line() == loc.end_line()
+            }),
         });
     }
 }

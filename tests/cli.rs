@@ -5218,6 +5218,16 @@ end"#,
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
+    let elapsed = &ci["original"]["elapsed"];
+    let ms =
+        elapsed["secs"].as_u64().unwrap() * 1000 + elapsed["nanos"].as_u64().unwrap() / 1_000_000;
+    let worker_ms = worker_data["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["elapsed_ms"].as_u64().unwrap())
+        .sum::<u64>();
+    assert!(ms >= worker_ms);
     assert_eq!(recorded.len(), 4);
     assert_eq!(tests.len(), recorded.len());
     for test in tests {
@@ -5317,5 +5327,18 @@ end
 "#,
     ])?;
     assert!(!root.join("coverage/retry/coverage-manifest.json").exists());
+    fs::write(root.join("spec/untracked_helper.rb"), "")?;
+    ruby(&[
+        "-rruby_mutation_testing/rspec_baseline",
+        "-e",
+        r#"
+begin
+  RubyMutationTesting::RSpecBaseline.identity
+  abort "accepted untracked source"
+rescue RuntimeError => error
+  raise unless error.message.include?("clean HEAD")
+end
+"#,
+    ])?;
     Ok(())
 }

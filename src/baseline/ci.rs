@@ -169,7 +169,6 @@ pub async fn load(
     let mut startup: Option<Startup> = None;
     let mut recorded = HashMap::new();
     let mut duration = 0u64;
-    let mut overhead = 0;
     for producer in workers {
         ensure!(producer.runtime == runtime, "runtime");
         ensure!(
@@ -205,11 +204,13 @@ pub async fn load(
                 "duplicate"
             );
         }
-        // Estimate a serial suite with one boot, not the sum of N worker boots.
-        overhead = overhead.max(producer.elapsed_ms.saturating_sub(examples));
-        duration = duration.checked_add(examples).context("timings")?;
+        // Disjoint files and group hooks contribute to the serial deadline.
+        // The overlap in worker boot costs cannot be separated from those hooks.
+        duration = duration
+            .checked_add(examples.max(producer.elapsed_ms))
+            .context("timings")?;
     }
-    let elapsed = Duration::from_millis(duration.checked_add(overhead).context("timings")?);
+    let elapsed = Duration::from_millis(duration);
     Ok((
         selected(discovery, recorded)?,
         elapsed,

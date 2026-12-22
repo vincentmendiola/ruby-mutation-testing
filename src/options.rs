@@ -109,7 +109,7 @@ pub struct Options {
     /// Maximum isolated processes for each pass during preparation
     #[arg(long, requires = "prepare_baseline", value_parser=clap::value_parser!(u32).range(1..=1024))]
     pub baseline_workers: Option<u32>,
-    /// Use verified RSpec CI evidence during preparation, or run locally on mismatch
+    /// Use verified RSpec or Minitest CI evidence during preparation, or run locally on mismatch
     #[arg(long, value_name="FILE", requires_all=["prepare_baseline","coverage_manifest"])]
     pub ci_baseline: Option<PathBuf>,
     /// Run the original selection once and save evidence for sibling shards

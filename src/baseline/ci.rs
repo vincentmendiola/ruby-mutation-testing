@@ -73,7 +73,8 @@ fn evidence(o: &Options, path: &Path) -> Result<Vec<Producer>> {
     let run = env::var(format!("{prefix}_RUN_ID")).context("run")?;
     let attempt = env::var(format!("{prefix}_RUN_ATTEMPT")).context("attempt")?;
     ensure!(
-        manifest["runner"] == "rspec" && manifest["run_id"] == format!("{run}-{attempt}"),
+        manifest["runner"].as_str() == o.runner.as_deref()
+            && manifest["run_id"] == format!("{run}-{attempt}"),
         "run"
     );
     let mut expected: HashSet<String> = serde_json::from_value(manifest["expected"].clone())?;
@@ -117,7 +118,7 @@ pub async fn load(
     path: &Path,
 ) -> Result<(Vec<Test>, Duration, Startup)> {
     ensure!(
-        o.runner.as_deref() == Some("rspec")
+        matches!(o.runner.as_deref(), Some("rspec" | "minitest"))
             && o.plugin.is_empty()
             && o.ruby_arg.is_empty()
             && o.build_command.is_none(),

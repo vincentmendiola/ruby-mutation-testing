@@ -16,7 +16,7 @@ module RubyMutationTesting
       @bail = request["bail"]
       discovery = request["dry_run"] && request["baseline_discovery"]
       excluded = request.fetch("exclude_test", [])
-      finish_after_autorun
+      finish_after_autorun(request)
       require "minitest/autorun"
       files.each { |file| require File.expand_path(file) }
       check_reporter_hooks
@@ -141,7 +141,14 @@ module RubyMutationTesting
       @completed == false && @runner.failed? && error.status == 1
     end
 
-    def finish_after_autorun
+    def baseline_metadata(request)
+      return {} unless request["config_root"]
+
+      require_relative "minitest_baseline"
+      { baseline_runtime: MinitestBaseline.runtime(rails: request["rails"], root: request.fetch("config_root")) }
+    end
+
+    def finish_after_autorun(request)
       runner = @runner
       hooks_completed = false
       Minitest.after_run { hooks_completed = true }
@@ -158,7 +165,7 @@ module RubyMutationTesting
         end
 
         begin
-          runner.finish
+          runner.finish(**baseline_metadata(request))
         rescue StandardError => e
           runner.write(error: e.full_message)
           exit 1

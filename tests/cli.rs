@@ -3696,12 +3696,13 @@ end
         .iter()
         .find(|m| m["location"]["start"]["line"] == 10 && m["mutatorName"] == "NumericLiteral")
         .context("Missing tax edit")?;
-    fs::write(root.join("reports/tax.ids"), tax["id"].as_str().unwrap())?;
+    // Keep the list in the checkout so preparation fingerprints it.
+    fs::write(root.join("tax.ids"), tax["id"].as_str().unwrap())?;
     let plain = "reports/plain.json";
     invoke(&["--prepare-baseline", plain], "1", "test", None, 0)?;
     fs::write(passes.path(), "")?;
     invoke(
-        &["--baseline-file", plain, "--ids-file", "reports/tax.ids"],
+        &["--baseline-file", plain, "--ids-file", "tax.ids"],
         "1",
         "test",
         None,
@@ -3712,6 +3713,18 @@ end
         "original\ninstrumented\n"
     );
 
+    fs::write(
+        root.join("tax.ids"),
+        format!("{}\n", tax["id"].as_str().unwrap()),
+    )?;
+    invoke(
+        &["--baseline-file", plain, "--ids-file", "tax.ids"],
+        "1",
+        "test",
+        None,
+        2,
+    )?;
+    fs::remove_file(root.join("tax.ids"))?;
     // The local, disabled switches must still confirm the saved outcomes.
     let skip = passes.path().with_added_extension("skip");
     fs::write(&skip, "")?;

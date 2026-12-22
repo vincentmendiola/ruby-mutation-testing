@@ -47,7 +47,7 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
   --coverage-file coverage/coverage.json --prepare-baseline reports/original.json
 ```
 
-Transfer that file as a trusted artifact to each shard in the same attempt. Use a new file under `reports/`, `tmp/` or outside the checkout. The preparation step runs only the original selection. It saves test identities, outcomes and timings plus startup coverage. Treat it like the test report. The checksum detects accidental changes and cannot establish who produced the file.
+Transfer that file as a trusted artifact to each shard in the same attempt. For `--ids-file` shards, keep generated lists under `reports/` or outside the checkout. Lists in the project inputs must be present and unchanged from preparation through consumption. Use a new file under `reports/`, `tmp/` or outside the checkout. The preparation step runs only the original selection. It saves test identities, outcomes and timings plus startup coverage. Treat it like the test report. The checksum detects accidental changes and cannot establish who produced the file.
 
 ```sh
 bundle exec ruby-mutation-testing run --runner rspec --static ignore \

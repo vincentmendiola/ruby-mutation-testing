@@ -151,7 +151,10 @@ pub(crate) fn project_inputs(
         .event_dir
         .clone()
         .unwrap_or_else(|| o.output.join("events"));
+    // Preparation fingerprints every in-tree ID list before shard selection.
+    // Consumers must include those same files, even their own list.
     let ids_file = if sidecar.is_none()
+        && o.baseline_file.is_none()
         && let Some(ids) = &o.ids_file
     {
         let root = std::env::current_dir()?;

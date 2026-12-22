@@ -112,11 +112,11 @@ module RubyMutationTesting
       shared = request.fetch("shared_read_only", [])
       if request["rails_slots"]
         require_relative "database_slots"
-        endpoints = request.fetch("slot_databases") { DatabaseSlots.current(shared) }
+        endpoints = request["slot_databases"]
       else
         endpoints = worker_urls(request.fetch("database_names", []))
+        return unless endpoints
       end
-      return unless endpoints
 
       require "active_support"
       new(endpoints, shared).install
@@ -135,12 +135,18 @@ module RubyMutationTesting
     end
 
     def install
-      guard = self
+      guard = self if urls
+      readers = shared
       hook = Module.new do
         private
 
         define_method(:resolve_pool_config) do |*args, **kwargs|
-          super(*args, **kwargs).tap { |pool| guard.check(pool.db_config) }
+          super(*args, **kwargs).tap do |pool|
+            # Discovery and serial runs can depend on Rails.application in database.yml ERB.
+            # Resolve once the application exists, still before registering the first pool.
+            guard ||= WorkerDatabase.new(DatabaseSlots.current(readers), readers)
+            guard.check(pool.db_config)
+          end
         end
       end
       ActiveSupport.on_load(:active_record) do

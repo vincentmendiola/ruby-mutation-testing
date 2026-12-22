@@ -88,7 +88,7 @@ def boot_slot(owner)
         catalog:
           adapter: postgresql
           database: catalog_test
-          username: reader
+          username: <%= Rails.application.config.x.catalog_user %>
     YAML
     check_slot_grants(owner, dir)
   end
@@ -114,6 +114,7 @@ if ARGV.first == "slot"
   class Shop < Rails::Application
     config.root = Dir.pwd
     config.eager_load = false
+    config.x.catalog_user = "reader"
     config.active_record.maintain_test_schema = false
     config.after_initialize do
       Catalog.establish_connection(:catalog).with_connection do |connection|

@@ -1088,6 +1088,7 @@ fn safe_reads_preserve_distinct_or_unpaired_receiver_edits() {
         "-> { x.name&.strip(it) }",
         "x.name&.value = work",
         "result = x.name&.\n strip\nputs __LINE__",
+        "result = x.name&.\n strip\ncaller_locations(0, 1).first.lineno",
         "# RMT disable next-line MethodBody\ndef label(x) = x.name&.strip",
     ] {
         assert_edit(src, "x.rb", "CallExpression", "x.name", "nil");

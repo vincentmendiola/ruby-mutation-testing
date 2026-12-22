@@ -256,7 +256,6 @@ pub fn generate_filtered(
             })
             .map(|m| (m.start, m.end, m.replacement.as_str()))
             .collect();
-        let line_sensitive = code.contains("__LINE__");
         let redundant: HashSet<_> = catalog
             .and_calls
             .into_iter()
@@ -265,7 +264,7 @@ pub fn generate_filtered(
             .filter_map(|((start, end, len), replacement)| {
                 let skipped = start + len..end;
                 if catalog.bindings.range(skipped.clone()).next().is_some()
-                    || line_sensitive && code[skipped].contains('\n')
+                    || code[skipped].contains('\n')
                 {
                     return None;
                 }

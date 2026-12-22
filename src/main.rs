@@ -1,3 +1,4 @@
+mod baseline;
 mod cache;
 mod engine;
 mod options;
@@ -184,6 +185,16 @@ fn execute() -> Result<bool> {
         _ => bail!("Unknown subcommand {action}"),
     }
     let mut o = Options::parse_options(args)?;
+    if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
+        ensure!(
+            action == "run" && o.coverage == options::CoverageMode::PerTest,
+            "Shared baselines require run with per-test coverage"
+        );
+        ensure!(
+            o.baseline_file.is_none() || o.shard.is_some() || o.ids_file.is_some(),
+            "--baseline-file requires --shard or --ids-file"
+        );
+    }
     if matches!(action.as_str(), "merge" | "combine") {
         ensure!(
             o.shard.is_none() && o.ids_file.is_none() && !o.dry_run_only,
@@ -216,7 +227,7 @@ fn execute() -> Result<bool> {
         "Unrestored edits found. Run ruby-mutation-testing recover first."
     );
     let mut project = project::discover(&mut o)?;
-    if o.shard.is_some() || o.ids_file.is_some() {
+    if o.shard.is_some() || o.ids_file.is_some() || o.prepare_baseline.is_some() {
         ensure!(
             action == "discover" || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
             "No matching mutations. Check --mutate or use --allow-empty"

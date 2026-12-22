@@ -44,7 +44,7 @@ fn owner(id: &str, total: u32) -> Result<u32> {
     Ok((u128::from_str_radix(id, 16)? % u128::from(total)) as u32 + 1)
 }
 
-fn digest(value: impl Serialize) -> Result<String> {
+pub(crate) fn digest(value: impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
 }
 
@@ -98,7 +98,12 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
     } else {
         None
     };
-    for name in ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RMT_RUN_ID"] {
+    for name in [
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "RMT_RUN_ID",
+        "RMT_RUN_ATTEMPT",
+    ] {
         if let Ok(id) = env::var(name) {
             update(&mut h, name, id.as_bytes());
         }
@@ -154,6 +159,8 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         let (i, n) = (i.parse::<u32>()?, n.parse::<u32>()?);
         ensure!(i > 0 && i <= n, "Expected 1 <= shard number <= total");
         (Some(i), Some(n))
+    } else if o.prepare_baseline.is_some() {
+        (None, None)
     } else {
         let path = o.ids_file.as_ref().context("Missing ID list")?;
         for line in fs::read_to_string(path)
@@ -181,7 +188,7 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
         let keep = if let Some(n) = total {
             Some(owner(id, n)?) == number
         } else {
-            requested.remove(id)
+            o.prepare_baseline.is_some() || requested.remove(id)
         };
         if keep {
             site.index = selected.len();
@@ -194,6 +201,28 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
     );
     p.sites = selected;
     let (inputs, commit, run) = inputs(o, p)?;
+    if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
+        let present = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
+        ensure!(
+            commit.is_some()
+                && (present("GITHUB_RUN_ID") && present("GITHUB_RUN_ATTEMPT")
+                    || present("RMT_RUN_ID") && present("RMT_RUN_ATTEMPT")),
+            "Shared baselines require a Git commit and both a run ID and attempt (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT or RMT_RUN_ID and RMT_RUN_ATTEMPT)"
+        );
+        // Bind to discovery before partitioning. The actual test request
+        // is compared separately after coverage narrows each shard.
+        o.baseline_key = Some(digest((
+            env!("CARGO_PKG_VERSION"),
+            &inputs,
+            &selection,
+            &o.concurrency,
+            &o.temp_dir,
+            o.runner_log.is_some(),
+        ))?);
+        if o.prepare_baseline.is_some() {
+            return Ok(());
+        }
+    }
     let mut partition = Partition {
         number,
         total,

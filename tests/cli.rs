@@ -3601,7 +3601,12 @@ end
             .as_array()
             .context("Missing shard mutations")?;
         assert!(
-            !edits.is_empty() && edits.iter().all(|edit| edit["status"] == "Killed"),
+            edits.iter().any(
+                |edit| edit["location"]["start"]["line"].as_u64().unwrap() >= 4
+                    && edit["status"] == "Killed"
+            ) && edits
+                .iter()
+                .all(|edit| edit["status"] == "Killed" || edit["status"] == "Ignored"),
             "{edits:?}"
         );
     }

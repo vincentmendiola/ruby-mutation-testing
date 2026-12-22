@@ -1,6 +1,6 @@
 use crate::Test;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -26,14 +26,14 @@ struct FileCoverage {
     contexts: HashMap<usize, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Branch {
     line: usize,
     column: usize,
     hits: u64,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Startup {
     lines: HashMap<String, HashSet<usize>>,
     branches: HashMap<String, Vec<Branch>>,

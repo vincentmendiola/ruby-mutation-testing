@@ -62,3 +62,49 @@ Dir.mktmpdir do |dir|
     end
   end
 end
+
+# Rails loads test_helper from Minitest's option parser, after Minitest.run began.
+Dir.mktmpdir do |dir|
+  Dir.chdir(dir) do
+    Dir.mkdir("test")
+    File.write("test/case_test.rb", <<~TEST)
+      require "simplecov"
+      SimpleCov.start do
+        command_name "rails"
+        coverage_dir ENV.fetch("MODE")
+        merging true
+        parallel_tests false
+        track_tests
+        enable_coverage :branch
+        formats :json
+      end
+      require "ruby_mutation_testing/minitest_baseline"
+      RubyMutationTesting::MinitestBaseline.install(files: ["test/case_test.rb"])
+      require "rails"
+      require "rails/test_unit/railtie"
+      class TestApp < Rails::Application
+        config.root = Dir.pwd
+        config.eager_load = false
+      end
+      TestApp.initialize!
+      require "active_support/test_case"
+      class RailsCaseTest < ActiveSupport::TestCase
+        test("ordinary") { assert true }
+      end
+    TEST
+    system("git", "init", "-q", exception: true)
+    system("git", "add", ".", exception: true)
+    system("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false",
+           "commit", "-qm", "test: exercise Rails test loading", exception: true,)
+    env = { "RMT_RUN_ID" => "42", "RMT_RUN_ATTEMPT" => "1", "RAILS_ENV" => "test", "PARALLEL_WORKERS" => "1" }
+    %w[rails line].each do |mode|
+      path = "test/case_test.rb"
+      line = File.readlines(path).index { it.include?('test("ordinary")') } + 1
+      selection = mode == "line" ? "#{path}:#{line}" : path
+      log, status = Open3.capture2e(env.merge("MODE" => mode), RbConfig.ruby, "-I", lib, "-rrails/test_unit/runner",
+                                    "-e", "Rails::TestUnit::Runner.run(ARGV)", selection,)
+      raise log unless status.success? && log.include?("1 assertion")
+      raise "#{mode}: #{log}" unless File.exist?("#{mode}/minitest-baseline.json") == (mode == "rails")
+    end
+  end
+end

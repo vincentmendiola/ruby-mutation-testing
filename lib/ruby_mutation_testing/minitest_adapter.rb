@@ -46,9 +46,18 @@ module RubyMutationTesting
     def self.standard_selection?(suite)
       return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
 
-      %i[methods_matching filter_runnable_methods run_suite].all? do |method|
-        suite.method(method).owner == Minitest::Runnable.singleton_class
+      return false unless standard_dispatch?(suite.method(:run_suite))
+
+      %i[methods_matching filter_runnable_methods].all? { suite.method(it).owner == Minitest::Runnable.singleton_class }
+    end
+
+    def self.standard_dispatch?(dispatch)
+      if defined?(Rails::LineFiltering::MT6) && dispatch.owner == Rails::LineFiltering::MT6
+        return false if Rails::TestUnit::Runner.filters.any? { |_, lines| lines.any? }
+
+        dispatch = dispatch.super_method
       end
+      dispatch&.owner == Minitest::Runnable.singleton_class
     end
 
     # Calling runnable_methods for a preview would reseed and shuffle Minitest.

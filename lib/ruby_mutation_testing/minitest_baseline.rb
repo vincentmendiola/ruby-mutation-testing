@@ -32,21 +32,12 @@ module RubyMutationTesting
     def attach
       observer = self
       Minitest.singleton_class.prepend(Module.new do
-        define_method(:run) do |*args|
-          observer.begin_run
-          super(*args).tap { observer.completed(it) }
-        end
-
+        # Rails can load the helper while Minitest.run is already parsing options.
         define_method(:run_all_suites) do |reporter, options|
           observer.observe(reporter, options)
-          super(reporter, options)
+          super(reporter, options).tap { observer.completed }
         end
       end)
-    end
-
-    def begin_run
-      @invalid = true if @running || @finished || Thread.current != @thread
-      @running = true
     end
 
     def observe(reporter, options)
@@ -61,13 +52,17 @@ module RubyMutationTesting
       @invalid = true
     end
 
-    def completed(success)
-      @invalid = true unless success && @running && @reported && Thread.current == @thread
-      @running = false
+    def completed
+      @invalid = true unless observing?
       @finished = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
-    def passed? = true
+    # Minitest reports even after an interrupt, but checks passed? only after
+    # a completed run. We are appended last, after the real result reporters.
+    def passed?
+      @passed = true if @reported && @finished
+      true
+    end
 
     def report
       @invalid = true unless observing?
@@ -125,11 +120,11 @@ module RubyMutationTesting
     end
 
     def observing?
-      @running && !@reported && Thread.current == @thread && Process.pid == @pid
+      @count && !@reported && Thread.current == @thread && Process.pid == @pid
     end
 
     def complete?
-      !@invalid && !@active && @finished && Process.pid == @pid &&
+      !@invalid && !@active && @passed && Process.pid == @pid &&
         @count.positive? && @runner.results.size == @count
     end
 

@@ -537,11 +537,15 @@ pub fn merge(o: &Options, both: bool) -> Result<bool> {
         };
         suite.add(part, config, meta)?;
     }
+    // Combining verdicts unions test IDs and can drop coverage from the
+    // other runner. Attribute repeated failures within each suite first.
+    let mut clusters = report::fallback_clusters(&mini.config, &mini.files);
     let suite = if both {
         ensure!(
             mini.expected.is_some() && spec.expected.is_some(),
             "combine requires both RSpec and Minitest shard reports"
         );
+        clusters.extend(report::fallback_clusters(&spec.config, &spec.files));
         combine(mini, spec)?
     } else {
         mini.validate()?;
@@ -565,7 +569,7 @@ pub fn merge(o: &Options, both: bool) -> Result<bool> {
             .context("Missing tests")?
             .push(test);
     }
-    report::finish(o, &merged)
+    report::finish_with_clusters(o, &merged, &clusters)
 }
 
 #[cfg(test)]

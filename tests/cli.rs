@@ -1074,6 +1074,12 @@ end
             );
             assert_eq!(edit["testsCompleted"], 2, "{edit}");
             assert!(edit.get("coveredBy").is_none(), "{edit}");
+            if coverage == "per-test" {
+                assert_eq!(
+                    edit["coverageReason"],
+                    "Expression reached outside the runner process"
+                );
+            }
         }
     }
     Ok(())
@@ -1193,6 +1199,10 @@ end
                 assert_eq!(edit["testsCompleted"], 1, "{edit}");
             } else {
                 assert!(edit.get("coveredBy").is_none(), "{body}: {edit}");
+                assert_eq!(
+                    edit["coverageReason"],
+                    "Could not attribute every expression hit to a test"
+                );
                 assert_eq!(edit["testsCompleted"], 2, "{edit}");
             }
         }

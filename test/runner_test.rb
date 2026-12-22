@@ -5,6 +5,20 @@ require "json"
 require "open3"
 require "tmpdir"
 
+require_relative "../lib/ruby_mutation_testing/runner"
+
+# Overlapping test lifetimes make even a joined child ambiguous.
+tracker = RubyMutationTesting::ProbeTracker.new
+tracker.start
+RubyMutationTesting.record_probe?(1)
+Thread.new do
+  tracker.start
+  RubyMutationTesting.record_probe?(1)
+  tracker.finish("second")
+end.value
+tracker.finish("first")
+raise tracker.counts.inspect unless tracker.counts.empty?
+
 runner = File.expand_path("../lib/ruby_mutation_testing/runner.rb", __dir__)
 cases = {
   "minitest" => ["test/age_test.rb", <<~'RUBY_CASE'],

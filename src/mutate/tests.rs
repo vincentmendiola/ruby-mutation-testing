@@ -361,6 +361,18 @@ fn rails_dsl_needs_evidence() {
             ),
             (
                 "RailsResponseStatus",
+                "def show(status:)\nrender json: { ok: true }, status:\nend",
+                "status:",
+                "status: :internal_server_error",
+            ),
+            (
+                "RailsResponseStatus",
+                "redirect_to x, status:",
+                "status:",
+                "status: :internal_server_error",
+            ),
+            (
+                "RailsResponseStatus",
                 "render status: :ok",
                 ":ok",
                 ":internal_server_error",
@@ -432,6 +444,12 @@ fn rails_dsl_needs_evidence() {
                 "constraints(x) { y }",
                 "constraints(x) { y }",
                 "nil",
+            ),
+            (
+                "RailsRouteConstraints",
+                "get 'x', constraints:",
+                "constraints:",
+                "constraints: {}",
             ),
             (
                 "RailsRouteConstraints",

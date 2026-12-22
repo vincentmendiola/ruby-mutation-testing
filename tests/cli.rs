@@ -4227,6 +4227,45 @@ end
 }
 
 #[test]
+fn score_preserves_explicit_rails_mode_and_source_selection() -> Result<()> {
+    let dir = project(CODE, "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    init_project(root)?;
+    fs::write(
+        root.join("age.rb"),
+        "class Age < ActiveRecord::Base\n  def self.active\n    where(active: true)\n  end\nend\n",
+    )?;
+    git(root, &["add", "age.rb"])?;
+    git(root, &["commit", "-qm", "feat: select active ages"])?;
+    let mut report: Value =
+        serde_json::from_slice(&run(root, &["discover", "--rails", "--mutate", "age.rb"])?.stdout)?;
+    let fields = report.as_object_mut().unwrap();
+    fields.remove("testPaths");
+    fields.remove("runtime");
+    for edit in report["files"]["age.rb"]["mutants"].as_array_mut().unwrap() {
+        edit["status"] = if edit["mutatorName"] == "RailsWhere" {
+            "Survived"
+        } else {
+            "Killed"
+        }
+        .into();
+    }
+    fs::write(root.join("saved.json"), serde_json::to_vec(&report)?)?;
+    let output = cli(root)?
+        .args([
+            "score",
+            "saved.json",
+            "--changed-base",
+            "HEAD^",
+            "--changed-threshold",
+            "100",
+        ])
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    Ok(())
+}
+
+#[test]
 fn score_checks_changed_results_without_rewriting_the_report() -> Result<()> {
     let methods = |count| {
         (0..count)

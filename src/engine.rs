@@ -746,7 +746,9 @@ async fn baseline(
         );
         // No switch fits this expression. Run the edit in a fresh process
         // with every configured test, without claiming measured coverage.
-        site.record.as_object_mut().unwrap().remove("coveredBy");
+        if per_test {
+            site.record["coverageReason"] = json!("No safe expression probe could be installed");
+        }
     }
     for index in uncertain {
         let site = &mut project.sites[index];

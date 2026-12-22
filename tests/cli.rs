@@ -1967,6 +1967,59 @@ end
 }
 
 #[test]
+fn adjacent_strings_do_not_disable_unrelated_expression_probes() -> Result<()> {
+    let dir = project(
+        r#"def labels(value)
+  [
+    "first #{value}" \
+      "second #{value}",
+    "other #{value}"
+  ]
+end
+"#,
+        "spec/labels_spec.rb",
+        r#"require "age"
+RSpec.describe "labels" do
+  it("reads the labels") { labels(2) }
+  it("is unrelated") { expect(1).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    // Exclude edits spanning the entire concatenation or array.
+    let cases = mutants(
+        root,
+        &[
+            "--mutate",
+            "lib/age.rb:4-5,!lib/age.rb:3",
+            "--coverage-file",
+            "coverage/coverage.json",
+        ],
+    )?;
+    let [part, other] = cases.as_slice() else {
+        panic!("{cases:?}")
+    };
+    assert_eq!(part["status"], "Survived", "{part}");
+    assert_eq!(other["status"], "Survived", "{other}");
+    assert_eq!(
+        other["coveredBy"],
+        serde_json::json!(["rspec:spec/labels_spec.rb[1:1]"]),
+        "{other}"
+    );
+    assert_eq!(other["testsCompleted"], 1);
+    assert!(other.get("coverageReason").is_none());
+    assert!(part.get("coveredBy").is_none(), "{part}");
+    assert_eq!(part["testsCompleted"], 2);
+    assert_eq!(
+        part["coverageReason"],
+        "No safe expression probe could be installed"
+    );
+    Ok(())
+}
+
+#[test]
 fn unprobeable_nested_call_keeps_the_full_imported_selection() -> Result<()> {
     let dir = project(
         "def prices(v)\n  [\n    v + 0,\n    [\n      v + 1,\n      v + 2,\n    ].min,\n  ]\nend\n",

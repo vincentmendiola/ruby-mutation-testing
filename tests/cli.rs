@@ -5574,6 +5574,9 @@ fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result
     adapter: postgresql
     database: <%= ENV["OVERLAP"] && ENV["TEST_ENV_NUMBER"] == "2" ? "shop_test" : "archive_test#{ENV['TEST_ENV_NUMBER']}" %>
     database_tasks: false
+  events:
+    adapter: sqlite3
+    database: events_test<%= ENV["TEST_ENV_NUMBER"] %>.sqlite3
 <% if ENV["CATALOG"] %>
   catalog:
     adapter: postgresql
@@ -5588,6 +5591,13 @@ fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result
 require "erb"
 require "yaml"
 ActiveRecord::Base.configurations = YAML.safe_load(ERB.new(File.read("config/database.yml")).result)
+if ENV["WORKERS"]
+  class Events < ActiveRecord::Base
+    self.abstract_class = true
+    establish_connection(:events)
+  end
+  Events.connection_pool.with_connection { |db| raise unless db.select_value("SELECT 1") == 1 }
+end
 def record_worker
   worker = ENV.fetch("RMT_WORKER")
   primary = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
@@ -5598,7 +5608,12 @@ end
     )?;
     init_project(root)?;
     write_rspec_coverage(root)?;
-    for (catalog, overlap) in [(false, false), (true, false), (true, true)] {
+    for (catalog, url, overlap) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let workers = tempfile::tempdir()?;
         let mut cmd = cli(root)?;
         cmd.env_remove("DATABASE_URL")
@@ -5630,7 +5645,7 @@ end
             cmd.env("CATALOG", "1")
                 .args(["--shared-read-only", "catalog"]);
         }
-        if catalog && !overlap {
+        if url {
             cmd.env("DATABASE_URL", "postgresql://localhost/shop_test")
                 .args([
                     "--baseline-resource",

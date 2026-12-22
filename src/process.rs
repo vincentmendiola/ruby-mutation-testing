@@ -324,7 +324,9 @@ impl Worker {
         request["database_names"] = json!(self.options.database_urls.keys().collect::<Vec<_>>());
         request["shared_read_only"] = json!(self.options.shared_read_only);
         if request.get("slot_databases").is_some()
-            || (!self.options.shared_read_only.is_empty() && self.options.rails_slots())
+            || ((!self.options.shared_read_only.is_empty()
+                || env::var_os("DATABASE_URL").is_some())
+                && self.options.rails_slots())
         {
             request["rails_slots"] = json!(true);
         }

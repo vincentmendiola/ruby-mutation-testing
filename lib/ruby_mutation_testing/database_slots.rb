@@ -19,18 +19,25 @@ module RubyMutationTesting
       end
       raise "Missing Rails database configuration" unless endpoints.key?("primary") && endpoints.size == configs.size
 
-      shared.each { |name| check_reader(endpoints.fetch(name)) }
+      validate(endpoints, shared)
       WorkerDatabase.new(ENV["DATABASE_URL"], []).check(configs.find { it.name == "primary" }) if ENV["DATABASE_URL"]
       endpoints
     rescue StandardError, SyntaxError
       raise "Cannot verify Rails test connections. Check database.yml and --shared-read-only names.", cause: nil
     end
 
-    def self.check_reader(endpoint)
-      adapter, database, *, user = endpoint
-      return if adapter == "postgresql" && !user.to_s.empty? && test_database?(database)
+    def self.validate(endpoints, shared)
+      readers = shared.map do |name|
+        adapter, database, *, user = endpoints.fetch(name)
+        raise "Expected a PostgreSQL login" unless adapter == "postgresql" && !user.to_s.empty?
 
-      raise "Expected a named PostgreSQL test database and login"
+        database.downcase
+      end
+      endpoints.each do |name, (adapter, database, *)|
+        id = test_name(adapter, database)
+        raise "Expected a named test database" unless id
+        raise "Writable database overlaps a shared reader" if readers.include?(id) && !shared.include?(name)
+      end
     end
 
     def self.test_database?(database)
@@ -60,13 +67,23 @@ module RubyMutationTesting
       name.downcase if test_database?(name)
     end
 
+    # Different basenames can still point to the same SQLite file.
+    def self.isolated_file?(database)
+      return false if File.symlink?(database)
+      return true unless File.exist?(database)
+
+      File.stat(database).nlink == 1
+    end
+
     def self.isolated?(slots, shared)
       readers = slots.first.slice(*shared)
       owners = readers.values.to_h { |endpoint| [endpoint[1].downcase, :shared] }
       slots.each_with_index.all? do |endpoints, index|
         endpoints.slice(*shared) == readers && endpoints.except(*shared).values.all? do |adapter, database, *|
+          next false if adapter == "sqlite3" && !isolated_file?(database)
+
           name = test_name(adapter, database)
-          name && (owners[name] ||= index) == index
+          (owners[name] ||= index) == index
         end
       end
     end

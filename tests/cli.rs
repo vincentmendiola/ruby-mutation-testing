@@ -4878,6 +4878,110 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
 }
 
 #[test]
+fn ci_shards_reuse_parallel_counterless_verification() -> Result<()> {
+    let source = "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\n";
+    let spec = r#"require "age"
+RSpec.describe "prices" do
+  it "adds fees" do
+    if ENV["PASSES"] && Dir["lib/*.rb"].any? { |path| File.read(path).include?("record_probe?") }
+      File.open(ENV.fetch("PASSES"), "a") { |f| f.write("prices #{Process.pid}\n") }
+    end
+    expect(prices(3)).to eq([4, 5, 6, 7])
+  end
+end
+"#;
+    let dir = project(source, "spec/price_spec.rb", spec)?;
+    let root = dir.path();
+    fs::write(root.join("lib/tax.rb"), source.replace("prices", "tax"))?;
+    fs::write(
+        root.join("spec/tax_spec.rb"),
+        spec.replace("age", "tax")
+            .replace("prices", "tax")
+            .replace("eq([4, 5, 6, 7])", "include(4)")
+            .replace("end\nend", "end\n  xit('pending') {}\nend"),
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let passes = tempfile::NamedTempFile::new()?;
+    let baseline = "reports/base.json";
+    let invoke = |args: &[&str], shared: bool| -> Result<Output> {
+        let mut cmd = cli(root)?;
+        cmd.env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .env("PASSES", passes.path())
+            .args([
+                "run",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--exclude",
+                "MethodBody,ArrayDeclaration",
+                "--reporters",
+                "progress-compact,clear-text,json",
+                "--concurrency",
+                "1",
+            ])
+            .args(args);
+        if shared {
+            cmd.arg("--share-instrumentation");
+        }
+        let output = cmd.output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{args:?}: {log}");
+        Ok(output)
+    };
+    invoke(
+        &[
+            "--shard",
+            "1/2",
+            "--prepare-baseline",
+            baseline,
+            "--baseline-workers",
+            "2",
+        ],
+        true,
+    )?;
+    let recorded = fs::read_to_string(passes.path())?;
+    let mut runs = recorded
+        .lines()
+        .map(|line| line.split_once(' ').unwrap())
+        .collect::<Vec<_>>();
+    runs.sort();
+    assert_eq!(runs.len(), 2);
+    assert_eq!((runs[0].0, runs[1].0), ("prices", "tax"));
+    assert_ne!(runs[0].1, runs[1].1);
+    for shard in ["1/2", "2/2"] {
+        let consume = |shared| -> Result<_> {
+            let output = invoke(&["--shard", shard, "--baseline-file", baseline], shared)?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(log.contains("instrumentation=shared"), shared, "{log}");
+            assert!(
+                log.contains("Killed=") && log.contains("Survived="),
+                "{log}"
+            );
+            let mut report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+            for file in report["files"].as_object_mut().unwrap().values_mut() {
+                for mutant in file["mutants"].as_array_mut().unwrap() {
+                    mutant.as_object_mut().unwrap().remove("duration");
+                    mutant.as_object_mut().unwrap().remove("elapsed");
+                }
+            }
+            let stdout = String::from_utf8(output.stdout)?;
+            let score = stdout
+                .lines()
+                .find(|l| l.contains("Mutation score"))
+                .context("missing score")?;
+            Ok((report, score.to_owned()))
+        };
+        fs::write(passes.path(), "")?;
+        let actual = consume(true)?;
+        assert_eq!(fs::read_to_string(passes.path())?, "");
+        assert_eq!(actual, consume(false)?);
+        assert_eq!(fs::read_to_string(passes.path())?.lines().count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn ci_shards_share_only_the_original_counterless_baseline() -> Result<()> {
     let dir = project(
         "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\ndef tax(v)\n  v + 2\nend\n",

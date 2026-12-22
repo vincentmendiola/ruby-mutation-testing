@@ -63,7 +63,8 @@ jobs:
         with:
           path: ${{ runner.temp }}/ci-gems
           key: gems-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'script/ci.sh') }}
-      - run: sh script/ci.sh test
+      - name: Run Rust unit and CLI tests and Ruby tests
+        run: sh script/ci.sh test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && runner.os == 'Linux'
         with:

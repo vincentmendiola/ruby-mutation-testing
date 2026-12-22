@@ -3353,9 +3353,8 @@ end
             root.join("ids"),
             doc["files"][SOURCE]["mutants"][0]["id"].as_str().unwrap(),
         )?;
-        let output = run(
-            root,
-            &[
+        let execute = |limits: &[&str]| -> Result<(Value, String)> {
+            let mut args = vec![
                 "run",
                 "--reporters",
                 "progress-compact,json",
@@ -3366,11 +3365,16 @@ end
                 "--ids-file",
                 "ids",
                 "--example-timeout-ms",
-                "450",
-            ],
-        )?;
-        let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
-        let m = &report["files"][SOURCE]["mutants"][0];
+            ];
+            args.extend_from_slice(limits);
+            let output = run(root, &args)?;
+            let mut report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+            Ok((
+                report["files"][SOURCE]["mutants"][0].take(),
+                String::from_utf8(output.stderr)?,
+            ))
+        };
+        let (m, log) = execute(&["450"])?;
         if id.is_empty() {
             assert_eq!(m["status"], "Survived", "{m}");
             assert!(m.get("elapsed").is_none());
@@ -3388,13 +3392,26 @@ end
                 m["elapsed"].as_u64().unwrap() >= m["duration"].as_u64().unwrap() + 450,
                 "{m}"
             );
-            let log = String::from_utf8(output.stderr)?;
-            assert!(
-                log.lines()
-                    .any(|line| line.contains("phase=failure status=Timeout")
-                        && line.contains(&format!("example={id}"))),
-                "{log}"
-            );
+            let check_failure = |log: &str, deadline: &str, elapsed: &Value| {
+                let details = format!("deadline={deadline} attempt_elapsed_ms={elapsed}");
+                assert!(
+                    log.lines()
+                        .any(|line| line.contains("phase=failure status=Timeout")
+                            && line.contains(&format!("example={id}"))
+                            && line.contains(&details)),
+                    "{log}"
+                );
+            };
+            check_failure(&log, "example limit_ms=450", &m["elapsed"]);
+            if id.starts_with("rspec:") {
+                let (m, log) = execute(&["5000", "--timeout-factor", "0", "--timeout-ms", "2250"])?;
+                assert_eq!(m["status"], "Timeout", "{m}");
+                assert_eq!(
+                    m["statusReason"],
+                    format!("Mutation exceeded time limit during {id}")
+                );
+                check_failure(&log, "mutation limit_ms=2250", &m["elapsed"]);
+            }
         }
     }
     Ok(())

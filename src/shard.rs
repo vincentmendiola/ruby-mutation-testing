@@ -355,7 +355,7 @@ fn combine_result(first: &mut Value, mut second: Value) -> Result<()> {
     for key in ["coveredBy", "killedBy"] {
         if key == "coveredBy" && (first.get(key).is_none() || second.get(key).is_none()) {
             first.as_object_mut().unwrap().remove(key);
-        } else if let Some(ids) = second[key].as_array() {
+        } else if let Some(ids) = second[key].as_array().filter(|ids| !ids.is_empty()) {
             let combined = first[key]
                 .as_array_mut()
                 .context("Missing test references")?;
@@ -519,8 +519,13 @@ mod tests {
             ("Killed", "Killed", "Killed"),
         ] {
             for (a, b) in [(left, right), (right, left)] {
-                let mut first = json!({"status":a});
-                combine_result(&mut first, json!({"status":b}))?;
+                let record = |status: &str| match status {
+                    "Survived" => json!({"status":status,"killedBy":[]}),
+                    "Killed" => json!({"status":status,"killedBy":["example"]}),
+                    _ => json!({"status":status}),
+                };
+                let mut first = record(a);
+                combine_result(&mut first, record(b))?;
                 assert_eq!(first["status"], verdict, "{a} and {b}");
             }
         }

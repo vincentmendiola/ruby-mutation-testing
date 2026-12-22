@@ -15,6 +15,10 @@ Gem::Specification.new do |spec|
   host = Gem::Platform.local
   spec.platform = case [host.cpu, host.os]
                   when %w[arm64 darwin] then "arm64-darwin"
+                  when %w[x86_64 darwin]
+                    raise "Unsupported platform #{host}" unless ENV["RMT_CROSS_TARGET"] == "aarch64-apple-darwin"
+
+                    "arm64-darwin"
                   when %w[x86_64 linux], %w[aarch64 linux]
                     "#{host.cpu}-linux-#{host.version == "musl" ? "musl" : "gnu"}"
                   else raise "Unsupported platform #{host}"

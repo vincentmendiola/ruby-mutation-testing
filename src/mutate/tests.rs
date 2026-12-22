@@ -619,6 +619,58 @@ fn activation_matches_isolated_mutants() {
 }
 
 #[test]
+fn operator_switches_preserve_ruby_precedence() -> Result<()> {
+    let mut script = String::new();
+    for (expr, op, index) in [
+        ("true && false && false", "&&", 0),
+        ("true && false && false && false", "&&", 0),
+        ("(true && false) && false", "&&", 0),
+        ("true || false && false && raise", "&&", 0),
+        ("1 & 2 & 4", "&", 0),
+        ("1 ^ 3 & 1", "&", 0),
+        ("2 ** 3 ** 2", "**", 1),
+        ("12 / 3 ** 2", "**", 0),
+        ("12 / -3 ** 2", "**", 0),
+    ] {
+        let source = format!("def check = {expr}");
+        let edits = generate("a.rb", &source, false)?;
+        let edit = edits
+            .iter()
+            .filter(|m| &source[m.start..m.end] == op)
+            .nth(index)
+            .unwrap();
+        let ruby = instrument(&source, &[(0, edit)]).unwrap();
+        if expr.starts_with("true ||") {
+            assert!(ruby.starts_with("def check = true || "), "{ruby}");
+        }
+        let mut changed = source.clone();
+        changed.replace_range(edit.start..edit.end, &edit.replacement);
+        script.push_str(&format!(
+            "{ruby}\nactual = check\n{changed}\nraise '{expr}' unless actual == check\n"
+        ));
+    }
+    // A multiline parent cannot host a switch. Leave this edit for fresh Ruby.
+    let source = "def check = true && false &&\n  false";
+    let edits = generate("a.rb", source, false)?;
+    let first = edits
+        .iter()
+        .find(|m| m.operator == "LogicalOperator")
+        .unwrap();
+    assert!(instrument(source, &[(0, first)]).is_none());
+
+    let out = Command::new("ruby")
+        .env("RMT_ACTIVE", "0")
+        .args(["-e", &script])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
 fn erb_compiler_maps_only_original_tags() {
     let src =
         "é >= <%# ignored >= %><%%= x >= y %><% if age >= 18 %><%= x >= 2 %><%= x >= 2 %><% end %>";

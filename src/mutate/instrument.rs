@@ -31,6 +31,7 @@ pub(super) fn switch_source(
     }
     let mut sites = Sites {
         regions,
+        source,
         ..Sites::default()
     };
     for &(id, m) in mutations {
@@ -99,15 +100,44 @@ pub(super) fn switch_source(
 
 type Alternatives<'a> = Vec<(usize, &'a Mutation)>;
 #[derive(Default)]
-struct Sites<'a> {
+struct Sites<'a, 'pr> {
+    source: &'a str,
     regions: Option<&'a [Region]>,
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
-    stack: Vec<(NodeRange, bool)>,
+    stack: Vec<(NodeRange, Node<'pr>)>,
 }
 type NodeRange = Option<(usize, usize)>;
 
-impl<'pr> Visit<'pr> for Sites<'_> {
+// Changing an operator can change how Ruby groups the surrounding expression.
+// Keep the edit pending until its switch encloses the affected chain. Stop at
+// explicit parentheses and short-circuit boundaries such as the RHS of ||.
+fn needs_parent(op: &str, parent: &Node) -> bool {
+    if op == "&&" {
+        return parent
+            .as_and_node()
+            .is_some_and(|p| text(&p.operator_loc()) == "&&");
+    }
+    if !matches!(op, "&" | "**") {
+        return false;
+    }
+    let Some(call) = parent
+        .as_call_node()
+        .filter(|c| c.call_operator_loc().is_none())
+    else {
+        return false;
+    };
+    let Some(message) = call.message_loc() else {
+        return false;
+    };
+    match (op, text(&message)) {
+        ("&", "&" | "|" | "^") | ("**", "**" | "*" | "/" | "%") => true,
+        ("**", "-") => call.arguments().is_none(),
+        _ => false,
+    }
+}
+
+impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         use Node::*;
         let loc = node.location();
@@ -161,11 +191,9 @@ impl<'pr> Visit<'pr> for Sites<'_> {
         // Ruby concatenates adjacent string literals at parse time. A switch
         // can wrap the entire expression or run inside an interpolation, but
         // wrapping a single part would invalidate every probe in this file.
-        let part = matches!(self.stack.last(), Some((_, true)));
-        self.stack.push((
-            if eligible && !part { span } else { None },
-            matches!(node, InterpolatedStringNode { .. }),
-        ));
+        let part = matches!(self.stack.last(), Some((_, InterpolatedStringNode { .. })));
+        self.stack
+            .push((if eligible && !part { span } else { None }, node));
     }
     fn visit_branch_node_leave(&mut self) {
         let (Some((start, end)), _) = self.stack.pop().unwrap() else {
@@ -176,7 +204,11 @@ impl<'pr> Visit<'pr> for Sites<'_> {
         for i in positions {
             let items = self.pending.get_mut(&i).unwrap();
             items.retain(|&(id, m)| {
-                if m.end <= end {
+                if m.end <= end
+                    && !self.stack.last().is_some_and(|(_, parent)| {
+                        needs_parent(&self.source[m.start..m.end], parent)
+                    })
+                {
                     edits.push((id, m));
                     false
                 } else {

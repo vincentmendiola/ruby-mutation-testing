@@ -27,6 +27,32 @@ fn lambda_defaults_do_not_inherit_outer_array_contexts() {
 }
 
 #[test]
+fn heredoc_probes_require_a_single_plain_literal() {
+    for (body, expected) in [
+        ("<<TEXT\nabc\nTEXT", 1),
+        ("<<TEXT\n#{value}\nTEXT", 0),
+        ("<<TEXT if value\nabc\nTEXT", 0),
+        ("a = <<A; b = <<B\nabc\nA\ndef\nB", 0),
+        ("<<TEXT\nabc\nTEXT\n__LINE__", 0),
+    ] {
+        let source = format!("def text(value)\n{body}\nend\n");
+        let edits = generate("text.rb", &source, false).unwrap();
+        let strings: Vec<_> = edits
+            .iter()
+            .filter(|m| m.operator == "StringLiteral")
+            .enumerate()
+            .collect();
+        assert!(!strings.is_empty(), "{body}");
+        let mut probes = vec![];
+        if let Some((code, placed)) = instrument_with_strings(&source, &strings, &mut probes) {
+            assert_eq!(code, source);
+            assert!(placed.is_empty());
+        }
+        assert_eq!(probes.len(), expected, "{body}");
+    }
+}
+
+#[test]
 fn heredocs_keep_openers_and_bodies_together() {
     for body in [
         "<<~SQL.strip\n  SELECT 1 FROM widgets\nSQL",
@@ -999,27 +1025,98 @@ end";
 }
 
 #[test]
-fn heredoc_probes_require_a_single_plain_literal() {
-    for (body, expected) in [
-        ("<<TEXT\nabc\nTEXT", 1),
-        ("<<TEXT\n#{value}\nTEXT", 0),
-        ("<<TEXT if value\nabc\nTEXT", 0),
-        ("a = <<A; b = <<B\nabc\nA\ndef\nB", 0),
-        ("<<TEXT\nabc\nTEXT\n__LINE__", 0),
-    ] {
-        let source = format!("def text(value)\n{body}\nend\n");
-        let edits = generate("text.rb", &source, false).unwrap();
-        let strings: Vec<_> = edits
+fn safe_reads_keep_the_outermost_active_nil_edit() {
+    let src = "def label(x)\n  x.name&.strip&.size\nend";
+    let chain = "x.name&.strip&.size";
+    for excluded in ["", "MethodBody", "CallExpression"] {
+        let edits = generate_filtered("x.rb", src, false, Version::CRuby4_0, |edits| {
+            edits.retain(|m| m.operator != excluded);
+            Ok(())
+        })
+        .unwrap();
+        let nils: Vec<_> = edits.iter().filter(|m| m.replacement == "nil").collect();
+        assert_eq!(nils.len(), 1, "{edits:?}");
+        assert_eq!(
+            &src[nils[0].start..nils[0].end],
+            if excluded == "MethodBody" {
+                "x.name&.strip"
+            } else {
+                chain
+            }
+        );
+        assert_eq!(
+            edits
+                .iter()
+                .filter(|m| m.operator == "OptionalChaining")
+                .count(),
+            2
+        );
+    }
+
+    let src = "def label(x)\n  result = x.name&.strip&.size\nend";
+    let mut variants = vec![];
+    let edits = generate_filtered("x.rb", src, false, Version::CRuby4_0, |edits| {
+        for m in edits
             .iter()
-            .filter(|m| m.operator == "StringLiteral")
-            .enumerate()
-            .collect();
-        assert!(!strings.is_empty(), "{body}");
-        let mut probes = vec![];
-        if let Some((code, placed)) = instrument_with_strings(&source, &strings, &mut probes) {
-            assert_eq!(code, source);
-            assert!(placed.is_empty());
+            .filter(|m| m.operator == "CallExpression" && m.replacement == "nil")
+        {
+            let mut variant = src.to_owned();
+            variant.replace_range(m.start..m.end, "nil");
+            variants.push(variant);
         }
-        assert_eq!(probes.len(), expected, "{body}");
+        edits.retain(|m| &src[m.start..m.end] != "x.name&.strip");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(variants.len(), 3);
+    assert!(
+        !edits
+            .iter()
+            .any(|m| m.replacement == "nil" && &src[m.start..m.end] == "x.name")
+    );
+    assert!(
+        edits
+            .iter()
+            .any(|m| m.replacement == "nil" && &src[m.start..m.end] == chain)
+    );
+    let mut script = String::from(
+        "x = Object.new\ndef x.name; $calls << :name; self; end\ndef x.strip; $calls << :strip; self; end\ndef x.size; $calls << :size; 42; end\n",
+    );
+    script.push_str(src);
+    script.push_str(
+        "\n$calls = []\nraise unless label(x) == 42 && $calls == [:name, :strip, :size]\n",
+    );
+    for variant in variants {
+        script.push_str(&variant);
+        script.push_str("\n$calls = []\nraise unless label(x).nil? && $calls.empty?\n");
+    }
+    assert!(
+        std::process::Command::new("ruby")
+            .args(["-e", &script])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn safe_reads_preserve_distinct_or_unpaired_receiver_edits() {
+    // defined?(nil&.strip) returns nil, whereas defined?(nil) returns "nil".
+    let defined = "defined?(x.name&.strip)";
+    for span in ["x.name", "x.name&.strip"] {
+        assert_edit(defined, "x.rb", "CallExpression", span, "nil");
+    }
+    for src in [
+        "x.name.strip",
+        "x.name&.strip(saved = work)",
+        "x.name&.strip { work }",
+        "-> { x.name&.strip(_1) }",
+        "-> { x.name&.strip(it) }",
+        "x.name&.value = work",
+        "result = x.name&.\n strip\nputs __LINE__",
+        "result = x.name&.\n strip\ncaller_locations(0, 1).first.lineno",
+        "# RMT disable next-line MethodBody\ndef label(x) = x.name&.strip",
+    ] {
+        assert_edit(src, "x.rb", "CallExpression", "x.name", "nil");
     }
 }

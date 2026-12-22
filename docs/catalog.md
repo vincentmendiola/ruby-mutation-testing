@@ -19,7 +19,7 @@ The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2
 | BitwiseOperator | Swap bitwise AND/OR and left/right shifts. Change XOR to AND. Ruby has no unsigned right shift operator. |
 | BlockStatement | Replace an ordinary block body with `nil`. |
 | BooleanLiteral | Flip true and false. |
-| CallExpression | Replace calls with `nil` or remove a non-final statement. Exclude implicit module loading calls. |
+| CallExpression | Replace calls with `nil` or remove a non-final statement. Exclude implicit module loading calls. For chains of safe reads without arguments or blocks, prefer the outermost active `nil` edit when skipping the suffix preserves bindings and observable line numbers. |
 | ConditionalExpression | Force condition outcomes, remove case branches, prevent loop entry and neutralize comparison operands in logical expressions. |
 | EqualityOperator | Change comparison boundaries and direction, equality and match operators. Ruby case equality changes to ordinary equality. |
 | LogicalOperator | Swap `&&` / `||` and `and` / `or`. Ruby has no JavaScript nullish coalescing operator. |

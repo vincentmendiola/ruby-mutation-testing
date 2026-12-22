@@ -128,7 +128,7 @@ pub fn generate_with_options(
     generate_filtered(path, source, rails, version, |_| Ok(()))
 }
 
-/// Apply project filters before choosing between equivalent predicate edits.
+/// Apply project filters before choosing between equivalent edits.
 pub fn generate_filtered(
     path: &str,
     source: &str,
@@ -162,6 +162,7 @@ pub fn generate_filtered(
         parents: vec![],
         edits: vec![],
         and_calls: vec![],
+        safe_calls: vec![],
         bindings: Default::default(),
     };
     catalog.visit(&result.node());
@@ -245,24 +246,25 @@ pub fn generate_filtered(
         }
     }
     select(&mut edits)?;
-    if !catalog.and_calls.is_empty() {
-        let active: HashSet<_> = edits
+    if !catalog.and_calls.is_empty() || !catalog.safe_calls.is_empty() {
+        let mut active: HashSet<_> = edits
             .iter()
             .filter(|m| {
                 m.ignored.is_none()
-                    && m.operator == "ConditionalExpression"
-                    && m.replacement == "false"
+                    && (m.replacement == "nil"
+                        || (m.operator == "ConditionalExpression" && m.replacement == "false"))
             })
-            .map(|m| (m.start, m.end))
+            .map(|m| (m.start, m.end, m.replacement.as_str()))
             .collect();
-        let line_sensitive = code.contains("__LINE__");
         let redundant: HashSet<_> = catalog
             .and_calls
             .into_iter()
-            .filter_map(|(start, end, len)| {
+            .map(|span| (span, "false"))
+            .chain(catalog.safe_calls.into_iter().map(|span| (span, "nil")))
+            .filter_map(|((start, end, len), replacement)| {
                 let skipped = start + len..end;
                 if catalog.bindings.range(skipped.clone()).next().is_some()
-                    || line_sensitive && code[skipped].contains('\n')
+                    || code[skipped].contains('\n')
                 {
                     return None;
                 }
@@ -270,11 +272,18 @@ pub fn generate_filtered(
                     Some((_, regions)) => template_span(regions, start, end)?,
                     None => (start, end),
                 };
-                active.contains(&span).then_some((span.0, span.0 + len))
+                if !active.contains(&(span.0, span.1, replacement)) {
+                    return None;
+                }
+                // Prism visits outer calls first. Carry equivalence through
+                // filtered intermediate links in a safe-navigation chain.
+                active.insert((span.0, span.0 + len, "nil"));
+                Some((span.0, span.0 + len))
             })
             .collect();
         edits.retain(|m| {
-            m.operator != "CallExpression"
+            m.ignored.is_some()
+                || m.operator != "CallExpression"
                 || m.replacement != "nil"
                 || !redundant.contains(&(m.start, m.end))
         });
@@ -412,8 +421,9 @@ struct Catalog<'a, 'pr> {
     context: rails::Context<'pr>,
     parents: Vec<Node<'pr>>,
     edits: Vec<Mutation>,
-    // Predicate start, end and left-call length in compiled Ruby bytes.
+    // Outer start, end and leading call length in compiled Ruby bytes.
     and_calls: Vec<(usize, usize, usize)>,
+    safe_calls: Vec<(usize, usize, usize)>,
     bindings: std::collections::BTreeSet<usize>,
 }
 

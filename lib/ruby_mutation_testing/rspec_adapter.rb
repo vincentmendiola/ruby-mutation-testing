@@ -132,7 +132,8 @@ module RubyMutationTesting
     def example_started(notification)
       example = notification.example
       # RSpec installs metadata-filtered context hooks on the example instance.
-      if @singleton_groups && context_hooks?(example.example_group_instance.singleton_class)
+      instance = example.example_group_instance if @singleton_groups
+      if instance && context_hooks?(instance.singleton_class)
         id = "rspec:#{example.id.delete_prefix("./")}"
         @singleton_groups[id] = id
       end

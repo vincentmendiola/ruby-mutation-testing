@@ -1186,6 +1186,10 @@ fn shared_line_preserves_singleton_context_hooks() -> Result<()> {
         "spec/fee_spec.rb",
         r#"require "age"
 RSpec.configure { |c| c.before(:context, :setup) { $ready = true } }
+RSpec.describe "unavailable" do
+  before(:context) { skip "not installed" }
+  it("never runs") { raise "skipped" }
+end
 RSpec.describe "fee" do
   it("prepares", :setup) { expect(fee(false)).to be_nil }
   it("checks the fee") do

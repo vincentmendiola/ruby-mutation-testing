@@ -19,6 +19,7 @@ module RubyMutationTesting
       finish_after_autorun
       require "minitest/autorun"
       files.each { |file| require File.expand_path(file) }
+      check_reporter_hooks
       names = tests.map { |id| id.delete_prefix("minitest:") }
       names = names_at(locations) unless locations.empty?
       hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
@@ -65,6 +66,18 @@ module RubyMutationTesting
     end
 
     private
+
+    # When minitest-reporters aliases SimpleCov's prepended run, super goes
+    # straight back to run_with_hooks. Each recursion copies all coverage counters.
+    def check_reporter_hooks
+      return unless Minitest::Test.method_defined?(:run_without_hooks)
+
+      original = Minitest::Test.instance_method(:run_without_hooks)
+      return unless original.super_method&.original_name == :run_with_hooks
+
+      raise "Recursive minitest-reporters coverage hook. Skip Minitest::Reporters.use! when " \
+            "ENV.key?('RMT_WORKER') and install reporters before SimpleCov.start in normal test runs."
+    end
 
     # Observe only methods selected by Minitest, including generated tests.
     def skip_tests(ids, discovery)

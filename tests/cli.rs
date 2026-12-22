@@ -922,6 +922,58 @@ end
 }
 
 #[test]
+fn minitest_reporters_tracking_loop_fails_before_running_tests_or_retrying() -> Result<()> {
+    let dir = project(
+        CODE,
+        "test/age_test.rb",
+        r#"require "minitest/autorun"
+require "age"
+class Minitest::Test
+  alias run_without_hooks run
+  def run_with_hooks
+    raise "unsafe reporter hook entered twice" if @entered
+    @entered = true
+    File.write(ENV.fetch("ENTERED"), "hook")
+    run_without_hooks
+  end
+  alias run run_with_hooks
+end
+class AgeTest < Minitest::Test
+  def test_adult = File.write(ENV.fetch("ENTERED"), "test")
+end
+"#,
+    )?;
+    let markers = tempfile::tempdir()?;
+    let entered = markers.path().join("entered");
+    let output = cli(dir.path())?
+        .env("ENTERED", &entered)
+        .args(["run", "--verbose", "--retries", "2"])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    ensure!(
+        output.status.code() == Some(2)
+            && stderr.contains("minitest-reporters")
+            && stderr.contains("RMT_WORKER")
+            && !stderr.contains("retrying")
+            && !entered.exists(),
+        "{stderr}"
+    );
+
+    // The same aliases without the prepended tracker are safe.
+    let safe = cli(dir.path())?
+        .env("ENTERED", &entered)
+        .args(["run", "--dry-run-only", "--coverage", "off"])
+        .output()?;
+    ensure!(
+        safe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&safe.stderr)
+    );
+    assert_eq!(fs::read_to_string(entered)?, "test");
+    Ok(())
+}
+
+#[test]
 fn imported_minitest_exclusions_require_an_observed_id() -> Result<()> {
     let dir = project(CODE, "test/age_test.rb", MINI)?;
     let root = dir.path();

@@ -830,6 +830,92 @@ const RECEIPT: &str =
     "def receipt(price)\n  {\n    subtotal: price,\n    total: price + 2,\n  }\nend\n";
 
 #[test]
+fn declaration_defaults_select_only_omitted_arguments_locally_and_on_import() -> Result<()> {
+    let dir = project(
+        "def fee(pos = true, kw: true, unused: true)\n  [pos, kw, unused]\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("explicit") { expect(fee(false, kw: false, unused: false)).to eq([false, false, false]) }
+  it("positional") { expect(fee(kw: false, unused: false)).to eq([true, false, false]) }
+  it("keyword") { expect(fee(false, unused: false)).to eq([false, true, false]) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
+        let cases = mutants(
+            root,
+            &[
+                &[
+                    "--static",
+                    "ignore",
+                    "--no-bail",
+                    "--mutate",
+                    "lib/age.rb:1",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        )?;
+        assert_eq!(cases.len(), 6, "{cases:?}");
+        for (i, edit) in cases.iter().enumerate() {
+            if i >= 4 {
+                assert_eq!(edit["status"], "NoCoverage", "{edit}");
+            } else {
+                assert_eq!(edit["status"], "Killed", "{edit}");
+                assert_eq!(edit["testsCompleted"], 1, "{edit}");
+                assert_eq!(
+                    edit["coveredBy"],
+                    serde_json::json!([format!("rspec:spec/fee_spec.rb[1:{}]", i / 2 + 2)])
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn declaration_defaults_preserve_setup_and_startup_hits() -> Result<()> {
+    let dir = project(
+        "def fee(extra: true)\n  extra\nend\n",
+        "spec/fee_spec.rb",
+        r#"require "age"
+RSpec.describe "fee" do
+  it("direct") { expect(fee).to eq(true) }
+  context "shared fee" do
+    before(:context) { @fee = fee }
+    it("shared") { expect(@fee).to eq(true) }
+  end
+end
+"#,
+    )?;
+    let args = [
+        "--mutate",
+        "lib/age.rb:1",
+        "--static",
+        "ignore",
+        "--no-bail",
+    ];
+    let cases = mutants(dir.path(), &args)?;
+    assert_eq!(cases.len(), 2);
+    for edit in cases {
+        assert_eq!(edit["testsCompleted"], 2, "{edit}");
+        assert!(edit.get("coveredBy").is_none(), "{edit}");
+    }
+    fs::write(
+        dir.path().join(SOURCE),
+        "def fee(extra: true)\n  extra\nend\nFEE = fee\n",
+    )?;
+    let cases = mutants(dir.path(), &args)?;
+    assert_eq!(cases.len(), 2);
+    assert!(cases.iter().all(|m| m["status"] == "Ignored"), "{cases:?}");
+    Ok(())
+}
+
+#[test]
 fn counterless_hash_selects_only_the_charging_example_locally_and_on_import() -> Result<()> {
     let dir = project(
         RECEIPT,

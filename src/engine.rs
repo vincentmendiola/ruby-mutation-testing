@@ -27,6 +27,14 @@ fn ignored_fallback(o: &Options, c: &Coverage, site: &Site) -> bool {
         && c.ignored(&site.path, site.line, site.end_line)
 }
 
+// MRI counts the definition even when every call supplies the argument.
+fn probe_default(o: &Options, site: &Site) -> bool {
+    o.coverage == CoverageMode::PerTest
+        && !o.in_place
+        && site.path.ends_with(".rb")
+        && site.edit.default_definition_line == Some(site.line)
+}
+
 fn keys(c: &Coverage, site: &Site) -> Result<Vec<String>> {
     let mut keys = BTreeSet::new();
     let mut any = false;
@@ -74,6 +82,8 @@ async fn narrow(
             Some("original full suite (static mutation)")
         } else if ignored_fallback(o, coverage, site) {
             Some("original full suite (ignored coverage fallback)")
+        } else if probe_default(o, site) {
+            Some("original full suite (method default)")
         } else if coverage.counterless(&site.path, site.line, site.end_line) {
             Some("original full suite (counterless expression)")
         } else {
@@ -279,10 +289,6 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         if let Some(c) = &coverage
             && !site.edit.static_site
         {
-            let counterless = c.counterless(&site.path, site.line, site.end_line);
-            if counterless {
-                needs_probe.insert(site.index);
-            }
             if (site.line..=site.end_line).any(|line| startup.reached(&site.path, line)) {
                 uncertain.insert(site.index);
             }
@@ -295,13 +301,18 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                         .clone();
                 }
             } else {
+                let probe =
+                    probe_default(o, site) || c.counterless(&site.path, site.line, site.end_line);
+                if probe {
+                    needs_probe.insert(site.index);
+                }
                 let contexts = keys(c, site)?;
                 if contexts.iter().any(|s| s == "<static>") {
                     // A method definition and its body can occupy one line. A
                     // load-time line hit alone cannot tell which expression ran.
                     uncertain.insert(site.index);
-                } else if counterless {
-                    // Validate imported array entry locations even though only
+                } else if probe {
+                    // Validate imported locations even though only
                     // the switch can prove which tests reached this expression.
                     if !contexts.iter().any(|key| key == "*") {
                         c.matching(&contexts, &tests)?;
@@ -372,7 +383,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         let Some((code, placed)) = mutate::instrument_partial(source, &edits) else {
             continue;
         };
-        // Count only switches with no line counter, and only in the disabled
+        // Count switches without reliable line evidence only in the disabled
         // baseline. Keep the actual preloader source free of tracing calls.
         let disabled = if placed.iter().any(|id| needs_probe.contains(id)) {
             request["track_probes"] = json!(per_test);
@@ -462,9 +473,9 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 continue;
             }
             if let Some(total) = hits {
-                let counterless = needs_probe.remove(&i);
+                let measured = needs_probe.remove(&i);
                 // Do not narrow on partial evidence from suite hooks or other threads.
-                if counterless
+                if measured
                     && per_test
                     && total > 0
                     && let Some(counts) = probes.get(&i)

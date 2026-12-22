@@ -6,6 +6,7 @@ use ruby_mutation_testing::mutate::Mutation;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    io::BufReader,
     path::Path,
     process::{Command, Stdio},
 };
@@ -50,7 +51,7 @@ fn call(o: &Options, hook: &str, arguments: impl Serialize) -> Result<Value> {
     let status = child.wait()?;
     ensure!(status.success(), "{hook} plugin failed ({status})");
     write?;
-    Ok(serde_json::from_reader(output)?)
+    Ok(serde_json::from_reader(BufReader::new(output))?)
 }
 
 pub fn ignore(o: &Options, path: &str, source: &str, edits: &mut [Mutation]) -> Result<()> {

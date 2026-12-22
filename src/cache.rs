@@ -290,7 +290,8 @@ impl Cache {
             ..Snapshot::default()
         };
         if path.try_exists()? {
-            let old: Snapshot = serde_json::from_reader(File::open(&path)?).with_context(|| {
+            let reader = BufReader::new(File::open(&path)?);
+            let old: Snapshot = serde_json::from_reader(reader).with_context(|| {
                 format!(
                     "invalid incremental file {}; move it aside and retry",
                     path.display()

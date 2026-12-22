@@ -41,6 +41,11 @@ Dir.mktmpdir do |dir|
     run(files: %w[case_spec.rb hooks_spec.rb], exclude_tag: ["slow"], progress: "progress")
     raise unless File.read("progress").start_with?("1 1 ")
 
+    # Explicit IDs still override metadata exclusions when extra setup files load.
+    File.write("case_spec.rb", <<~RUBY)
+      RSpec.configure { |config| config.filter_run_excluding hidden: true }
+      RSpec.describe("case") { it("runs", :hidden) { raise unless ENV["LOADED"] == "yes" } }
+    RUBY
     id = "rspec:case_spec.rb[1:1]"
     results = run(files: %w[case_spec.rb hooks_spec.rb], tests: [id], full_suite: true, exclude_tag: ["slow"])
     raise results.inspect unless results == [[id, "passed"]]

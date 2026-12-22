@@ -3170,6 +3170,47 @@ fn rejects_overlapping_worker_databases() -> Result<()> {
 }
 
 #[test]
+fn imported_incremental_selection_invalidates_when_scope_adds_suite_setup() -> Result<()> {
+    let dir = project(
+        &format!("{CODE}LIMIT = 18\n"),
+        "spec/age_spec.rb",
+        &SPEC.replace("true, 18", "true, $age || 19"),
+    )?;
+    let root = dir.path();
+    fs::write(
+        root.join("spec/setup_spec.rb"),
+        "RSpec.configure { |c| c.before(:suite) { $age = 18 } }\n",
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let boundary = |scope: &str| -> Result<Value> {
+        mutants(
+            root,
+            &[
+                "--incremental",
+                "--coverage-file",
+                "coverage/coverage.json",
+                "--static",
+                "run",
+                "--mutate",
+                scope,
+            ],
+        )?
+        .into_iter()
+        .find(|m| m["replacement"] == ">")
+        .context("comparison")
+    };
+    let narrow = boundary("lib/age.rb:2")?;
+    assert_eq!(narrow["status"], "Survived", "{narrow}");
+    // The static constant forces a full baseline, including the setup-only file.
+    let expanded = boundary("lib/age.rb:2,lib/age.rb:4")?;
+    assert_eq!(expanded["coveredBy"], narrow["coveredBy"]);
+    assert_ne!(expanded["reused"], true, "{expanded}");
+    assert_eq!(expanded["status"], "Killed", "{expanded}");
+    Ok(())
+}
+
+#[test]
 fn imported_shared_definition_runs_each_consumer_only() -> Result<()> {
     let spec = r#"require_relative "support/shared"
 RSpec.describe "age" do
@@ -3189,7 +3230,8 @@ end
     )?;
     fs::write(
         root.join("spec/unrelated_spec.rb"),
-        r#"RSpec.describe("unrelated") { it("must skip") { raise "unexpected execution" } }"#,
+        r#"RSpec.configure { |c| c.before(:suite) { raise "unexpected execution of unrelated hook" } }
+RSpec.describe("unrelated") { it("must skip") { raise "unexpected execution" } }"#,
     )?;
     for args in [
         vec!["init", "-q"],
@@ -3229,7 +3271,7 @@ end
         log.contains("baseline discovery")
             && log.contains("baseline original (discovered examples)")
             && log.lines().any(
-                |line| line.contains("baseline instrumented files=3 started")
+                |line| line.contains("baseline instrumented files=2 started")
                     && line.contains("selected=2")
             ),
         "{log}"
@@ -3275,7 +3317,7 @@ end
     );
     assert_eq!(boundary["testsCompleted"], 1);
 
-    // The unrelated example fails if a missing context forces a full baseline.
+    // The unrelated hook fails if a missing context forces a full baseline.
     fs::write(
         root.join("coverage.json"),
         coverage.to_string().replace("shared.rb:3", "shared.rb:99"),

@@ -38,6 +38,7 @@ module RubyMutationTesting
     def filter(ids, tags, only)
       return if !only && (ids + tags).empty?
 
+      @load_files = !only.nil?
       @excluded = {}
       tags = tags.map(&:to_sym)
       reject_examples do |example|
@@ -89,13 +90,20 @@ module RubyMutationTesting
         %i[before after].any? { hooks.send(:all_hooks_for, it, :context).any? }
     end
 
+    def spec_paths(files, tests)
+      return files if tests.empty?
+
+      ids = tests.map { |id| id.delete_prefix("rspec:") }
+      @load_files ? files + ids : ids
+    end
+
     def run(files, tests, bail, locations)
       reporter = RSpec.configuration.reporter.extend(SuiteFailure)
       reporter.register_listener(self, :start, :example_started, :example_finished)
       unless locations.empty?
         RSpec.configuration.filter_run_excluding(location: ->(site) { !locations.include?(site.delete_prefix("./")) })
       end
-      paths = tests.empty? ? files : tests.map { |id| id.delete_prefix("rspec:") }
+      paths = spec_paths(files, tests)
       code = run_specs(reporter, [bail ? "--fail-fast" : "--no-fail-fast", *paths])
       record_exclusions
       raise_suite_failure(reporter.suite_failure)

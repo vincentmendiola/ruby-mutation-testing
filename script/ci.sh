@@ -28,6 +28,19 @@ fi
 
 gem install --conservative --no-document minitest:6.1.0 rspec-core:3.13.7 rspec-expectations:3.13.6 simplecov:1.3.2 railties:8.1.4.1
 gem install --conservative --no-document activerecord:8.1.4.1 sqlite3:2.10.2
+if [ "$1" = verify-darwin ]; then
+  test "$(uname -m)" = arm64
+  expected=$(ruby -e 'print Gem::Specification.load("ruby-mutation-testing.gemspec").file_name')
+  (
+    cd pkg
+    set -- *.gem
+    test "$#" -eq 1
+    test "$1" = "$expected"
+    test "$(shasum -a 256 "$1")" = "$(cat "$1.sha256")"
+  )
+  gem install --no-document json_schemer:2.5.0
+  exec ruby test/package.rb
+fi
 if [ "$1" = benchmark ]; then
   # Time one optimized Linux executable, without creating or installing a gem.
   cargo build --locked --release

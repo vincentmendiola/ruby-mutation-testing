@@ -46,6 +46,11 @@ def install_project(dir, gemfile)
   CODE
 
   system("bundle", "install", "--local", "--no-cache", exception: true)
+  verify = <<~RUBY
+    installed = Gem.loaded_specs.fetch("ruby-mutation-testing").cache_file
+    abort "Installed a different gem" unless FileUtils.compare_file(ARGV.first, installed)
+  RUBY
+  system("bundle", "exec", "ruby", "-rfileutils", "-e", verify, gemfile, exception: true)
 end
 
 def run_standalone

@@ -421,6 +421,10 @@ impl<'pr> Visit<'pr> for Catalog<'_, 'pr> {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
         // Module paths are dependency declarations, not string data.
         if dependency(node) {
+            // The skipped arguments may still bind locals or implicit parameters.
+            if !self.and_calls.is_empty() {
+                self.bindings.insert(node.location().start() as usize);
+            }
             return;
         }
         ruby_prism::visit_call_node(self, node);

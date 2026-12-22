@@ -256,6 +256,8 @@ fn only_the_left_call_of_a_complete_and_predicate_matches_false() {
         "run if record.ready? && (value in [saved])",
         "-> { run if record.ready? && _1 }",
         "-> { run if record.ready? && it.active? }",
+        "-> { run if record.ready? && require(_1) }",
+        "run if record.ready? && require(path = 'x')",
         "run if record.ready? &&\n  record.active?\nputs __LINE__",
         "# RMT disable next-line ConditionalExpression\nrun if record.ready? && record.active?",
     ] {

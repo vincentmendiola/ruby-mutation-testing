@@ -178,9 +178,16 @@ fn select_prefix(
         }
     }
     ensure!(remaining.is_empty(), "selection");
-    let mut selected = passes.swap_remove(index);
-    selected.0.truncate(discovery.len());
-    Ok(selected)
+    let (mut tests, mut elapsed, startup) = passes.swap_remove(index);
+    // Keep setup and a millisecond of rounding slack per discarded example.
+    // Otherwise a slow suffix becomes apparent boot time for every mutant.
+    for test in tests.iter().skip(discovery.len()) {
+        elapsed = elapsed
+            .checked_sub(Duration::from_millis(test.duration_ms.saturating_sub(1)))
+            .context("timings")?;
+    }
+    tests.truncate(discovery.len());
+    Ok((tests, elapsed, startup))
 }
 
 pub async fn load(
@@ -264,4 +271,29 @@ pub async fn load(
         return super::combine(&sources, discovery, [Ok(selected)].into_iter());
     }
     super::combine(&sources, discovery, passes)
+}
+
+#[test]
+fn prefix_deadline_keeps_boot_time_without_the_slow_tail() -> Result<()> {
+    let example = |line, duration_ms| Test {
+        id: format!("rspec:spec/age_spec.rb[1:{line}]"),
+        file: "spec/age_spec.rb".into(),
+        name: format!("age {line}"),
+        status: "passed".into(),
+        line,
+        duration_ms,
+        message: None,
+    };
+    let tests = vec![example(1, 10), example(2, 300_000), example(3, 0)];
+    let pass = (tests, Duration::from_millis(300_110), Startup::default());
+    let (selected, elapsed, _) = select_prefix(
+        vec![pass],
+        0,
+        &HashSet::new(),
+        &[example(1, 0)],
+        &json!(["spec/age_spec.rb:1"]),
+    )?;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(elapsed, Duration::from_millis(111));
+    Ok(())
 }

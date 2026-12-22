@@ -26,8 +26,9 @@ module RubyMutationTesting
       end
     end
 
-    def initialize(runner)
+    def initialize(runner, track_hooks: false)
       @runner = runner
+      @singleton_groups = {} if track_hooks
       RSpec.configuration.singleton_class.prepend(SuiteExit)
       @root = "#{Dir.pwd}/"
     end
@@ -73,15 +74,19 @@ module RubyMutationTesting
     def context_groups
       groups = {}
       RSpec.world.example_groups.flat_map(&:descendants).each do |group|
-        hooks = group.hooks
-        next if hooks.respond_to?(:all_hooks_for, true) &&
-                %i[before after].all? { hooks.send(:all_hooks_for, it, :context).empty? }
+        next unless context_hooks?(group)
 
         group.descendant_filtered_examples.each do |example|
           groups["rspec:#{example.id.delete_prefix("./")}"] = group.id
         end
       end
-      groups
+      groups.merge!(@singleton_groups)
+    end
+
+    def context_hooks?(group)
+      hooks = group.hooks
+      !hooks.respond_to?(:all_hooks_for, true) ||
+        %i[before after].any? { hooks.send(:all_hooks_for, it, :context).any? }
     end
 
     def run(files, tests, bail, locations)
@@ -139,8 +144,15 @@ module RubyMutationTesting
     end
 
     def example_started(notification)
-      @runner.progress { "rspec:#{notification.example.id.delete_prefix("./")}" }
-      @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }
+      example = notification.example
+      # RSpec installs metadata-filtered context hooks on the example instance.
+      instance = example.example_group_instance if @singleton_groups
+      if instance && context_hooks?(instance.singleton_class)
+        id = "rspec:#{example.id.delete_prefix("./")}"
+        @singleton_groups[id] = id
+      end
+      @runner.progress { "rspec:#{example.id.delete_prefix("./")}" }
+      @runner.start_example { "rspec:#{example.id.delete_prefix("./")}" }
     end
 
     def example_finished(notification)

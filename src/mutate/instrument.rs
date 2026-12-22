@@ -53,11 +53,11 @@ pub(super) fn switch_source(
     };
     for &(id, m) in mutations {
         if !m.static_site
-            && let Some(opener) = &m.heredoc_opener
+            && let Some(span) = &m.probe_span
         {
             sites.fragments.push(ExpressionProbe {
-                start: opener.start,
-                end: opener.end,
+                start: span.start,
+                end: span.end,
                 ids: vec![id],
             });
             continue;
@@ -169,7 +169,6 @@ struct Sites<'a, 'pr> {
     fragments: Vec<ExpressionProbe>,
     erb_heredoc_lines: BTreeMap<usize, usize>,
     stack: Vec<(NodeRange, Node<'pr>)>,
-    bindings: std::collections::BTreeSet<usize>,
 }
 type NodeRange = Option<(usize, usize)>;
 
@@ -201,55 +200,10 @@ fn needs_parent(op: &str, parent: &Node) -> bool {
     }
 }
 
-impl Sites<'_, '_> {
-    // A normal switch would duplicate newlines. Probe only a complete
-    // keyword value with its own closing delimiter, so no nested switch
-    // shares its end offset. Leave the mutation itself for fresh Ruby.
-    fn keyword_probe(&self, node: &Node) -> Option<ExpressionProbe> {
-        let [.., (_, Node::KeywordHashNode { .. }), (_, pair)] = self.stack.as_slice() else {
-            return None;
-        };
-        let loc = node.location();
-        let value = pair.as_assoc_node()?.value().location();
-        if value.start() != loc.start()
-            || value.end() != loc.end()
-            || loc.start_line() == loc.end_line()
-        {
-            return None;
-        }
-        let operator = match node {
-            Node::HashNode { .. } => "ObjectLiteral",
-            Node::CallNode { .. } if node.as_call_node()?.closing_loc()?.end() == loc.end() => {
-                "CallExpression"
-            }
-            _ => return None,
-        };
-        let (start, end) = (loc.start() as usize, loc.end() as usize);
-        // Removing a binding can change how Ruby parses later reads even
-        // in tests that never evaluate this value.
-        if self.bindings.range(start..end).next().is_some() {
-            return None;
-        }
-        let &(id, _) = self
-            .pending
-            .get(&start)?
-            .iter()
-            .find(|(_, edit)| edit.operator == operator && edit.end == end)?;
-        Some(ExpressionProbe {
-            start,
-            end,
-            ids: vec![id],
-        })
-    }
-}
-
 impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
         use Node::*;
         let loc = node.location();
-        if rules::binds_local(&node) {
-            self.bindings.insert(loc.start() as usize);
-        }
         // A switch copies the enclosing expression into its alternative. A
         // second opener would consume the next heredoc even while disabled.
         if heredoc_close(&node).is_some() {
@@ -323,12 +277,8 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
     fn visit_branch_node_leave(&mut self) {
         let (range, node) = self.stack.pop().unwrap();
         let Some((start, end)) = range else {
-            if self.regions.is_some() {
-                return;
-            }
-            if let Some(probe) = self.keyword_probe(&node) {
-                self.fragments.push(probe);
-            } else if let Some(string) = node.as_interpolated_string_node()
+            if self.regions.is_none()
+                && let Some(string) = node.as_interpolated_string_node()
                 && string.opening_loc().is_none()
                 && text(&node.location()).contains('\n')
                 && string

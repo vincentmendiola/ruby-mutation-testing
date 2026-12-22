@@ -2196,7 +2196,10 @@ fn multiline_keyword_values_require_example_scoped_visits() -> Result<()> {
 RSpec.describe Event do
   it("saves") { Event.new.save(status: :done, data: {ok: 1, errors: []}) }
   it("logs") { Event.new.log(status: :done, data: {}) }
-  it("is unrelated") { expect(1).to eq(1) }
+  it("checks later locations") do
+    expect(Event.instance_method(:later).source_location.last).to eq(26)
+    expect(Event.new.later).to eq(26)
+  end
 end
 "#;
     let dir = project(
@@ -2224,6 +2227,8 @@ end
       ),
     )
   end
+
+  def later = __LINE__
 end
 "#,
         "spec/event_spec.rb",

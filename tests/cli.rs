@@ -5547,3 +5547,90 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn parallel_preparation_checks_hidden_rails_databases_across_workers() -> Result<()> {
+    let spec = SPEC.replace("expect(", r#"record_worker if ENV["WORKERS"]; expect("#);
+    let dir = project(CODE, "spec/age_spec.rb", &spec)?;
+    let root = dir.path();
+    fs::write(root.join("spec/other_spec.rb"), spec)?;
+    fs::create_dir(root.join("config"))?;
+    fs::write(
+        root.join("config/database.yml"),
+        r#"test:
+  primary:
+    adapter: postgresql
+    database: shop_test<%= ENV["TEST_ENV_NUMBER"] %>
+  primary_replica:
+    adapter: postgresql
+    database: shop_test<%= ENV["TEST_ENV_NUMBER"] %>
+    replica: true
+  archive:
+    adapter: postgresql
+    database: <%= ENV["OVERLAP"] && ENV["TEST_ENV_NUMBER"] == "2" ? "shop_test" : "archive_test#{ENV['TEST_ENV_NUMBER']}" %>
+    database_tasks: false
+"#,
+    )?;
+    fs::write(
+        root.join("config/environment.rb"),
+        r#"require "active_record"
+require "erb"
+require "yaml"
+ActiveRecord::Base.configurations = YAML.safe_load(ERB.new(File.read("config/database.yml")).result)
+def record_worker
+  worker = ENV.fetch("RMT_WORKER")
+  primary = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
+  raise unless primary.database == (worker == "2" ? "shop_test2" : "shop_test")
+  File.write(File.join(ENV.fetch("WORKERS"), worker), Process.pid)
+end
+"#,
+    )?;
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for overlap in [false, true] {
+        let workers = tempfile::tempdir()?;
+        let mut cmd = cli(root)?;
+        cmd.env_remove("DATABASE_URL")
+            .env("TEST_ENV_NUMBER", "")
+            .env("WORKERS", workers.path())
+            .env("RMT_RUN_ID", "123")
+            .env("RMT_RUN_ATTEMPT", "1")
+            .env_remove("OVERLAP")
+            .args([
+                "run",
+                "--rails",
+                "--prepare-baseline",
+                "reports/original.json",
+                "--baseline-workers",
+                "2",
+                "--shard",
+                "1/2",
+                "--baseline-resource",
+                "TEST_ENV_NUMBER={parallel_tests}",
+                "--reporters",
+                "progress-compact,json",
+                "--concurrency",
+                "1",
+                "--coverage-file",
+                "coverage/coverage.json",
+            ]);
+        if overlap {
+            cmd.env("OVERLAP", "1");
+        }
+        let output = cmd.output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{stderr}");
+        let ran = |id: &str| workers.path().join(id).exists();
+        if overlap {
+            assert!(
+                stderr.contains("workers=1 reason=database-overlap"),
+                "{stderr}"
+            );
+            assert!(ran("0") && !ran("1") && !ran("2"));
+        } else {
+            assert!(!ran("0") && ran("1") && ran("2"), "{stderr}");
+            fs::remove_file(root.join("reports/original.json"))?;
+        }
+    }
+    Ok(())
+}

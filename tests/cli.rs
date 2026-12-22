@@ -4086,13 +4086,28 @@ end
     let root = dir.path();
     let other = "lib/next_age.rb";
     fs::write(root.join(other), source.replace("age", "next_age"))?;
-    let discovered: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+    fs::create_dir(root.join("test"))?;
+    fs::write(
+        root.join("test/age_test.rb"),
+        r#"require "minitest/autorun"
+require "age"
+require "next_age"
+class AgeTest < Minitest::Test
+  def test_increments = assert_equal 4, next_age(age(2))
+end
+"#,
+    )?;
+    init_project(root)?;
+    let discovered: Value =
+        serde_json::from_slice(&run(root, &["discover", "--runner", "rspec"])?.stdout)?;
     let execute = |ids: &str, output: &str| -> Result<()> {
         fs::write(root.join("ids"), ids)?;
         run(
             root,
             &[
                 "run",
+                "--runner",
+                "rspec",
                 "--ids-file",
                 "ids",
                 "--exclude",
@@ -4143,6 +4158,56 @@ end
     assert_eq!(cluster["files"], serde_json::json!([SOURCE, other]));
     let replay: Vec<String> = serde_json::from_value(cluster["mutationIds"].clone())?;
     assert_eq!(replay, ids);
+
+    // Minitest kills both edits with recorded candidates. Combining drops
+    // coveredBy, but must preserve only the original RSpec cluster.
+    run(
+        root,
+        &[
+            "run",
+            "--runner",
+            "minitest",
+            "--shard",
+            "1/1",
+            "--exclude",
+            "MethodBody,NumericLiteral",
+            "--ignored-coverage",
+            "fallback",
+            "--output",
+            "reports/mini",
+        ],
+    )?;
+    let mini = "reports/mini/mutation.json";
+    let part: Value = serde_json::from_slice(&fs::read(root.join(mini))?)?;
+    for path in [SOURCE, other] {
+        assert!(
+            part["files"][path]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["status"] == "Killed"
+                    && m["coveredBy"].as_array().is_some_and(|ids| !ids.is_empty()))
+        );
+    }
+    run(
+        root,
+        &[
+            "combine",
+            mini,
+            "reports/one/mutation.json",
+            "reports/two/mutation.json",
+            "--reporters",
+            "json",
+            "--threshold",
+            "100",
+        ],
+    )?;
+    let combined: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    assert_eq!(
+        combined["fallbackFailureClusters"],
+        serde_json::json!([cluster])
+    );
+
     execute(&replay.join("\n"), "reports/replay")?;
     let rerun: Value =
         serde_json::from_slice(&fs::read(root.join("reports/replay/mutation.json"))?)?;

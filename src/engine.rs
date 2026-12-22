@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ruby_mutation_testing::{
     Test,
-    coverage::{Coverage, Startup},
+    coverage::{ContextIndex, Coverage, Startup},
     mutate,
 };
 use serde_json::{Value, json};
@@ -260,19 +260,14 @@ fn costs(
     coverage: &Coverage,
     original: &crate::baseline::Original,
 ) -> Result<Vec<(String, u128)>> {
-    let mut contexts: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut full = 0;
+    let passing = original
+        .tests
+        .iter()
+        .enumerate()
+        .filter(|(_, test)| test.status == "passed");
+    let contexts = ContextIndex::locations(passing.clone());
     let duration = |index: usize| u128::from(original.tests[index].duration_ms.max(1));
-    for (index, test) in original.tests.iter().enumerate() {
-        if test.status != "passed" {
-            continue;
-        }
-        full += duration(index);
-        let location = format!("{}:{}", test.file, test.line);
-        for key in std::iter::once(location.as_str()).chain(test.coverage_aliases()) {
-            contexts.entry(key.to_owned()).or_default().push(index);
-        }
-    }
+    let full: u128 = passing.map(|(index, _)| duration(index)).sum();
     let mut estimates = Vec::with_capacity(sites.len());
     for site in sites {
         let time = if !site.pending()
@@ -382,6 +377,7 @@ async fn baseline(
     };
     let mut timeout_ms = suite_timeout(elapsed);
     let mut shared_probe_timeout_ms = 0;
+    let index = std::cell::LazyCell::new(|| ContextIndex::new(&tests));
     if !tests.iter().any(|t| t.status == "passed") {
         ensure!(
             o.prepare_baseline.is_none(),
@@ -394,7 +390,7 @@ async fn baseline(
                 && !site.edit.static_site
                 && !ignored_fallback(o, c, site)
             {
-                c.matching(&keys(c, site)?, &tests)?;
+                index.validate(&keys(c, site)?)?;
             }
             site.status("NoCoverage", "No eligible tests reached this line");
             site.record["coveredBy"] = json!([]);
@@ -450,7 +446,9 @@ async fn baseline(
                 if !o.no_bail {
                     ids = file_tests
                         .entry(site.path.clone())
-                        .or_insert_with(|| c.covering_files(&site.path, &tests, &project.tests))
+                        .or_insert_with(|| {
+                            c.covering_files_indexed(&site.path, &index, &project.tests)
+                        })
                         .clone();
                 }
             } else {
@@ -468,10 +466,10 @@ async fn baseline(
                     // Validate imported locations even though only
                     // the switch can prove which tests reached this expression.
                     if !contexts.iter().any(|key| key == "*") {
-                        c.matching(&contexts, &tests)?;
+                        index.validate(&contexts)?;
                     }
                 } else {
-                    let mut matched = c.matching(&contexts, &tests)?;
+                    let mut matched = index.matching(&contexts)?;
                     matched.retain(|id| !inactive.contains(id));
                     matched.sort();
                     // Only instrument shared lines where control flow can skip the edit.
@@ -513,6 +511,7 @@ async fn baseline(
                 .push(site.index);
         }
     }
+    drop(index);
     if !fallbacks.is_empty() {
         o.log(
             Level::Info,

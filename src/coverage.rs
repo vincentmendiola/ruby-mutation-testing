@@ -132,6 +132,68 @@ impl Test {
     }
 }
 
+pub struct ContextIndex<'a> {
+    tests: &'a [Test],
+    locations: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> ContextIndex<'a> {
+    pub fn new(tests: &'a [Test]) -> Self {
+        Self {
+            tests,
+            locations: Self::locations(tests.iter().enumerate()),
+        }
+    }
+
+    pub fn locations(
+        tests: impl Iterator<Item = (usize, &'a Test)>,
+    ) -> HashMap<String, Vec<usize>> {
+        let mut locations = HashMap::<String, Vec<usize>>::new();
+        for (index, test) in tests {
+            let location = format!("{}:{}", test.file, test.line);
+            for key in std::iter::once(location.as_str()).chain(test.coverage_aliases()) {
+                locations.entry(key.to_owned()).or_default().push(index);
+            }
+        }
+        locations
+    }
+
+    pub fn validate(&self, keys: &[String]) -> Result<()> {
+        let missing: HashSet<_> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|&key| !matches!(key, "*" | "<static>") && !self.locations.contains_key(key))
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "Coverage contexts absent from baseline: {missing:?}"
+        );
+        Ok(())
+    }
+
+    pub fn matching(&self, keys: &[String]) -> Result<Vec<String>> {
+        self.validate(keys)?;
+        if keys
+            .iter()
+            .any(|key| matches!(key.as_str(), "*" | "<static>"))
+        {
+            return Ok(self.tests.iter().map(|test| test.id.clone()).collect());
+        }
+        // Multiple aliases may name the same example. Preserve baseline order.
+        let mut indices: Vec<_> = keys
+            .iter()
+            .flat_map(|key| &self.locations[key])
+            .copied()
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        Ok(indices
+            .into_iter()
+            .map(|i| self.tests[i].id.clone())
+            .collect())
+    }
+}
+
 impl Coverage {
     pub fn report_path(dir_or_file: &Path) -> std::path::PathBuf {
         if dir_or_file.is_dir() {
@@ -291,6 +353,16 @@ impl Coverage {
         tests: &[Test],
         configured: &[String],
     ) -> Option<Vec<String>> {
+        self.covering_files_indexed(path, &ContextIndex::new(tests), configured)
+    }
+
+    pub fn covering_files_indexed(
+        &self,
+        path: &str,
+        index: &ContextIndex<'_>,
+        configured: &[String],
+    ) -> Option<Vec<String>> {
+        let tests = index.tests;
         if self.contexts.is_empty() {
             return None;
         }
@@ -302,7 +374,7 @@ impl Coverage {
             .filter(|(_, bits)| bits.bytes().any(|b| b != b'0'))
             .map(|(&i, _)| self.contexts[i].clone())
             .collect();
-        let ids: HashSet<_> = self.matching(&keys, tests).ok()?.into_iter().collect();
+        let ids: HashSet<_> = index.matching(&keys).ok()?.into_iter().collect();
         if ids.is_empty() {
             return None;
         }
@@ -379,29 +451,7 @@ impl Coverage {
     }
 
     pub fn matching(&self, keys: &[String], tests: &[Test]) -> Result<Vec<String>> {
-        let mut wanted: HashSet<_> = keys.iter().map(String::as_str).collect();
-        let all = wanted.contains("*") || wanted.contains("<static>");
-        let mut matched = HashSet::new();
-        let mut ids = vec![];
-        for test in tests {
-            let location = format!("{}:{}", test.file, test.line);
-            let mut found = all;
-            for key in std::iter::once(location.as_str()).chain(test.coverage_aliases()) {
-                if let Some(&actual) = wanted.get(key) {
-                    matched.insert(actual);
-                    found = true;
-                }
-            }
-            if found {
-                ids.push(test.id.clone());
-            }
-        }
-        wanted.retain(|key| !matched.contains(key) && !matches!(*key, "*" | "<static>"));
-        ensure!(
-            wanted.is_empty(),
-            "Coverage contexts absent from baseline: {wanted:?}"
-        );
-        Ok(ids)
+        ContextIndex::new(tests).matching(keys)
     }
 
     pub fn branch_hits(&self, path: &str, line: usize, column: usize) -> Option<u64> {
@@ -459,6 +509,26 @@ mod tests {
             .collect();
         assert_eq!(coverage.matching(&keys, &examples)?.len(), 2);
         assert!(coverage.matching(&keys, &[]).is_err());
+        let mut mixed = examples.clone();
+        mixed[0].status = "skipped".into();
+        let index = ContextIndex::new(&mixed);
+        let expected = [mixed[0].id.as_str(), mixed[1].id.as_str()];
+        assert_eq!(
+            index.matching(&[
+                mixed[1].id.clone(),
+                "spec/a_spec.rb[1:1]".into(),
+                mixed[1].id.clone()
+            ])?,
+            expected
+        );
+        assert_eq!(
+            index.matching(&[mixed[0].file.clone(), keys[0].clone()])?,
+            expected
+        );
+        for special in ["*", "<static>"] {
+            assert_eq!(index.matching(&[special.into()])?, expected);
+            assert!(index.matching(&[special.into(), "missing".into()]).is_err());
+        }
         assert_eq!(coverage.branch_hits("app.rb", 4, 6), Some(0));
         assert_eq!(coverage.branch_hits("app.rb", 4, 7), None);
         for invalid in [json!([]), json!(null)] {

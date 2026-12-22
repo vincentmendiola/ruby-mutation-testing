@@ -3422,6 +3422,10 @@ fn rails_named_worker_databases() -> Result<()> {
     )?;
     let root = dir.path();
     fs::create_dir(root.join("config"))?;
+    for name in ["log", "tmp"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("sentinel"), "private")?;
+    }
     let yaml = root.join("config/database.yml");
     fs::write(
         &yaml,
@@ -3444,6 +3448,13 @@ class Shop < Rails::Application
   config.root = Dir.pwd
   config.eager_load = false
   config.active_record.maintain_test_schema = false
+  initializer "shop.runtime", before: :initialize_logger do
+    %w[log tmp].each do |name|
+      dir = Rails.root.join(name)
+      raise "copied runtime files" if dir.join("sentinel").exist?
+      File.write(dir.join("boot"), "ready")
+    end
+  end
 end
 Shop.initialize!
 class Catalog < ActiveRecord::Base
@@ -3484,6 +3495,13 @@ Catalog.connected_to(role: :reading) { check(Catalog, "replica", worker) }
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    for name in ["log", "tmp"] {
+        assert_eq!(
+            fs::read_to_string(root.join(name).join("sentinel"))?,
+            "private"
+        );
+        assert!(!root.join(name).join("boot").exists());
+    }
     for id in 0..=2 {
         for name in ["shop", "catalog", "replica"] {
             ensure!(

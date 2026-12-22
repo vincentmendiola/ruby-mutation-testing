@@ -1,4 +1,4 @@
-name: Darwin cross-build trial
+name: Build Darwin candidate
 "on":
   workflow_dispatch:
     inputs:
@@ -6,12 +6,7 @@ name: Darwin cross-build trial
         description: Build on Intel macOS with Clang or Linux ARM64 with Zig
         type: choice
         options: [macos-15-intel, macos-26-intel, ubuntu-24.04-arm]
-        default: macos-15-intel
-      apple:
-        description: Apple Silicon verifier
-        type: choice
-        options: [macos-15, macos-26]
-        default: macos-15
+        default: ubuntu-24.04-arm
 
 permissions:
   contents: read
@@ -45,19 +40,3 @@ jobs:
           path: pkg/
           retention-days: 3
           if-no-files-found: error
-
-  verify:
-    needs: cross-build
-    runs-on: ${{ inputs.apple == 'macos-26' && 'macos-26' || 'macos-15' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        with:
-          ruby-version: '4.0'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: trial-arm64-darwin
-          path: pkg
-      - run: sh script/ci.sh verify-darwin

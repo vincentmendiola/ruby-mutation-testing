@@ -148,25 +148,20 @@ Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If eith
 
 For the first release, register `.github/workflows/publish.yml` as `publish.yml` with [RubyGems Trusted Publishing](https://guides.rubygems.org/trusted-publishing/). Set the repository Actions variable `RUBYGEMS_OWNER` to the numeric account ID shown on the pending publisher page. The publish job uses the `rubygems.org` environment.
 
-Only a release dispatch builds and verifies all five native gems. To publish, dispatch **Test and package** from the release tag and enter the same tag name (for example, `v0.2.16`) in `publish`. The workflow checks the packages and open benchmark issues before requesting credentials.
+### Publish a release
 
-### Retry a release when an Apple Silicon runner is unavailable
-
-For a completed release run, first verify its tag and commit and confirm that the macOS package job never acquired a runner. Check that publication never started and that the version is absent from RubyGems. If any platform was already published, stop and reconcile it before another push.
+On an Apple Silicon Mac, check out the clean release tag and authenticate the GitHub CLI. Use Ruby 4 with the package test dependencies from `script/ci.sh`, including `json_schemer`.
 
 ```sh
-gh run view "$RUN_ID" --json headBranch,headSha,status,jobs --jq '{headBranch,headSha,status,jobs:[.jobs[]|{name,databaseId,conclusion}]}'
+TAG=v0.2.16
+gh workflow run darwin-trial.yml --ref "$TAG" -f builder=ubuntu-24.04-arm
+# Once the run succeeds, use its numeric run ID.
+script/verify-darwin.sh "$RUN_ID"
 ```
 
-Use the `databaseId` of the cancelled `arm64-darwin` job for `MACOS_JOB_ID` and run `gh run rerun --job "$MACOS_JOB_ID"`. [Retrying one job](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) keeps the original commit and successful Linux artifacts. GitHub also reruns dependent jobs, including publication.
+The candidate workflow builds the arm64 gem with Zig on Linux ARM64. Intel macOS is an optional builder. The local script checks the candidate against the tag, verifies its checksum and runs the installation and CLI tests on this Mac. After success, run the printed publication command. It passes the verified run ID and SHA-256 to `publish.yml`.
 
-If the retry also ends without a runner, verify the same conditions again. On tags with the `macos_runner` input, start a fresh dispatch for the unchanged tag with the alternate [GitHub-hosted Apple Silicon image](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). The default is `macos-15`.
-
-```sh
-gh workflow run publish.yml --ref "$TAG" -f publish="$TAG" -f macos_runner=macos-26
-```
-
-A fresh dispatch builds all five packages again. It accepts artifacts only from that run. Both images run the same platform, installation and checksum checks before publication.
+The release workflow imports the exact verified gem and builds the four Linux gems. It checks all five checksums, the Ruby self-test and the open benchmark issue gate before requesting RubyGems credentials. If a release fails, verify that no platform was published before retrying. Reconcile any partial publication first.
 
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 

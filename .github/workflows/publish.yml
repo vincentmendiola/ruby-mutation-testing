@@ -9,11 +9,14 @@ name: Test and package
         description: Select a release tag and enter its full name to publish.
         required: true
         type: string
-      macos_runner:
-        description: GitHub-hosted Apple Silicon image for the release package
-        type: choice
-        default: macos-15
-        options: [macos-15, macos-26]
+      darwin_run:
+        description: Successful Darwin candidate run for this tag
+        required: true
+        type: string
+      darwin_sha256:
+        description: SHA-256 printed by script/verify-darwin.sh on Apple Silicon
+        required: true
+        type: string
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event_name }}
@@ -71,6 +74,9 @@ jobs:
           path: reports/mutation/
 
   package:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'workflow_dispatch' && github.repository == 'yknx4/ruby-mutation-testing' && startsWith(github.ref, 'refs/tags/v') && inputs.publish == github.ref_name
     strategy:
       fail-fast: false
@@ -80,21 +86,32 @@ jobs:
           - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-bookworm', platform: aarch64-linux-gnu }
           - { runner: ubuntu-24.04, image: 'ruby:4.0-alpine3.24', platform: x86_64-linux-musl }
           - { runner: ubuntu-24.04-arm, image: 'ruby:4.0-alpine3.24', platform: aarch64-linux-musl }
-          - runner: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
-            platform: arm64-darwin
+          - { runner: ubuntu-24.04, platform: arm64-darwin }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
-        if: runner.os == 'macOS'
-        with:
-          ruby-version: '4.0'
-      - if: runner.os == 'Linux'
+      - if: matrix.platform != 'arm64-darwin'
         run: docker run --rm -v "$PWD:/app" -w /app ${{ matrix.image }} sh script/ci.sh ${{ matrix.platform }}
-      - if: runner.os == 'macOS'
-        run: sh script/ci.sh ${{ matrix.platform }}
+      - name: Import the locally verified Darwin gem
+        if: matrix.platform == 'arm64-darwin'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.darwin_run }}
+          SHA256: ${{ inputs.darwin_sha256 }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            --jq '[.path,.event,.head_branch,.head_sha,.conclusion] | join(" ")')
+          test "$metadata" = ".github/workflows/darwin-trial.yml workflow_dispatch $GITHUB_REF_NAME $GITHUB_SHA success"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n trial-arm64-darwin -D candidate
+          gem="ruby-mutation-testing-${GITHUB_REF_NAME#v}-arm64-darwin.gem"
+          mkdir pkg
+          mv "candidate/$gem" "candidate/$gem.sha256" pkg/
+          cd pkg
+          test "$(cat "$gem.sha256")" = "$SHA256  $gem"
+          sha256sum --check "$gem.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gem-${{ matrix.platform }}

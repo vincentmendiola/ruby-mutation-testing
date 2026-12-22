@@ -55,7 +55,7 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore \
   --shard "$INDEX/8" --output "reports/shard-$INDEX"
 ```
 
-Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. The original durations feed automatic deadlines. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for all concurrent jobs and workers.
+Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. For a mutation running the entire shared selection, the shard applies `--timeout-factor` and `--timeout-ms` to the slower of the shared original and its own successful instrumented pass. This gives busy shards a fixed deadline that reflects local load. Subsets and `--example-timeout-ms auto` still use the original timings. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for all concurrent jobs and workers.
 
 ### Isolate resources on one machine
 

@@ -763,6 +763,37 @@ fn write_rspec_coverage(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn numbered_workers_keep_local_and_imported_coverage() -> Result<()> {
+    let spec = format!(
+        "raise 'worker number lost' if ENV['RMT_WORKER'] && ENV['TEST_ENV_NUMBER'] != '2'\n{SPEC}"
+    );
+    let dir = project(CODE, "spec/age_spec.rb", &spec)?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    for extra in [&[][..], &["--coverage-file", "coverage/coverage.json"]] {
+        let output = cli(root)?
+            .env("TEST_ENV_NUMBER", "2")
+            .args([
+                "run",
+                "--dry-run-only",
+                "--mutate",
+                "lib/age.rb:2",
+                "--static",
+                "ignore",
+            ])
+            .args(extra)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{extra:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn only_skipped_imported_contexts_are_uncovered_but_an_empty_suite_still_fails() -> Result<()> {
     let suite = SPEC.replace(
         "it(\"checks the boundary\")",

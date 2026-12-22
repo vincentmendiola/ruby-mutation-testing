@@ -136,6 +136,12 @@ ruby test/package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
+Rust unit tests live alongside the code in [src/](src/). [tests/cli.rs](tests/cli.rs) and [tests/editor.rs](tests/editor.rs) exercise the native executable. Ruby tests live in [test/](test/). To run just the numbered-worker regression, use
+
+```sh
+cargo test --locked --test cli numbered_workers_keep_local_and_imported_coverage
+```
+
 PRs run Rust and Ruby tests on Linux, plus strict RuboCop, rustfmt and Clippy. Pushes to `main` also run the tests on Apple Silicon. Linux reuses the test executable to mutation-test the project’s Ruby code. CI caches Cargo dependencies and installed gems.
 
 Only pushes to `main` time the [Rails PR workload](script/benchmark.rb). If either runner’s median reaches 120 seconds, CI opens a [benchmark issue](https://github.com/yknx4/ruby-mutation-testing/labels/benchmark) or adds the measurements to the open one. Close the issue after verifying the fix. Open issues labeled `benchmark` block RubyGems publication. Tags and release dispatches skip the benchmark.

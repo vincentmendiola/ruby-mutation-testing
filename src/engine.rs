@@ -127,7 +127,13 @@ async fn narrow(
     // every instance, then require those exact IDs in the real baseline.
     let discovery = json!({"files":project.tests,"dry_run":true,"bail":false});
     if let Ok(response) = worker
-        .baseline("discovery (shared examples)", discovery, None, None)
+        .baseline(
+            "discovery (shared examples)",
+            "discovery",
+            discovery,
+            None,
+            None,
+        )
         .await
         && let Ok(examples) = original(response, true)
         && let Ok(ids) = coverage.matching(&locations, &examples)
@@ -253,10 +259,28 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     request["files"] = json!(files);
     let dir = tempfile::tempdir()?;
     let capture = o.coverage != CoverageMode::Off;
+    // Coverage and successful switch placement decide whether a second pass runs.
+    let pass = if !capture
+        || o.in_place
+        || !project
+            .sites
+            .iter()
+            .any(|s| s.pending() && !s.edit.static_site)
+    {
+        "1/1"
+    } else {
+        "1/2"
+    };
     let start = Instant::now();
     let mut tests = original(
         worker
-            .baseline(phase, request.clone(), capture.then_some(dir.path()), None)
+            .baseline(
+                phase,
+                pass,
+                request.clone(),
+                capture.then_some(dir.path()),
+                None,
+            )
             .await?,
         imported.is_some(),
     )?;
@@ -448,6 +472,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         let mut response = worker
             .baseline(
                 "instrumented",
+                "2/2",
                 request,
                 Some(branch_dir.path()),
                 Some(&tests),
@@ -569,6 +594,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         tests = original(
             full.baseline(
                 "original full suite rerun (startup mutation)",
+                "rerun",
                 json!({"files":files,"bail":false}),
                 None,
                 None,

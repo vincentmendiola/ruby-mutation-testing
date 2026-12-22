@@ -377,6 +377,40 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
 }
 
 #[test]
+fn compact_progress_distinguishes_baseline_passes() -> Result<()> {
+    let tests = MINI.replace(
+        "assert adult?(true, 18)",
+        "(sleep 1.3; assert adult?(true, 18))",
+    );
+    let dir = project(CODE, "test/age_test.rb", &tests)?;
+    let root = dir.path();
+    let output = run(
+        root,
+        &[
+            "run",
+            "--dry-run-only",
+            "--reporters",
+            "progress-compact,json",
+            "--progress-interval",
+            "1",
+        ],
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    for phase in [
+        "original full suite files=1 pass=1/2",
+        "instrumented files=1 pass=2/2",
+    ] {
+        ensure!(
+            log.lines().any(|line| line.contains(phase)
+                && line.contains("tests=0/")
+                && line.contains("mutations=pending")),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
     let mut source = CODE.to_owned();
     for i in 0..100 {
@@ -441,7 +475,7 @@ fn compact_progress_batches_shards_and_preserves_results() -> Result<()> {
         let summary = log.lines().last().context("Missing compact summary")?;
         ensure!(
             summary.contains("phase=summary")
-                && summary.contains(&format!("completed={total}/{total}"))
+                && summary.contains(&format!("mutations={total}/{total}"))
                 && summary.contains(&format!("Ignored={ignored}")),
             "{log}"
         );
@@ -2019,6 +2053,8 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
                 "run",
                 "--shard",
                 "1/1",
+                "--coverage",
+                "off",
                 "--baseline-timeout",
                 "2",
                 "--reporters",
@@ -2036,8 +2072,9 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
         assert_eq!(output.status.code(), Some(2), "{stderr}");
         if reporters.starts_with("progress-compact") {
             ensure!(
-                stderr.contains("shard 1/1 phase=baseline original full suite files=1 tests=")
-                    && stderr.contains("phase=summary outcome=failed")
+                stderr.contains(
+                    "shard 1/1 phase=baseline original full suite files=1 pass=1/1 tests="
+                ) && stderr.contains("phase=summary outcome=failed")
                     && !stderr.contains("files=1 started"),
                 "{stderr}"
             );
@@ -2383,6 +2420,91 @@ fn attached_short_arguments_replace_config_and_outputs_do_not_invalidate_cache()
     }
     rejects(root, &["discover", "--high", "80.5"], "invalid value")?;
     run(root, &["discover", "--threshold", "92.5"])?;
+    Ok(())
+}
+
+#[test]
+fn compact_progress_tracks_examples_without_example_deadlines() -> Result<()> {
+    let dir = project(
+        CODE,
+        "spec/age_spec.rb",
+        r#"require "age"
+RSpec.describe "age", order: :defined do
+  2.times { it("private value") { sleep 1.3 if ENV["RMT_ACTIVE"] } }
+end
+"#,
+    )?;
+    let root = dir.path();
+    let doc: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+    fs::write(
+        root.join("ids"),
+        doc["files"][SOURCE]["mutants"][0]["id"].as_str().unwrap(),
+    )?;
+    let output = run(
+        root,
+        &[
+            "run",
+            "--coverage",
+            "off",
+            "--ids-file",
+            "ids",
+            "--timeout-ms",
+            "10000",
+            "--reporters",
+            "progress-compact,json",
+            "--progress-interval",
+            "1",
+        ],
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    for n in 0..2 {
+        let prefix = format!(
+            "examples={n}/2 example=rspec:spec/age_spec.rb[1:{}] example_elapsed=",
+            n + 1
+        );
+        let (_, remaining) = log.split_once(&prefix).with_context(|| log.clone())?;
+        let (seconds, _) = remaining
+            .split_once('s')
+            .context("Missing example duration")?;
+        ensure!((0.0..=1.4).contains(&seconds.parse::<f64>()?), "{log}");
+    }
+    assert!(!log.contains("private value"));
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let mutant = &report["files"][SOURCE]["mutants"][0];
+    assert_eq!(mutant["status"], "Survived");
+    assert_eq!(mutant["testsCompleted"], 2);
+    Ok(())
+}
+
+#[test]
+fn compact_progress_recognizes_fail_fast_teardown() -> Result<()> {
+    let dir = project(
+        "def adult? = true\n",
+        "spec/age_spec.rb",
+        r#"require "age"
+RSpec.describe "age", order: :defined do
+  it("first") { expect(adult?).to be(true) }
+  it("second") { adult? }
+  after(:context) { sleep 1.3 if ENV["RMT_ACTIVE"] }
+end
+"#,
+    )?;
+    let output = run(
+        dir.path(),
+        &[
+            "run",
+            "--coverage",
+            "off",
+            "--exclude",
+            "MethodBody",
+            "--reporters",
+            "progress-compact",
+            "--progress-interval",
+            "1",
+        ],
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    ensure!(log.contains("examples=1/2 example=teardown"), "{log}");
     Ok(())
 }
 

@@ -40,12 +40,12 @@ module RubyMutationTesting
     end
 
     def prerecord(klass, name)
-      @runner.start_example { "minitest:#{klass}##{name}" }
       # Generated method names can contain arbitrary descriptions and arguments.
       @runner.progress do
         file, line = klass.instance_method(name).source_location
         "minitest:#{file&.delete_prefix("#{Dir.pwd}/")}:#{line}"
       end
+      @runner.start_example { "minitest:#{klass}##{name}" }
     end
 
     def record(result)

@@ -211,6 +211,7 @@ fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
     let files = git(&[
         "diff",
         "--name-status",
+        "--relative",
         "--find-renames",
         "--diff-filter=AMRT",
         "-z",
@@ -249,8 +250,8 @@ fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
         // whole-file addition. Compare the exact old and new blobs instead.
         let (before, after);
         if renamed {
-            before = format!("{}:{path}", base.trim());
-            after = format!("HEAD:{file}");
+            before = format!("{}:./{path}", base.trim());
+            after = format!("HEAD:./{file}");
             args.extend([before.as_str(), after.as_str(), "--"]);
         } else {
             args.extend([base.trim(), "HEAD", "--", file]);

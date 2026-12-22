@@ -485,7 +485,23 @@ fn ci_shards_compare_nested_projects_across_checkout_paths() -> Result<()> {
         &["commit", "--allow-empty", "-qm", "test: change only HEAD"],
     )?;
     shard(&second, "2/2")?;
-    rejects(&first, &merge, "Mixed shard inputs")
+    rejects(&first, &merge, "Mixed shard inputs")?;
+
+    // Git's default paths include the containing repository's prefix.
+    fs::write(first.join(SOURCE), CODE.replace("18", "19"))?;
+    git(&first, &["mv", SOURCE, "lib/renamed.rb"])?;
+    git(
+        &first,
+        &["commit", "-qam", "feat: change a nested age boundary"],
+    )?;
+    let out = run(&first, &["discover", "--pr", "HEAD^"])?;
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(
+        result["files"]["lib/renamed.rb"]["mutants"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    Ok(())
 }
 
 #[test]

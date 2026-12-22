@@ -586,6 +586,10 @@ async fn baseline(
                     json!("Expression reached by a test missing from line coverage");
                 site.record.as_object_mut().unwrap().remove("coveredBy");
                 unscoped = true;
+                if narrowed {
+                    // The disabled switches never ran in the added tests.
+                    switch_ids.remove(&i);
+                }
                 needs_probe.remove(&i);
                 continue;
             }
@@ -895,9 +899,8 @@ async fn execute(
             }
             req["full_suite"] = json!(true);
         }
-        // A file with only skipped examples can still register suite hooks.
+        // Files with no runnable examples can still register suite hooks.
         if o.runner.as_deref() == Some("rspec")
-            && eligible_count < base.tests.len()
             && tests
                 .as_array()
                 .is_some_and(|ids| ids.len() == eligible_count)

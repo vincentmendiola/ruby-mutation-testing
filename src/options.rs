@@ -118,6 +118,12 @@ pub struct Options {
     pub timeout_factor: f64,
     #[arg(long, default_value_t = 5000)]
     pub timeout_ms: u64,
+    /// Scale per-test timeouts by selected examples and overhead, with this minimum in ms
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub selected_timeout_floor_ms: Option<u64>,
+    /// Limit each mutation example independently (auto uses 1.5 × slowest baseline + 5000 ms)
+    #[arg(long, value_name = "auto|MS", value_parser = example_timeout)]
+    pub example_timeout_ms: Option<u64>,
     #[arg(long, default_value_t = 300)]
     pub baseline_timeout: u64,
     #[arg(long)]
@@ -549,6 +555,17 @@ impl Options {
     pub fn reporter(&self, name: &str) -> bool {
         self.reporters.iter().any(|s| s == name)
     }
+}
+
+// Zero is reserved internally for auto and rejected as an explicit limit.
+fn example_timeout(value: &str) -> Result<u64> {
+    if value == "auto" {
+        return Ok(0);
+    }
+    Ok(value
+        .parse::<std::num::NonZeroU64>()
+        .context("expected auto or positive milliseconds")?
+        .get())
 }
 
 // Query options and credentials cannot establish database isolation.

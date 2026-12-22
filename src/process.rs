@@ -106,6 +106,34 @@ impl BaselineProgress {
     }
 }
 
+// Ruby overwrites one JSON line in the private, attempt-specific scratch file.
+// The sequence number distinguishes consecutive runs even if the ID is reused.
+fn active_example(path: &Path) -> Option<(usize, String)> {
+    let data = fs::read(path).ok()?;
+    serde_json::from_slice(data.split(|b| *b == b'\n').next()?).ok()
+}
+
+async fn example_deadline(output: &Path, limit: Option<u64>) -> String {
+    let Some(ms) = limit else {
+        return std::future::pending().await;
+    };
+    let path = output.with_extension("json.active");
+    let mut active = None;
+    let mut start = tokio::time::Instant::now();
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let current = active_example(&path);
+        if current != active {
+            active = current;
+            start = tokio::time::Instant::now();
+        } else if let Some((_, id)) = &active
+            && start.elapsed() >= Duration::from_millis(ms)
+        {
+            return format!("Example {id} exceeded {ms} ms");
+        }
+    }
+}
+
 pub struct Worker {
     options: Options,
     root: PathBuf,
@@ -424,18 +452,21 @@ impl Worker {
         for attempt in 0..=self.options.retries {
             let output = self.prepare(&mut request, coverage, false)?;
             let preloaded = self.parent.is_some();
-            let response = match timeout(
-                Duration::from_millis(timeout_ms),
-                self.execute(&request, &output),
-            )
-            .await
-            {
+            let limit = request["example_timeout_ms"].as_u64();
+            let result = tokio::select! {
+                response = self.execute(&request, &output) => Ok(response),
+                _ = sleep(Duration::from_millis(timeout_ms)) => Err(limit.and_then(|_| active_example(&output.with_extension("json.active")))
+                    .map(|(_, id)| format!("Mutation exceeded time limit during {id}"))),
+                reason = example_deadline(&output, limit) => Err(Some(reason)),
+            };
+            let response = match result {
                 Ok(Ok(response)) => response,
-                Err(_) => {
+                Err(error) => {
                     self.stop();
                     self.log("runner timed out")?;
                     Response {
                         timeout: true,
+                        error,
                         ..Response::default()
                     }
                 }
@@ -566,9 +597,12 @@ mod tests {
             require "minitest/autorun"
             count = File.exist?("runs") ? File.read("runs").to_i : 0
             File.write("runs", count + 1)
-            exit! 43 if count.zero?
+            sleep 0.4 unless count.zero? # A stale deadline would interrupt retry startup.
             class RetryTest < Minitest::Test
-              def test_value = assert_equal "clean", ENV["RMT_ACTIVE"]
+              def test_value
+                exit! 43 if File.read("runs") == "1"
+                assert_equal "clean", ENV["RMT_ACTIVE"]
+              end
             end
         "#,
         )?;
@@ -576,7 +610,7 @@ mod tests {
         let mut worker = Worker::new(&options, dir.path(), 1)?;
         let response = worker
             .run(
-                json!({"active":"bad","files":["sample_test.rb"]}),
+                json!({"active":"bad","files":["sample_test.rb"],"example_timeout_ms":250}),
                 None,
                 15000,
             )

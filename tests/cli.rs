@@ -2010,12 +2010,74 @@ end
     );
     assert_eq!(other["testsCompleted"], 1);
     assert!(other.get("coverageReason").is_none());
-    assert!(part.get("coveredBy").is_none(), "{part}");
-    assert_eq!(part["testsCompleted"], 2);
-    assert_eq!(
-        part["coverageReason"],
-        "No safe expression probe could be installed"
-    );
+    assert_eq!(part["coveredBy"], other["coveredBy"], "{part}");
+    assert_eq!(part["testsCompleted"], 1);
+    assert!(part.get("coverageReason").is_none());
+    Ok(())
+}
+
+#[test]
+fn continued_string_probes_require_every_visit_to_finish_in_a_test() -> Result<()> {
+    let dir = project(
+        r#"def label(value)
+  "first #{value}#{2 + 1}" \
+    "second #{__LINE__}" \
+    "third #{value}"
+end
+"#,
+        "spec/label_spec.rb",
+        r#"require "age"
+RSpec.describe "label" do
+  it("checks the result") { expect(label(2)).to eq("first 23second 3third 2") }
+  it("is unrelated") { expect(1).to eq(1) }
+end
+"#,
+    )?;
+    let root = dir.path();
+    let cases = mutants(root, &[])?;
+    let strings: Vec<_> = cases
+        .iter()
+        .filter(|m| m["mutatorName"] == "StringLiteral")
+        .collect();
+    assert_eq!(strings.len(), 4);
+    for part in strings {
+        assert_eq!(part["status"], "Killed", "{part}");
+        assert_eq!(
+            part["coveredBy"],
+            serde_json::json!(["rspec:spec/label_spec.rb[1:1]"]),
+            "{part}"
+        );
+    }
+
+    for setup in [
+        r#"before(:all) { label(1) }"#,
+        r#"before { value = Object.new; def value.to_s = raise("stop"); expect { label(value) }.to raise_error("stop") }"#,
+    ] {
+        fs::write(
+            root.join("spec/label_spec.rb"),
+            format!(
+                r#"require "age"
+RSpec.describe "label" do
+  it("reads") {{ label(2) }}
+  context "additional visits" do
+    {setup}
+    it("is unrelated") {{ expect(1).to eq(1) }}
+  end
+end
+"#
+            ),
+        )?;
+        let cases = mutants(root, &["--mutate", "lib/age.rb:3-4,!lib/age.rb:2"])?;
+        assert_eq!(cases.len(), 2);
+        for part in cases {
+            assert_eq!(part["status"], "Survived", "{part}");
+            assert_eq!(part["testsCompleted"], 2, "{part}");
+            assert!(
+                part.get("coveredBy").is_none() && part["coverageReason"].is_string(),
+                "{part}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2059,6 +2121,10 @@ end
     assert_eq!(call["status"], "Survived", "{call}");
     assert_eq!(call["testsCompleted"], 2, "{call}");
     assert!(call.get("coveredBy").is_none());
+    assert_eq!(
+        call["coverageReason"],
+        "No safe expression probe could be installed"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     ensure!(stderr.contains("0 preloaded, 1 fresh"), "{stderr}");
     Ok(())

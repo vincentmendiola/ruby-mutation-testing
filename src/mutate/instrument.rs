@@ -15,7 +15,23 @@ pub fn instrument_partial(
     source: &str,
     mutations: &[(usize, &Mutation)],
 ) -> Option<(String, HashSet<usize>)> {
-    switch_source(source, source, None, mutations)
+    switch_source(source, source, None, mutations, &mut vec![])
+        .filter(|(_, placed)| !placed.is_empty())
+}
+
+/// The byte ranges refer to the switched Ruby, before baseline-only probes.
+pub struct StringProbe {
+    pub start: usize,
+    pub end: usize,
+    pub ids: Vec<usize>,
+}
+
+pub fn instrument_with_strings(
+    source: &str,
+    mutations: &[(usize, &Mutation)],
+    fragments: &mut Vec<StringProbe>,
+) -> Option<(String, HashSet<usize>)> {
+    switch_source(source, source, None, mutations, fragments)
 }
 
 pub(super) fn switch_source(
@@ -23,6 +39,7 @@ pub(super) fn switch_source(
     compiled: &str,
     regions: Option<&[Region]>,
     mutations: &[(usize, &Mutation)],
+    fragments: &mut Vec<StringProbe>,
 ) -> Option<(String, HashSet<usize>)> {
     let options = Options::default().partial_script(regions.is_some()).build();
     let parsed = ruby_prism::parse_with_options(compiled.as_bytes(), &options);
@@ -47,13 +64,19 @@ pub(super) fn switch_source(
     sites
         .groups
         .sort_by_key(|&(a, b, _)| (a, std::cmp::Reverse(b)));
-    if sites.groups.is_empty() {
+    if sites.groups.is_empty() && sites.fragments.is_empty() {
         return None;
     }
     let mut placed = HashSet::new();
     let mut output = String::new();
     let mut cursor = 0;
     let mut closing = Vec::new();
+    let mut shifts = vec![];
+    let mut track = |offset, len| {
+        if !sites.fragments.is_empty() {
+            shifts.push((offset, len - offset));
+        }
+    };
     for (start, end, items) in sites.groups {
         while let Some(&finish) = closing.last() {
             if finish > start {
@@ -65,6 +88,7 @@ pub(super) fn switch_source(
             output.push_str(&source[cursor..finish]);
             output.push_str("))");
             cursor = finish;
+            track(cursor, output.len());
             closing.pop();
         }
         output.push_str(&source[cursor..start]);
@@ -87,15 +111,31 @@ pub(super) fn switch_source(
             .ok()?;
             closing.push(end);
         }
+        track(start, output.len());
     }
     while let Some(end) = closing.pop() {
         output.push_str(&source[cursor..end]);
         output.push_str("))");
         cursor = end;
+        track(cursor, output.len());
     }
     output.push_str(&source[cursor..]);
     let valid = regions.is_some() || ruby_prism::parse(output.as_bytes()).is_success();
-    valid.then_some((output, placed))
+    if !valid {
+        return None;
+    }
+    // Nested switches can move the closing quote without moving the opener.
+    let shifted = |pos| {
+        pos + shifts[..shifts.partition_point(|&(at, _)| at < pos)]
+            .last()
+            .map_or(0, |&(_, shift)| shift)
+    };
+    for mut probe in sites.fragments {
+        probe.start = shifted(probe.start);
+        probe.end = shifted(probe.end);
+        fragments.push(probe);
+    }
+    Some((output, placed))
 }
 
 type Alternatives<'a> = Vec<(usize, &'a Mutation)>;
@@ -105,6 +145,7 @@ struct Sites<'a, 'pr> {
     regions: Option<&'a [Region]>,
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
+    fragments: Vec<StringProbe>,
     stack: Vec<(NodeRange, Node<'pr>)>,
 }
 type NodeRange = Option<(usize, usize)>;
@@ -196,7 +237,36 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
             .push((if eligible && !part { span } else { None }, node));
     }
     fn visit_branch_node_leave(&mut self) {
-        let (Some((start, end)), _) = self.stack.pop().unwrap() else {
+        let (range, node) = self.stack.pop().unwrap();
+        let Some((start, end)) = range else {
+            if self.regions.is_none()
+                && let Some(string) = node.as_interpolated_string_node()
+                && string.opening_loc().is_none()
+                && text(&node.location()).contains('\n')
+                && string
+                    .parts()
+                    .iter()
+                    .all(|p| matches!(p.location().as_slice().first(), Some(b'"' | b'\'')))
+            {
+                // Only direct literal parts share this expression's evaluation.
+                let mut ids = vec![];
+                for part in string.parts().iter() {
+                    let loc = part.location();
+                    if let Some(items) = self.pending.get(&(loc.start() as usize)) {
+                        ids.extend(items.iter().filter_map(|&(i, edit)| {
+                            (edit.operator == "StringLiteral" && edit.end == loc.end() as usize)
+                                .then_some(i)
+                        }));
+                    }
+                }
+                if !ids.is_empty() {
+                    self.fragments.push(StringProbe {
+                        start: node.location().start() as usize,
+                        end: node.location().end() as usize,
+                        ids,
+                    });
+                }
+            }
             return;
         };
         let mut edits = vec![];

@@ -11,7 +11,7 @@ use std::{
 mod instrument;
 mod rails;
 mod rules;
-pub use instrument::{instrument, instrument_partial};
+pub use instrument::{StringProbe, instrument, instrument_partial, instrument_with_strings};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mutation {
@@ -93,7 +93,7 @@ pub fn instrument_erb(source: &str, edits: &[(usize, &Mutation)]) -> Result<Opti
         "cannot add ERB coverage probes without changing __LINE__"
     );
     let Some((template, mut pending)) =
-        instrument::switch_source(source, &compiled, Some(&regions), edits)
+        instrument::switch_source(source, &compiled, Some(&regions), edits, &mut vec![])
     else {
         return Ok(None);
     };

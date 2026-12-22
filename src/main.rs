@@ -145,7 +145,7 @@ fn conflicts_with_output(o: &Options, log: &Path) -> bool {
                 || same(&o.output.join("project.json")))
 }
 
-async fn execute() -> Result<bool> {
+fn execute() -> Result<bool> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     let action = if args.first().is_some_and(|s| !s.starts_with('-')) {
         args.remove(0)
@@ -166,7 +166,7 @@ async fn execute() -> Result<bool> {
     root()?;
     match action.as_str() {
         "serve" => {
-            server::serve(args).await?;
+            tokio::runtime::Runtime::new()?.block_on(server::serve(args))?;
             return Ok(true);
         }
         "recover" => {
@@ -254,16 +254,30 @@ async fn execute() -> Result<bool> {
         }
         o.runner_output = Some(file.into());
     }
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result=engine::run(o,project)=>result,
-        _=tokio::signal::ctrl_c()=>bail!("Interrupted"),
-        _=terminate.recv()=>bail!("Terminated"),
-    }
+    let workers = o.workers()?;
+    let mut runtime = if workers == 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if env::var_os("TOKIO_WORKER_THREADS").is_none() {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            builder.worker_threads(workers.min(cpus));
+        }
+        builder
+    };
+    runtime.enable_all().build()?.block_on(async {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result=engine::run(o,project)=>result,
+            _=tokio::signal::ctrl_c()=>bail!("Interrupted"),
+            _=terminate.recv()=>bail!("Terminated"),
+        }
+    })
 }
-#[tokio::main]
-async fn main() -> ExitCode {
-    match execute().await {
+
+fn main() -> ExitCode {
+    match execute() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {

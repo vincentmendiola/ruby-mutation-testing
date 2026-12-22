@@ -1297,6 +1297,14 @@ fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -
         }
         thread::sleep(Duration::from_millis(20));
     }
+    // In-place execution forces a single worker even on many-core hosts.
+    #[cfg(target_os = "linux")]
+    let threads = fs::read_dir(format!("/proc/{}/task", child.id())).map(|tasks| tasks.count());
+    #[cfg(target_os = "macos")]
+    let threads = Command::new("ps")
+        .args(["-M", "-p", &child.id().to_string()])
+        .output()
+        .map(|ps| String::from_utf8_lossy(&ps.stdout).lines().skip(1).count());
     let journal = fs::read(root.join(JOURNAL))?;
     let changed = fs::read_to_string(root.join(SOURCE))?;
     // SAFETY: this PID is our own unreaped CLI child, not the Ruby process group.
@@ -1304,6 +1312,8 @@ fn interrupted_in_place_run_restores_source_and_recovery_preserves_new_edits() -
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
     assert!(!child.wait()?.success());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(threads?, 1);
     assert_eq!(fs::read_to_string(root.join(SOURCE))?, CODE);
     assert!(!root.join(JOURNAL).exists());
 

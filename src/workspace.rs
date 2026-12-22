@@ -83,6 +83,10 @@ impl Workspace {
             fs::create_dir_all(dest.parent().unwrap())?;
             fs::copy(&from, &dest).with_context(|| format!("copying {file}"))?;
         }
+        if o.rails {
+            fs::create_dir(root.join("log"))?;
+            fs::create_dir(root.join("tmp"))?;
+        }
         let keep = o.keep_temp;
         if keep {
             eprintln!("Retained workspace {}", root.display());

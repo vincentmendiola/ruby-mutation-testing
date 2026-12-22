@@ -195,7 +195,12 @@ fn files(o: &Options) -> Result<Vec<String>> {
     paths.dedup();
     Ok(paths)
 }
-type Changes = BTreeMap<String, Vec<(usize, usize)>>;
+pub type Changes = BTreeMap<String, Vec<(usize, usize)>>;
+
+pub fn overlaps(hunks: &[(usize, usize)], line: usize, end: Point) -> bool {
+    hunks.iter().any(|&(a, b)| line <= b && end > (a, 0))
+}
+
 fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
     let rev = git(&[
         "rev-parse",
@@ -331,14 +336,16 @@ fn head() -> Result<String> {
     Ok(git(&["rev-parse", "--verify", "HEAD"])?.trim().to_owned())
 }
 
-pub fn changed_sites(o: &Options, base: &str, config: &Value) -> Result<Vec<Site>> {
+pub fn changed_sites(o: &Options, base: &str, config: &Value) -> Result<(Changes, Vec<Site>)> {
     ensure!(
         config["commit"] == head()?,
         "Report commit does not match HEAD"
     );
     let (_, changes) = diff(base, DiffScope::Lines)?;
-    if changes.is_empty() {
-        return Ok(vec![]);
+    // A live run has already checked that every planned result arrived.
+    // Reconstruct the expected edits only for imported reports or a different base.
+    if changes.is_empty() || (o.inputs.is_empty() && o.pr.as_deref().is_none_or(|p| p == base)) {
+        return Ok((changes, vec![]));
     }
     // Suites can select different sources. Reuse only data, never load commands
     // or plugin paths from a report.
@@ -348,7 +355,6 @@ pub fn changed_sites(o: &Options, base: &str, config: &Value) -> Result<Vec<Site
     };
     let mut scopes = HashSet::new();
     let mut sites = Vec::new();
-    let mut seen = HashSet::new();
     let mut selection = o.clone();
     for scope in configs {
         if !scopes.insert((
@@ -364,19 +370,15 @@ pub fn changed_sites(o: &Options, base: &str, config: &Value) -> Result<Vec<Site
         selection.ignore = serde_json::from_value(scope["ignore"].clone())?;
         selection.exclude = serde_json::from_value(scope["exclude"].clone())?;
         let (grammar, _, _) = runtime(selection.rails, false)?;
-        for site in discover_sites(
+        sites.extend(discover_sites(
             &selection,
             &files(&selection)?,
             grammar,
             Some(&changes),
             None,
-        )? {
-            if seen.insert(site.record["id"].clone()) {
-                sites.push(site);
-            }
-        }
+        )?);
     }
-    Ok(sites)
+    Ok((changes, sites))
 }
 
 fn discover_sites(
@@ -444,9 +446,7 @@ fn discover_sites(
             let (line, col) = coordinate(&source, &starts, edit.start);
             let (end_line, end_col) = coordinate(&source, &starts, edit.end);
             if let Some(map) = changes
-                && !map[path.as_ref()]
-                    .iter()
-                    .any(|&(a, b)| line <= b && (end_line, end_col) > (a, 0))
+                && !overlaps(&map[path.as_ref()], line, (end_line, end_col))
             {
                 continue;
             }

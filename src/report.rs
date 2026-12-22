@@ -561,8 +561,7 @@ fn changed_score(o: &Options, report: &Value) -> Result<Option<f64>> {
         .as_deref()
         .or(o.pr.as_deref())
         .context("Missing change base")?;
-    let sites = crate::project::changed_sites(o, base, &report["config"])?;
-    let mut results = Vec::with_capacity(sites.len());
+    let (changes, sites) = crate::project::changed_sites(o, base, &report["config"])?;
     for group in sites.chunk_by(|a, b| a.path == b.path) {
         let path = group[0].path.as_ref();
         let file = &report["files"][path];
@@ -583,7 +582,27 @@ fn changed_score(o: &Options, report: &Value) -> Result<Option<f64>> {
                     .all(|key| m[*key] == site.record[*key]),
                 "Inconsistent changed mutation {id} in {path}"
             );
-            results.push(*m);
+        }
+    }
+    // Use every final verdict once, including edits retained only by one
+    // runner's exclusions or ignore plugin.
+    let mut results = Vec::new();
+    for (path, hunks) in changes {
+        for m in mutants(&report["files"][&path]) {
+            let location = &m["location"];
+            let position = |field: &Value| {
+                field
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize)
+                    .context("Invalid mutation location")
+            };
+            let start = position(&location["start"]["line"])?;
+            let end = position(&location["end"]["line"])?;
+            let column = position(&location["end"]["column"])?;
+            if crate::project::overlaps(&hunks, start, (end, column - 1)) {
+                results.push(m);
+            }
         }
     }
     Ok(percentage(results.into_iter()))

@@ -565,10 +565,6 @@ fn changed_score(o: &Options, report: &Value) -> Result<Option<f64>> {
     for group in sites.chunk_by(|a, b| a.path == b.path) {
         let path = group[0].path.as_ref();
         let file = &report["files"][path];
-        ensure!(
-            file["source"].as_str() == Some(group[0].source.as_ref()),
-            "Missing or stale changed source for {path}"
-        );
         let by_id: HashMap<_, _> = mutants(file).iter().map(|m| (&m["id"], m)).collect();
         for site in group {
             let id = &site.record["id"];
@@ -588,7 +584,14 @@ fn changed_score(o: &Options, report: &Value) -> Result<Option<f64>> {
     // runner's exclusions or ignore plugin.
     let mut results = Vec::new();
     for (path, hunks) in changes {
-        for m in mutants(&report["files"][&path]) {
+        let Some(file) = report["files"].get(&path) else {
+            continue;
+        };
+        ensure!(
+            !Path::new(&path).is_symlink() && file["source"] == fs::read_to_string(&path)?,
+            "Stale changed source for {path}"
+        );
+        for m in mutants(file) {
             let location = &m["location"];
             let position = |field: &Value| {
                 field

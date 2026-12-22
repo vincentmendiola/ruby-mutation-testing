@@ -4282,6 +4282,23 @@ fn score_preserves_explicit_rails_mode_and_source_selection() -> Result<()> {
 }
 
 #[test]
+fn score_rejects_stale_source_even_when_head_has_no_edits() -> Result<()> {
+    let dir = project("# original\n", "test/age_test.rb", MINI)?;
+    let root = dir.path();
+    init_project(root)?;
+    fs::write(root.join(SOURCE), "# updated\n")?;
+    git(root, &["commit", "-qam", "docs: update comment"])?;
+    fs::write(root.join(SOURCE), "def adult?(enabled, age) = enabled\n")?;
+    assert!(!mutants(root, &[])?.is_empty());
+    fs::write(root.join(SOURCE), "# updated\n")?;
+    rejects(
+        root,
+        &["score", REPORT, "--pr", "HEAD^", "--changed-threshold", "0"],
+        "Stale changed source",
+    )
+}
+
+#[test]
 fn score_checks_changed_results_without_rewriting_the_report() -> Result<()> {
     let methods = |count| {
         (0..count)

@@ -408,7 +408,7 @@ module RubyMutationTesting
       adapter = RSpecAdapter.new(self, track_hooks: @request["track_probes"])
       only = tests.to_set if @request["full_suite"]
       adapter.filter(@request.fetch("exclude_test", []), @request.fetch("exclude_tag", []), only)
-      adapter.run(files, only ? [] : tests, @request["bail"], locations)
+      adapter.run(files, tests, @request["bail"], locations)
       @context_groups = adapter.context_groups if @probes
     end
 

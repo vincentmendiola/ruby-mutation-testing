@@ -595,7 +595,7 @@ fn rails_dsl_needs_evidence() {
 
 #[test]
 fn activation_matches_isolated_mutants() {
-    let src = "def check(x) = x >= 18 && x < 21";
+    let src = r##"def check(x) = (x >= 18 && x < 21) && "age " "#{x + 1}""##;
     let edits = generate("a.rb", src, false).unwrap();
     let instrumented = instrument(src, &edits.iter().enumerate().collect::<Vec<_>>()).unwrap();
     assert_eq!(

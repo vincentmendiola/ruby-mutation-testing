@@ -103,7 +103,7 @@ struct Sites<'a> {
     regions: Option<&'a [Region]>,
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
-    stack: Vec<NodeRange>,
+    stack: Vec<(NodeRange, bool)>,
 }
 type NodeRange = Option<(usize, usize)>;
 
@@ -158,10 +158,17 @@ impl<'pr> Visit<'pr> for Sites<'_> {
             Some(regions) => template_span(regions, start, end),
             None => Some((start, end)),
         };
-        self.stack.push(if eligible { span } else { None });
+        // Ruby concatenates adjacent string literals at parse time. A switch
+        // can wrap the entire expression or run inside an interpolation, but
+        // wrapping a single part would invalidate every probe in this file.
+        let part = matches!(self.stack.last(), Some((_, true)));
+        self.stack.push((
+            if eligible && !part { span } else { None },
+            matches!(node, InterpolatedStringNode { .. }),
+        ));
     }
     fn visit_branch_node_leave(&mut self) {
-        let Some((start, end)) = self.stack.pop().unwrap() else {
+        let (Some((start, end)), _) = self.stack.pop().unwrap() else {
             return;
         };
         let mut edits = vec![];

@@ -2885,13 +2885,13 @@ fn baseline_progress_reports_safe_timeout_context() -> Result<()> {
         (
             "test/age_test.rb",
             "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
-            "completed=0 last=minitest:test/age_test.rb:3",
+            "selected=1 completed=0 last=minitest:test/age_test.rb:3",
             "progress,json",
         ),
         (
             "test/age_test.rb",
             "require 'minitest/autorun'\nclass AgeTest < Minitest::Test\n def test_secret = sleep(30)\nend",
-            "completed=0 last=minitest:test/age_test.rb:3",
+            "selected=1 completed=0 last=minitest:test/age_test.rb:3",
             "progress-compact,json",
         ),
     ] {

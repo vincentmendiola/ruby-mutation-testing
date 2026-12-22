@@ -24,10 +24,10 @@ module RubyMutationTesting
       names = names_at(locations) unless locations.empty?
       hook, filter = Minitest.respond_to?(:run_all_suites) ? %i[run_all_suites include] : %i[__run filter]
       skip_tests(excluded, discovery) if discovery || !excluded.empty?
-      attach(hook, filter, names)
+      attach(hook, filter, names, request["progress"])
     end
 
-    def attach(hook, filter, names)
+    def attach(hook, filter, names, progress)
       reporter = self
       Minitest.singleton_class.prepend(Module.new do
         define_method(:run) do |*args|
@@ -36,10 +36,26 @@ module RubyMutationTesting
 
         define_method(hook) do |composite, options|
           composite << reporter
+          reporter.report_count(options) if progress && names.empty? && filter == :include
           options[filter] = /\A#{Regexp.union(names)}\z/ unless names.empty?
           catch(:rmt_bail) { super(composite, options) }
         end
       end)
+    end
+
+    # Calling runnable_methods for a preview would reseed and shuffle Minitest.
+    # Only count the stock, unfiltered selection before the first test.
+    def report_count(options)
+      return if options[:include] || options[:exclude]
+
+      suites = Minitest::Runnable.runnables
+      return unless suites.all? { standard_selection?(it) }
+
+      count = suites.sum do |suite|
+        methods = suite.methods_matching(/^test_/)
+        @excluded ? methods.count { !@excluded.include?("minitest:#{suite}##{it}") } : methods.size
+      end
+      @runner.progress(count)
     end
 
     def prerecord(klass, name)
@@ -78,6 +94,14 @@ module RubyMutationTesting
 
       raise "Recursive minitest-reporters coverage hook. Skip Minitest::Reporters.use! when " \
             "ENV.key?('RMT_WORKER') and install reporters before SimpleCov.start in normal test runs."
+    end
+
+    def standard_selection?(suite)
+      return false unless suite.method(:runnable_methods).owner == Minitest::Test.singleton_class
+
+      %i[methods_matching filter_runnable_methods run_suite].all? do |method|
+        suite.method(method).owner == Minitest::Runnable.singleton_class
+      end
     end
 
     # Observe only methods selected by Minitest, including generated tests.

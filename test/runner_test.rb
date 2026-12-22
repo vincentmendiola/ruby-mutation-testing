@@ -153,6 +153,28 @@ def verify_preload(invoke, output, jobs, fresh)
   raise statuses.inspect unless statuses == fresh
 end
 
+def verify_minitest_progress(path, invoke)
+  progress = File.join(File.dirname(path), "progress")
+  # The generated methods share one source location, and a skip still completes.
+  result = invoke.call(progress:, exclude_test: ["minitest:AgeTest#test_18"])
+  raise result.inspect unless File.read(progress).start_with?("2 2 minitest:")
+
+  File.open(path, "a") do |file|
+    file.puts <<~RUBY_CASE
+      class AgeTest
+        def self.runnable_methods
+          raise "second discovery" if @discovered
+          @discovered = true
+          ["test_21"]
+        end
+      end
+    RUBY_CASE
+  end
+  result = invoke.call(progress:)
+  raise result.inspect unless outcome(result) == [["minitest:AgeTest#test_21", "passed"]]
+  raise File.read(progress) unless File.read(progress).start_with?("1  minitest:")
+end
+
 def verify_minitest_exclusions(path, invoke)
   File.write(path, <<~RUBY_CASE)
     require "minitest/autorun"
@@ -234,6 +256,7 @@ cases.each do |framework, (file, source)|
 
     verify_summary(invoke, baseline, ids)
     verify_isolation(dir, invoke, output, ids.first)
+    verify_minitest_progress(File.join(dir, file), invoke) if framework == "minitest"
     verify_minitest_exclusions(File.join(dir, file), invoke) if framework == "minitest"
   end
 end

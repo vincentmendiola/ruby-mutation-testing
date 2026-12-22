@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "digest"
+require "English"
 require_relative "runner" unless defined?(RubyMutationTesting::Runner)
 require_relative "rspec_adapter"
 
@@ -26,7 +27,10 @@ module RubyMutationTesting
 
     def self.identity
       commit = `git rev-parse --verify HEAD`.strip
-      raise "Expected clean HEAD" unless !commit.empty? && system("git", "diff", "--quiet", "HEAD", "--")
+      inputs = %w[*.rb *.erb Gemfile* config/ :(exclude)vendor/bundle/]
+      added = IO.popen(["git", "ls-files", "--others", "--exclude-standard", "--", *inputs], &:read)
+      clean = $CHILD_STATUS.success? && added.empty? && system("git", "diff", "--quiet", "HEAD", "--")
+      raise "Expected clean HEAD" unless clean && !commit.empty?
 
       prefix = ENV.key?("RMT_RUN_ID") ? "RMT" : "GITHUB"
       run_id, attempt = ENV.values_at("#{prefix}_RUN_ID", "#{prefix}_RUN_ATTEMPT")

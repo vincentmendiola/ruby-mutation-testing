@@ -591,6 +591,32 @@ fn write_rspec_coverage(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn only_skipped_imported_contexts_are_uncovered_but_an_empty_suite_still_fails() -> Result<()> {
+    let suite = SPEC.replace(
+        "it(\"checks the boundary\")",
+        "it(\"checks the boundary\", skip: !!ENV['RMT_WORKER'])",
+    );
+    let dir = project(CODE, "spec/age_spec.rb", &suite)?;
+    let root = dir.path();
+    init_project(root)?;
+    write_rspec_coverage(root)?;
+    let args = [
+        "--coverage-file",
+        "coverage/coverage.json",
+        "--mutate",
+        "lib/age.rb:2",
+    ];
+    let edits = mutants(root, &args)?;
+    ensure!(
+        !edits.is_empty() && edits.iter().all(|m| m["status"] == "NoCoverage"),
+        "{edits:?}"
+    );
+    let output = run(root, &[&["run", "--dry-run-only"][..], &args].concat())?;
+    assert!(String::from_utf8(output.stderr)?.contains("No eligible tests."));
+    rejects(root, &["run"], "No passing tests were executed")
+}
+
+#[test]
 fn imported_minitest_exclusions_require_an_observed_id() -> Result<()> {
     let dir = project(CODE, "test/age_test.rb", MINI)?;
     let root = dir.path();

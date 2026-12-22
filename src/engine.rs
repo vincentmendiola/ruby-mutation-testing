@@ -119,7 +119,7 @@ async fn narrow(
     if let Ok(response) = worker
         .baseline("discovery (shared examples)", discovery, None, None)
         .await
-        && let Ok(examples) = original(response)
+        && let Ok(examples) = original(response, true)
         && let Ok(ids) = coverage.matching(&locations, &examples)
         && !ids.is_empty()
         && ids.iter().all(|id| {
@@ -137,7 +137,7 @@ async fn narrow(
     ))
 }
 
-fn original(response: Response) -> Result<Vec<Test>> {
+fn original(response: Response, allow_skips: bool) -> Result<Vec<Test>> {
     ensure!(!response.timeout, "Original tests timed out");
     if let Some(e) = response.diagnostic.or(response.error) {
         bail!("Original suite failed: {e}")
@@ -153,7 +153,8 @@ fn original(response: Response) -> Result<Vec<Test>> {
         response
             .tests
             .iter()
-            .any(|t| matches!(t.status.as_str(), "passed" | "excluded")),
+            .any(|t| matches!(t.status.as_str(), "passed" | "excluded")
+                || allow_skips && t.status == "skipped"),
         "No passing tests were executed"
     );
     Ok(response.tests)
@@ -227,12 +228,13 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         worker
             .baseline(phase, request.clone(), capture.then_some(dir.path()), None)
             .await?,
+        narrowed,
     )?;
     let mut timeout_ms = o
         .timeout_ms
         .saturating_add((start.elapsed().as_secs_f64() * 1000. * o.timeout_factor) as u64);
     if !tests.iter().any(|t| t.status == "passed") {
-        // A narrowed baseline can consist entirely of deliberate exclusions.
+        // Imported locations may resolve only to excluded or skipped examples.
         // Verify the original map before treating that selection as uncovered.
         for site in project.sites.iter_mut().filter(|s| s.pending()) {
             if let Some(c) = &imported
@@ -241,9 +243,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             {
                 c.matching(&keys(c, site)?, &tests)?;
             }
-            site.status("NoCoverage", "No eligible tests after exclusions");
+            site.status("NoCoverage", "No eligible tests reached this line");
             site.record["coveredBy"] = json!([]);
         }
+        report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
         return Ok(Baseline {
             tests,
             ..Baseline::default()
@@ -260,6 +263,12 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         imported
     };
 
+    // Keep all identities for validation, including shared example locations.
+    let inactive: HashSet<_> = tests
+        .iter()
+        .filter(|t| t.status != "passed")
+        .map(|t| &t.id)
+        .collect();
     let mut fallbacks = HashSet::new();
     let mut file_tests = HashMap::new();
     let mut uncertain = BTreeSet::new();
@@ -299,6 +308,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                     }
                 } else {
                     let mut matched = c.matching(&contexts, &tests)?;
+                    matched.retain(|id| !inactive.contains(id));
                     matched.sort();
                     ids = Some(matched);
                 }
@@ -409,7 +419,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
             .await?;
         ensure!(!response.timeout, "Instrumented baseline timed out");
         let probes = std::mem::take(&mut response.probes);
-        let probe = original(response).context("Disabled mutation switches changed behavior")?;
+        let probe =
+            original(response, false).context("Disabled mutation switches changed behavior")?;
         let outcomes = |suite: &[Test]| {
             suite
                 .iter()
@@ -514,6 +525,7 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
                 None,
             )
             .await?,
+            false,
         )?;
         timeout_ms = timeout_ms.max(
             o.timeout_ms
@@ -807,10 +819,12 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
     );
     if o.dry_run_only {
         if !o.quiet {
-            crate::stderr_line(format!(
-                "Original suite passed ({} tests). No mutations executed.",
-                base.tests.len()
-            ))?;
+            let passed = base.tests.iter().filter(|t| t.status == "passed").count();
+            crate::stderr_line(if passed == 0 {
+                "No eligible tests. No mutations executed.".to_owned()
+            } else {
+                format!("Original suite passed ({passed} tests). No mutations executed.")
+            })?;
         }
         return Ok(true);
     }

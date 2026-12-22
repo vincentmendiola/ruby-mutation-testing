@@ -304,12 +304,13 @@ impl Coverage {
         }
         let files: HashSet<_> = tests
             .iter()
-            .filter(|t| ids.contains(&t.id))
+            .filter(|t| t.status == "passed" && ids.contains(&t.id))
             .map(rerun)
             .collect();
-        if !files
-            .iter()
-            .all(|file| configured.iter().any(|p| p == file))
+        if files.is_empty()
+            || !files
+                .iter()
+                .all(|file| configured.iter().any(|p| p == file))
         {
             return None;
         }
@@ -385,8 +386,7 @@ impl Coverage {
                     found = true;
                 }
             }
-            // Validate every observed identity before limiting execution to passing tests.
-            if found && test.status == "passed" {
+            if found {
                 ids.push(test.id.clone());
             }
         }

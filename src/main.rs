@@ -165,7 +165,7 @@ fn execute() -> Result<bool> {
     }
     if action == "help" || args.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "ruby-mutation-testing [init|discover|run|merge REPORT...|combine REPORT...|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
+            "ruby-mutation-testing [init|discover|run|merge REPORT...|combine REPORT...|score REPORT|recover|serve stdio|serve socket] [--config PATH] [OPTIONS]\n"
         );
         Options::command().print_long_help()?;
         return Ok(true);
@@ -181,7 +181,7 @@ fn execute() -> Result<bool> {
             workspace::recover()?;
             return Ok(true);
         }
-        "run" | "discover" | "init" | "merge" | "combine" => {}
+        "run" | "discover" | "init" | "merge" | "combine" | "score" => {}
         _ => bail!("Unknown subcommand {action}"),
     }
     let mut o = Options::parse_options(args)?;
@@ -205,16 +205,19 @@ fn execute() -> Result<bool> {
             "--baseline-file requires --shard or --ids-file"
         );
     }
-    if matches!(action.as_str(), "merge" | "combine") {
+    if matches!(action.as_str(), "merge" | "combine" | "score") {
         ensure!(
             o.shard.is_none() && o.ids_file.is_none() && !o.dry_run_only,
             "{action} requires completed reports, not a new selection"
         );
+        if action == "score" {
+            return report::score_saved(o);
+        }
         return shard::merge(&o, action == "combine");
     }
     ensure!(
         o.inputs.is_empty(),
-        "Unexpected arguments. Only merge and combine accept report paths"
+        "Unexpected arguments. Only score, merge and combine accept report paths"
     );
     if action == "init" {
         let mut config = json!({"version":1,"coverage":"per-test","reporters":["clear-text","progress","html","json"]});

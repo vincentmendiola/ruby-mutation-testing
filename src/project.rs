@@ -326,32 +326,22 @@ end"#,
     Ok((grammar, version.to_owned(), build.to_owned()))
 }
 
-pub fn discover(o: &mut Options) -> Result<Project> {
-    let files = files(o)?;
-    let (grammar, runtime, ruby_build) = runtime(
-        o.rails,
-        o.prepare_baseline.is_some() || o.baseline_file.is_some(),
-    )?;
-    let (merge_base, changes) =
-        o.pr.as_deref()
-            .map(|base| diff(base, o.diff_scope))
-            .transpose()?
-            .unzip();
-    let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
-    let spec = patterns(&["spec/**/*_spec.rb".into()])?;
-    let tests = patterns(&o.tests)?;
-    let find = |p: &[Pattern]| {
-        files
-            .iter()
-            .filter(|f| selected(p, f, (1, 0), (usize::MAX, 0)))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let all = if tests.is_empty() {
-        files.clone()
-    } else {
-        find(&tests)
-    };
+pub fn changed_sites(o: &Options, base: &str) -> Result<Vec<Site>> {
+    let (_, changes) = diff(base, DiffScope::Lines)?;
+    if changes.is_empty() {
+        return Ok(vec![]);
+    }
+    let (grammar, _, _) = runtime(o.rails, false)?;
+    discover_sites(o, &files(o)?, grammar, Some(&changes), None)
+}
+
+fn discover_sites(
+    o: &Options,
+    files: &[String],
+    grammar: Version,
+    changes: Option<&Changes>,
+    requested: Option<HashSet<String>>,
+) -> Result<Vec<Site>> {
     let sources = if o.mutate.is_empty() {
         patterns(&[
             "lib/**/*.rb".into(),
@@ -363,13 +353,9 @@ pub fn discover(o: &mut Options) -> Result<Project> {
     } else {
         patterns(&o.mutate)?
     };
-    let requested: Option<HashSet<String>> = std::env::var("RMT_EDITOR_IDS")
-        .ok()
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?;
     let mut sites = vec![];
     let mut found = HashSet::new();
-    for path in &files {
+    for path in files {
         if !path.ends_with(".rb") && !path.ends_with(".erb")
             || !sources
                 .iter()
@@ -377,7 +363,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
                 // A range exclusion can leave other edits in the file eligible.
                 .find(|p| (p.include || p.range.is_none()) && p.glob.is_match(path))
                 .is_some_and(|p| p.include)
-            || changes.as_ref().is_some_and(|map| !map.contains_key(path))
+            || changes.is_some_and(|map| !map.contains_key(path))
         {
             continue;
         }
@@ -413,7 +399,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         for mut edit in edits {
             let (line, col) = coordinate(&source, &starts, edit.start);
             let (end_line, end_col) = coordinate(&source, &starts, edit.end);
-            if let Some(map) = &changes
+            if let Some(map) = changes
                 && !map[path.as_ref()]
                     .iter()
                     .any(|&(a, b)| line <= b && (end_line, end_col) > (a, 0))
@@ -465,6 +451,40 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         requested.is_none_or(|set| set == found),
         "one or more requested mutant IDs no longer exist"
     );
+    Ok(sites)
+}
+
+pub fn discover(o: &mut Options) -> Result<Project> {
+    let files = files(o)?;
+    let (grammar, runtime, ruby_build) = runtime(
+        o.rails,
+        o.prepare_baseline.is_some() || o.baseline_file.is_some(),
+    )?;
+    let (merge_base, changes) =
+        o.pr.as_deref()
+            .map(|base| diff(base, o.diff_scope))
+            .transpose()?
+            .unzip();
+    let requested: Option<HashSet<String>> = std::env::var("RMT_EDITOR_IDS")
+        .ok()
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?;
+    let sites = discover_sites(o, &files, grammar, changes.as_ref(), requested)?;
+    let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
+    let spec = patterns(&["spec/**/*_spec.rb".into()])?;
+    let tests = patterns(&o.tests)?;
+    let find = |p: &[Pattern]| {
+        files
+            .iter()
+            .filter(|f| selected(p, f, (1, 0), (usize::MAX, 0)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let all = if tests.is_empty() {
+        files.clone()
+    } else {
+        find(&tests)
+    };
     if o.runner.is_none() {
         let matches = |p: &[Pattern]| all.iter().any(|f| selected(p, f, (1, 0), (usize::MAX, 0)));
         o.runner = match (matches(&mini), matches(&spec)) {

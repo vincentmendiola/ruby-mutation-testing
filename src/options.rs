@@ -87,8 +87,8 @@ pub struct Options {
     #[arg(skip)]
     #[serde(skip)]
     pub partition: Option<crate::shard::Partition>,
-    /// JSON shard reports, for merge or combine
-    #[arg(value_name = "SHARD_REPORT")]
+    /// JSON reports for score, merge or combine
+    #[arg(value_name = "REPORT")]
     pub inputs: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "per-test")]
     pub coverage: CoverageMode,
@@ -198,6 +198,12 @@ pub struct Options {
     pub low: u8,
     #[arg(short = 'b', long)]
     pub threshold: Option<f64>,
+    /// Minimum score for edits touching changed lines, independent of the overall threshold
+    #[arg(long)]
+    pub changed_threshold: Option<f64>,
+    /// Compare changed lines to this merge base without narrowing the run (defaults to --pr)
+    #[arg(long, requires = "changed_threshold", value_name = "REF")]
+    pub changed_base: Option<String>,
     #[arg(long)]
     pub dashboard_project: Option<String>,
     #[arg(long)]
@@ -464,8 +470,15 @@ impl Options {
         ensure!(
             o.low <= o.high
                 && o.high <= 100
-                && o.threshold.is_none_or(|v| (0.0..=100.0).contains(&v)),
+                && [o.threshold, o.changed_threshold]
+                    .into_iter()
+                    .flatten()
+                    .all(|v| (0.0..=100.0).contains(&v)),
             "thresholds must be ordered percentages"
+        );
+        ensure!(
+            o.changed_threshold.is_none() || o.changed_base.is_some() || o.pr.is_some(),
+            "--changed-threshold requires --changed-base or --pr"
         );
         ensure!(
             (0.0..=1000.).contains(&o.timeout_factor) && o.timeout_ms > 0 && o.baseline_timeout > 0,

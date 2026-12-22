@@ -4250,7 +4250,19 @@ end
     init_project(root)?;
     fs::write(root.join(SOURCE), methods(11) + "BOOT = item10(true)\n")?;
     git(root, &["commit", "-qam", "feat: add items"])?;
-    let results = mutants(root, &["--static", "ignore"])?;
+    let results = mutants(
+        root,
+        &[
+            "--static",
+            "ignore",
+            "--pr",
+            "HEAD^",
+            "--diff-scope",
+            "files",
+            "--changed-threshold",
+            "50",
+        ],
+    )?;
     let count = |status: &str| results.iter().filter(|m| m["status"] == status).count();
     assert_eq!(results.len(), 13);
     assert_eq!(count("Killed"), 9);
@@ -4278,6 +4290,23 @@ end
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         Ok(())
     };
+    rejects(
+        root,
+        &["score", REPORT, "--changed-threshold", "75"],
+        "--changed-base",
+    )?;
+    rejects(
+        root,
+        &[
+            "score",
+            REPORT,
+            "--pr",
+            "HEAD^",
+            "--changed-threshold",
+            "NaN",
+        ],
+        "percentages",
+    )?;
     score("HEAD^", "75", "75", 1)?;
     score("HEAD^", "90", "50", 0)?;
     score("HEAD", "90", "100", 0)?;
@@ -4285,6 +4314,12 @@ end
     assert_eq!(fs::read(&path)?, original);
 
     let mut report: Value = serde_json::from_slice(&original)?;
+    for invalid in ["Pending", "RuntimeError"] {
+        let mut bad = report.clone();
+        bad["files"][SOURCE]["mutants"][0]["status"] = invalid.into();
+        fs::write(&path, serde_json::to_vec(&bad)?)?;
+        score("HEAD^", "0", "0", 2)?;
+    }
     report["files"][SOURCE]["mutants"]
         .as_array_mut()
         .unwrap()
@@ -4369,6 +4404,7 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
     }
     rejects(root, &["merge", mini, spec], "")?;
     rejects(root, &["combine", mini], "requires both")?;
+    rejects(root, &["score", mini], "merge or combine")?;
     rejects(root, &["combine", spec, mini, spec], "Duplicate")?;
     let combine = ["combine", mini, spec, "--reporters", "json,clear-text"];
     let output = run(root, &combine)?;

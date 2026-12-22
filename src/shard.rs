@@ -9,7 +9,6 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashSet},
     env, fs,
-    io::BufReader,
     process::Command,
 };
 
@@ -299,6 +298,7 @@ pub fn select(o: &mut Options, p: &mut Project) -> Result<()> {
     partition.selection = partition.commitment(&selection, &crate::report_config(o))?;
     o.partition = Some(partition);
     o.threshold = None;
+    o.changed_threshold = None;
     o.reporters.retain(|r| r != "dashboard");
     if !o.reporter("json") {
         o.reporters.push("json".into());
@@ -353,7 +353,7 @@ impl Suite {
             let items = file["mutants"].as_array().context("Missing mutants")?;
             ensure!(!items.is_empty(), "Empty file in shard report");
             for m in items {
-                let id = m["id"].as_str().context("Missing mutation ID")?;
+                let id = report::completed_id(m)?;
                 if meta.cost_baseline.is_some() {
                     self.owners
                         .insert(id.to_owned(), index.context("Missing shard number")?);
@@ -363,20 +363,6 @@ impl Suite {
                         "Mutation {id} assigned to the wrong shard"
                     );
                 }
-                ensure!(
-                    matches!(
-                        m["status"].as_str(),
-                        Some(
-                            "Killed"
-                                | "Survived"
-                                | "NoCoverage"
-                                | "Timeout"
-                                | "CompileError"
-                                | "Ignored"
-                        )
-                    ),
-                    "Failed, pending or invalid mutation {id}"
-                );
                 ensure!(
                     self.selection
                         .insert(id.to_owned(), identity(path, &source, m)?)
@@ -545,18 +531,7 @@ pub fn merge(o: &Options, both: bool) -> Result<bool> {
     let mut mini = Suite::default();
     let mut spec = Suite::default();
     for path in &o.inputs {
-        let file = fs::File::open(path).with_context(|| path.display().to_string())?;
-        let mut part: Value = serde_json::from_reader(BufReader::new(file))
-            .with_context(|| format!("Invalid report {}", path.display()))?;
-        ensure!(
-            part["schemaVersion"] == merged["schemaVersion"]
-                && part["framework"] == merged["framework"],
-            "Incompatible report version"
-        );
-        ensure!(
-            part.get("partial").is_none() && part.get("testPaths").is_none(),
-            "Expected completed shard results, not a partial or discovery report"
-        );
+        let mut part = report::read_report(path, &merged)?;
         let mut config = part["config"].take();
         let meta: Partition = serde_json::from_value(
             config

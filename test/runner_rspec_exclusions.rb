@@ -38,6 +38,9 @@ Dir.mktmpdir do |dir|
     File.write("case_spec.rb", <<~RUBY)
       RSpec.describe("case") { it("runs") { raise unless ENV["LOADED"] == "yes" } }
     RUBY
+    run(files: %w[case_spec.rb hooks_spec.rb], exclude_tag: ["slow"], progress: "progress")
+    raise unless File.read("progress").start_with?("1 1 ")
+
     id = "rspec:case_spec.rb[1:1]"
     results = run(files: %w[case_spec.rb hooks_spec.rb], tests: [id], full_suite: true, exclude_tag: ["slow"])
     raise results.inspect unless results == [[id, "passed"]]

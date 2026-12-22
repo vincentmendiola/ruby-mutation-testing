@@ -10,6 +10,7 @@ pub struct Test {
     pub file: String,
     pub line: usize,
     pub status: String,
+    #[serde(default)]
     pub duration_ms: u64,
     pub message: Option<String>,
 }

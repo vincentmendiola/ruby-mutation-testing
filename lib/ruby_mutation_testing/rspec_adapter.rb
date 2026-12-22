@@ -73,7 +73,7 @@ module RubyMutationTesting
     def start(notification) = @runner.progress(notification.count)
 
     def example_started(notification)
-      @runner.capture_startup
+      @runner.start_example { "rspec:#{notification.example.id.delete_prefix("./")}" }
       @runner.progress { "rspec:#{notification.example.id.delete_prefix("./")}" }
     end
 

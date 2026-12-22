@@ -1080,7 +1080,7 @@ end
 }
 
 #[test]
-fn counterless_hash_counts_repeated_hits_by_test_id_and_widens_for_threads() -> Result<()> {
+fn counterless_hash_counts_repeated_hits_by_test_id_and_joined_threads() -> Result<()> {
     let dir = project(
         RECEIPT,
         "test/receipt_test.rb",
@@ -1117,7 +1117,86 @@ end
     let mixed = check()?;
     assert_eq!(mixed["testsCompleted"], 2, "{mixed}");
     assert_eq!(mixed["killedBy"].as_array().unwrap().len(), 2);
-    assert!(mixed.get("coveredBy").is_none());
+    assert_eq!(
+        mixed["coveredBy"],
+        serde_json::json!([
+            "minitest:ReceiptTest#test_charge",
+            "minitest:ReceiptTest#test_unrelated"
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn counterless_hash_requires_a_child_to_start_and_finish_in_one_example() -> Result<()> {
+    for (body, joined) in [
+        (
+            "it('joined') { Thread.new { 2.times { receipt(3) } }.value }",
+            true,
+        ),
+        (
+            r#"
+        ready = Queue.new
+        child = nil
+        it("still running") do
+          child = Thread.new { receipt(3); ready << true; sleep }
+          ready.pop
+        end
+        after(:context) { child.kill.join }
+        "#,
+            false,
+        ),
+        (
+            r#"
+        work = Queue.new
+        worker = Thread.new { work.pop; receipt(3) }
+        it("pool") { work << true; worker.value }
+        "#,
+            false,
+        ),
+    ] {
+        let dir = project(
+            RECEIPT,
+            "spec/receipt_spec.rb",
+            &format!(
+                r#"require "age"
+RSpec.describe "receipt", order: :defined do
+  it("unrelated") {{ expect(true).to be(true) }}
+  {body}
+end
+"#
+            ),
+        )?;
+        let root = dir.path();
+        init_project(root)?;
+        write_rspec_coverage(root)?;
+        let cases = mutants(
+            root,
+            &[
+                "--mutate",
+                "lib/age.rb:4",
+                "--coverage-file",
+                "coverage/coverage.json",
+            ],
+        )?;
+        for operator in ["ArithmeticOperator", "NumericLiteral"] {
+            let edit = cases
+                .iter()
+                .find(|m| m["mutatorName"] == operator)
+                .context(operator)?;
+            if joined {
+                assert_eq!(
+                    edit["coveredBy"],
+                    serde_json::json!(["rspec:spec/receipt_spec.rb[1:2]"]),
+                    "{edit}"
+                );
+                assert_eq!(edit["testsCompleted"], 1, "{edit}");
+            } else {
+                assert!(edit.get("coveredBy").is_none(), "{body}: {edit}");
+                assert_eq!(edit["testsCompleted"], 2, "{edit}");
+            }
+        }
+    }
     Ok(())
 }
 

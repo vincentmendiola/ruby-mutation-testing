@@ -2,7 +2,7 @@ use crate::options::Options;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     io::{self, IsTerminal, Write},
     path::Path,
@@ -500,14 +500,126 @@ pre span{{display:block}}:target{{background:#fff1a8;scroll-margin-top:4rem}}
     page
 }
 
+pub fn completed_id(m: &Value) -> Result<&str> {
+    let id = m["id"].as_str().context("Missing mutation ID")?;
+    ensure!(
+        matches!(
+            m["status"].as_str(),
+            Some("Killed" | "Survived" | "NoCoverage" | "Timeout" | "CompileError" | "Ignored")
+        ),
+        "Failed, pending or invalid mutation {id}"
+    );
+    Ok(id)
+}
+
+pub fn read_report(path: &Path, template: &Value) -> Result<Value> {
+    let file = fs::File::open(path).with_context(|| path.display().to_string())?;
+    let part: Value = serde_json::from_reader(io::BufReader::new(file))
+        .with_context(|| format!("Invalid report {}", path.display()))?;
+    ensure!(
+        part["schemaVersion"] == template["schemaVersion"]
+            && part["framework"] == template["framework"],
+        "Incompatible report version"
+    );
+    ensure!(
+        part.get("partial").is_none() && part.get("testPaths").is_none(),
+        "Expected completed results, not a partial or discovery report"
+    );
+    Ok(part)
+}
+
+pub fn score_saved(mut o: Options) -> Result<bool> {
+    let [path] = o.inputs.as_slice() else {
+        anyhow::bail!("score requires exactly one completed JSON report");
+    };
+    let report = read_report(path, &crate::document(&o, &[], &[]))?;
+    ensure!(
+        report["config"].is_object() && report["config"].get("shard").is_none(),
+        "Use merge or combine before scoring shards"
+    );
+    let mut seen = HashSet::new();
+    for file in report["files"]
+        .as_object()
+        .context("Missing report files")?
+        .values()
+    {
+        for m in file["mutants"].as_array().context("Missing mutants")? {
+            let id = completed_id(m)?;
+            ensure!(seen.insert(id), "Duplicate mutation {id}");
+        }
+    }
+    // Rescoring must never overwrite the input or repeat a dashboard upload.
+    o.reporters = vec!["clear-text".into()];
+    o.hide_score_table = true;
+    o.hide_mutants = true;
+    finish(&o, &report)
+}
+
+fn changed_score(o: &Options, report: &Value) -> Result<Option<f64>> {
+    let base = o
+        .changed_base
+        .as_deref()
+        .or(o.pr.as_deref())
+        .context("Missing change base")?;
+    let (changes, sites) = crate::project::changed_sites(o, base, &report["config"])?;
+    for group in sites.chunk_by(|a, b| a.path == b.path) {
+        let path = group[0].path.as_ref();
+        let file = &report["files"][path];
+        let by_id: HashMap<_, _> = mutants(file).iter().map(|m| (&m["id"], m)).collect();
+        for site in group {
+            let id = &site.record["id"];
+            let m = by_id
+                .get(id)
+                .with_context(|| format!("Missing changed mutation {id} in {path}"))?;
+            // A baseline can identify a load-time edit that looked dynamic at discovery.
+            ensure!(
+                ["location", "mutatorName", "replacement"]
+                    .iter()
+                    .all(|key| m[*key] == site.record[*key]),
+                "Inconsistent changed mutation {id} in {path}"
+            );
+        }
+    }
+    // Use every final verdict once, including edits retained only by one
+    // runner's exclusions or ignore plugin.
+    let mut results = Vec::new();
+    for (path, hunks) in changes {
+        let Some(file) = report["files"].get(&path) else {
+            continue;
+        };
+        ensure!(
+            !Path::new(&path).is_symlink() && file["source"] == fs::read_to_string(&path)?,
+            "Stale changed source for {path}"
+        );
+        for m in mutants(file) {
+            let location = &m["location"];
+            let position = |field: &Value| {
+                field
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize)
+                    .context("Invalid mutation location")
+            };
+            let start = position(&location["start"]["line"])?;
+            let end = position(&location["end"]["line"])?;
+            let column = position(&location["end"]["column"])?;
+            if crate::project::overlaps(&hunks, start, (end, column - 1)) {
+                results.push(m);
+            }
+        }
+    }
+    Ok(percentage(results.into_iter()))
+}
+
+fn meets(value: Option<f64>, threshold: Option<f64>) -> bool {
+    threshold.is_none_or(|minimum| value.is_some_and(|score| score >= minimum))
+}
+
 pub fn finish(o: &Options, report: &Value) -> Result<bool> {
     let files = report["files"]
         .as_object()
         .context("Missing report files")?;
     let value = score(report);
-    let passed = o
-        .threshold
-        .is_none_or(|threshold| value.is_some_and(|v| v >= threshold));
     if !o.quiet && (o.reporter("dots") || inline_progress(o)) {
         eprintln!();
     }
@@ -521,10 +633,22 @@ pub fn finish(o: &Options, report: &Value) -> Result<bool> {
     }
     let count = files.values().map(|f| mutants(f).len()).sum::<usize>();
     event(o, count + 2, "onMutationTestReportReady", report)?;
+    let mut passed = meets(value, o.threshold);
+    let mut title = format!("Mutation score {} · {count} mutants", label(value));
+    if let Some(minimum) = o.changed_threshold {
+        let changed = changed_score(o, report)?;
+        let summary = format!("Changed-line score {} (minimum {minimum}%)", label(changed));
+        if !o.quiet && !o.reporter("clear-text") {
+            eprintln!("{summary}");
+        }
+        title.push_str(&format!(" · {summary}"));
+        if changed.is_some() {
+            passed &= meets(changed, Some(minimum));
+        }
+    }
     let text = o.reporter("clear-text") && !o.quiet;
     let html = o.reporter("html");
     if text || html {
-        let title = format!("Mutation score {} · {count} mutants", label(value));
         if text {
             for (path, file) in files {
                 let items = mutants(file);
@@ -669,6 +793,17 @@ mod tests {
         o.threshold = Some(75.01);
         assert!(!finish(&o, &report)?);
         Ok(())
+    }
+
+    #[test]
+    fn compare_before_rounding_a_score_for_display() {
+        let killed = json!({"status":"Killed"});
+        let missed = json!({"status":"NoCoverage"});
+        for (hits, total, pass) in [(3, 4, true), (7499, 9999, false)] {
+            let value = percentage((0..total).map(|i| if i < hits { &killed } else { &missed }));
+            assert_eq!(label(value), "75.00%");
+            assert_eq!(meets(value, Some(75.)), pass);
+        }
     }
 
     #[test]

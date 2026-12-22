@@ -195,7 +195,12 @@ fn files(o: &Options) -> Result<Vec<String>> {
     paths.dedup();
     Ok(paths)
 }
-type Changes = BTreeMap<String, Vec<(usize, usize)>>;
+pub type Changes = BTreeMap<String, Vec<(usize, usize)>>;
+
+pub fn overlaps(hunks: &[(usize, usize)], line: usize, end: Point) -> bool {
+    hunks.iter().any(|&(a, b)| line <= b && end > (a, 0))
+}
+
 fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
     let rev = git(&[
         "rev-parse",
@@ -211,6 +216,7 @@ fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
     let files = git(&[
         "diff",
         "--name-status",
+        "--relative",
         "--find-renames",
         "--diff-filter=AMRT",
         "-z",
@@ -249,8 +255,8 @@ fn diff(base: &str, scope: DiffScope) -> Result<(String, Changes)> {
         // whole-file addition. Compare the exact old and new blobs instead.
         let (before, after);
         if renamed {
-            before = format!("{}:{path}", base.trim());
-            after = format!("HEAD:{file}");
+            before = format!("{}:./{path}", base.trim());
+            after = format!("HEAD:./{file}");
             args.extend([before.as_str(), after.as_str(), "--"]);
         } else {
             args.extend([base.trim(), "HEAD", "--", file]);
@@ -326,32 +332,62 @@ end"#,
     Ok((grammar, version.to_owned(), build.to_owned()))
 }
 
-pub fn discover(o: &mut Options) -> Result<Project> {
-    let files = files(o)?;
-    let (grammar, runtime, ruby_build) = runtime(
-        o.rails,
-        o.prepare_baseline.is_some() || o.baseline_file.is_some(),
-    )?;
-    let (merge_base, changes) =
-        o.pr.as_deref()
-            .map(|base| diff(base, o.diff_scope))
-            .transpose()?
-            .unzip();
-    let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
-    let spec = patterns(&["spec/**/*_spec.rb".into()])?;
-    let tests = patterns(&o.tests)?;
-    let find = |p: &[Pattern]| {
-        files
-            .iter()
-            .filter(|f| selected(p, f, (1, 0), (usize::MAX, 0)))
-            .cloned()
-            .collect::<Vec<_>>()
+fn head() -> Result<String> {
+    Ok(git(&["rev-parse", "--verify", "HEAD"])?.trim().to_owned())
+}
+
+pub fn changed_sites(o: &Options, base: &str, config: &Value) -> Result<(Changes, Vec<Site>)> {
+    ensure!(
+        config["commit"] == head()?,
+        "Report commit does not match HEAD"
+    );
+    let (_, changes) = diff(base, DiffScope::Lines)?;
+    // A live run has already checked that every planned result arrived.
+    // Reconstruct the expected edits only for imported reports or a different base.
+    if changes.is_empty() || (o.inputs.is_empty() && o.pr.as_deref().is_none_or(|p| p == base)) {
+        return Ok((changes, vec![]));
+    }
+    // Suites can select different sources. Reuse only data, never load commands
+    // or plugin paths from a report.
+    let configs = match config.get("runners") {
+        Some(runners) => vec![&runners["minitest"], &runners["rspec"]],
+        None => vec![config],
     };
-    let all = if tests.is_empty() {
-        files.clone()
-    } else {
-        find(&tests)
-    };
+    let mut scopes = HashSet::new();
+    let mut sites = Vec::new();
+    let mut selection = o.clone();
+    for scope in configs {
+        if !scopes.insert((
+            &scope["rails"],
+            &scope["mutate"],
+            &scope["ignore"],
+            &scope["exclude"],
+        )) {
+            continue;
+        }
+        selection.rails = scope["rails"].as_bool().context("Missing Rails mode")?;
+        selection.mutate = serde_json::from_value(scope["mutate"].clone())?;
+        selection.ignore = serde_json::from_value(scope["ignore"].clone())?;
+        selection.exclude = serde_json::from_value(scope["exclude"].clone())?;
+        let (grammar, _, _) = runtime(selection.rails, false)?;
+        sites.extend(discover_sites(
+            &selection,
+            &files(&selection)?,
+            grammar,
+            Some(&changes),
+            None,
+        )?);
+    }
+    Ok((changes, sites))
+}
+
+fn discover_sites(
+    o: &Options,
+    files: &[String],
+    grammar: Version,
+    changes: Option<&Changes>,
+    requested: Option<HashSet<String>>,
+) -> Result<Vec<Site>> {
     let sources = if o.mutate.is_empty() {
         patterns(&[
             "lib/**/*.rb".into(),
@@ -363,13 +399,9 @@ pub fn discover(o: &mut Options) -> Result<Project> {
     } else {
         patterns(&o.mutate)?
     };
-    let requested: Option<HashSet<String>> = std::env::var("RMT_EDITOR_IDS")
-        .ok()
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?;
     let mut sites = vec![];
     let mut found = HashSet::new();
-    for path in &files {
+    for path in files {
         if !path.ends_with(".rb") && !path.ends_with(".erb")
             || !sources
                 .iter()
@@ -377,7 +409,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
                 // A range exclusion can leave other edits in the file eligible.
                 .find(|p| (p.include || p.range.is_none()) && p.glob.is_match(path))
                 .is_some_and(|p| p.include)
-            || changes.as_ref().is_some_and(|map| !map.contains_key(path))
+            || changes.is_some_and(|map| !map.contains_key(path))
         {
             continue;
         }
@@ -413,10 +445,8 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         for mut edit in edits {
             let (line, col) = coordinate(&source, &starts, edit.start);
             let (end_line, end_col) = coordinate(&source, &starts, edit.end);
-            if let Some(map) = &changes
-                && !map[path.as_ref()]
-                    .iter()
-                    .any(|&(a, b)| line <= b && (end_line, end_col) > (a, 0))
+            if let Some(map) = changes
+                && !overlaps(&map[path.as_ref()], line, (end_line, end_col))
             {
                 continue;
             }
@@ -465,6 +495,56 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         requested.is_none_or(|set| set == found),
         "one or more requested mutant IDs no longer exist"
     );
+    Ok(sites)
+}
+
+pub fn discover(o: &mut Options) -> Result<Project> {
+    if std::env::current_dir()?
+        .ancestors()
+        .any(|dir| dir.join(".git").exists())
+    {
+        let commit = head();
+        // An uncommitted project can still run locally without a comparison base.
+        o.commit = if o.shard.is_some()
+            || o.ids_file.is_some()
+            || o.prepare_baseline.is_some()
+            || o.changed_threshold.is_some()
+        {
+            Some(commit?)
+        } else {
+            commit.ok()
+        };
+    }
+    let files = files(o)?;
+    let (grammar, runtime, ruby_build) = runtime(
+        o.rails,
+        o.prepare_baseline.is_some() || o.baseline_file.is_some(),
+    )?;
+    let (merge_base, changes) =
+        o.pr.as_deref()
+            .map(|base| diff(base, o.diff_scope))
+            .transpose()?
+            .unzip();
+    let requested: Option<HashSet<String>> = std::env::var("RMT_EDITOR_IDS")
+        .ok()
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?;
+    let sites = discover_sites(o, &files, grammar, changes.as_ref(), requested)?;
+    let mini = patterns(&["test/**/*_test.rb".into(), "test/**/test_*.rb".into()])?;
+    let spec = patterns(&["spec/**/*_spec.rb".into()])?;
+    let tests = patterns(&o.tests)?;
+    let find = |p: &[Pattern]| {
+        files
+            .iter()
+            .filter(|f| selected(p, f, (1, 0), (usize::MAX, 0)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let all = if tests.is_empty() {
+        files.clone()
+    } else {
+        find(&tests)
+    };
     if o.runner.is_none() {
         let matches = |p: &[Pattern]| all.iter().any(|f| selected(p, f, (1, 0), (usize::MAX, 0)));
         o.runner = match (matches(&mini), matches(&spec)) {

@@ -16,6 +16,26 @@ Choose one or more reporters with `--reporters clear-text,progress,html,json`. T
 
 Override the output directory with `--output` or choose individual paths with `--html-file` and `--json-file`. Use `--quiet` to suppress terminal reporters. Treat artifacts as source code. HTML, JSON and full dashboard reports include the project's source.
 
+## Check changed lines separately
+
+Use `--changed-threshold` to require a minimum on changed lines while keeping the overall minimum. For a changed-files run, the check uses the same merge base as `--pr`. For a full run, `--changed-base` supplies a comparison ref without narrowing the run.
+
+```sh
+bundle exec ruby-mutation-testing run --pr origin/main --diff-scope files \
+  --threshold 80 --changed-threshold 75
+bundle exec ruby-mutation-testing run --changed-base origin/main \
+  --threshold 80 --changed-threshold 75
+```
+
+For sharded runs, pass both thresholds and the base to `merge` or `combine`. The check uses the final outcome of each mutation once, even if both runners cover it. To check a completed JSON report from the same gem version later, use `score`. It prints a summary without running tests, rewriting reports or uploading to the dashboard.
+
+```sh
+bundle exec ruby-mutation-testing score reports/combined/mutation.json \
+  --changed-base origin/main --threshold 80 --changed-threshold 75
+```
+
+Use the same clean checkout and plugin configuration. The check verifies the report commit and restores the source globs, ranges, exclusions and Rails mode of each suite. The check discovers expected edits on changed lines and matches their IDs and source against the report. Missing results or mismatched edits exit 2. The reported outcomes determine both scores, so edits ignored at runtime stay out of the denominator. Both checks compare before rounding. A missed minimum exits 1. With no scorable changed edits, only the overall check applies.
+
 ### Compact progress
 
 In compact heartbeats and summaries, `mutations=` replaces `completed=`. During a baseline, `mutations=pending` and `tests=2/3` counts tests in the current pass. A `?` means the total is unknown. During mutation execution, `mutations=1/4` counts reported mutations in this shard. Separate baseline failure and timeout diagnostics still use `completed=` for tests.

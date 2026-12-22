@@ -78,6 +78,7 @@ module RubyMutationTesting
     def start(notification)
       @invalid = true if @count
       @count = notification.count
+      @selection_guard = RSpecAdapter.selection_guard
     end
 
     def example_started(_notification)
@@ -116,7 +117,7 @@ module RubyMutationTesting
       return unless tests.uniq { it[:id] }.size == @count
 
       files = RSpec.configuration.files_to_run.map { Pathname(it).expand_path.relative_path_from(Pathname.pwd).to_s }
-      data = @metadata.merge(tests:, files:, resultset_sha256:,
+      data = @metadata.merge(tests:, files:, resultset_sha256:, selection_guard: @selection_guard,
                              runtime: RSpecBaseline.runtime(rails: SimpleCov.view_coverage?), startup: @startup,
                              branches: @formatter.branches(result), elapsed_ms:,)
       RSpecBaseline.write(@path.join("rspec-baseline.json"), data)

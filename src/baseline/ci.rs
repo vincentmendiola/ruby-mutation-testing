@@ -31,6 +31,7 @@ struct Export {
 #[derive(Deserialize)]
 struct Producer {
     command_name: String,
+    selection_guard: Option<String>,
     files: Vec<String>,
     commit: String,
     run_id: String,
@@ -109,6 +110,85 @@ fn evidence(o: &Options, path: &Path) -> Result<Vec<Producer>> {
     Ok(export.workers)
 }
 
+// Keep an intact prefix from one CI process. Dropping an earlier example can
+// remove state needed by a later one, even if the full CI suite passed.
+fn prefix_worker(workers: &[Producer], request: &Value) -> Result<usize> {
+    let files: Vec<String> = serde_json::from_value(request["files"].clone())?;
+    let index = workers
+        .iter()
+        .position(|w| w.files == files)
+        .context("worker-files")?;
+    let mut paths = HashSet::new();
+    ensure!(
+        workers
+            .iter()
+            .flat_map(|w| &w.files)
+            .all(|f| paths.insert(f)),
+        "worker-files"
+    );
+    check_guard(workers[index].selection_guard.as_deref())?;
+    Ok(index)
+}
+
+fn check_guard(guard: Option<&str>) -> Result<()> {
+    match guard {
+        Some("defined") => Ok(()),
+        Some("suite-hooks") => anyhow::bail!("suite-hooks"),
+        Some("context-hooks") => anyhow::bail!("context-hooks"),
+        Some("order") => anyhow::bail!("order"),
+        _ => anyhow::bail!("selection-metadata"),
+    }
+}
+
+fn select_prefix(
+    mut passes: Vec<super::Evidence>,
+    index: usize,
+    sites: &HashSet<&str>,
+    discovery: &[Test],
+    locations: &Value,
+) -> Result<super::Evidence> {
+    let wanted: HashSet<String> = serde_json::from_value(locations.clone())?;
+    let mut ids = HashSet::new();
+    let mut remaining = wanted.clone();
+    let boot = &passes[index].2;
+    for (worker, (tests, _, startup)) in passes.iter().enumerate() {
+        ensure!(
+            sites.iter().all(|path| boot.agrees(startup, path)),
+            "startup"
+        );
+        for (n, test) in tests.iter().enumerate() {
+            ensure!(ids.insert(&test.id), "duplicate");
+            ensure!(
+                matches!(test.status.as_str(), "passed" | "skipped" | "excluded"),
+                "outcomes"
+            );
+            let location = format!("{}:{}", test.file, test.line);
+            if wanted.contains(&location) {
+                ensure!(
+                    worker == index && crate::engine::rspec_path(&test.id) == Some(&test.file),
+                    "shared-examples"
+                );
+                ensure!(discovery.get(n).is_some_and(|d| d.id == test.id), "order");
+                ensure!(test.status != "excluded", "exclusions");
+                remaining.remove(&location);
+            } else {
+                ensure!(worker != index || n >= discovery.len(), "order");
+            }
+        }
+    }
+    ensure!(remaining.is_empty(), "selection");
+    let (mut tests, mut elapsed, startup) = passes.swap_remove(index);
+    // Keep setup and a millisecond of rounding slack per discarded example.
+    // Otherwise a slow suffix becomes apparent boot time for every mutant.
+    for test in tests.iter().skip(discovery.len()) {
+        elapsed = elapsed
+            .checked_sub(Duration::from_millis(test.duration_ms.saturating_sub(1)))
+            .context("timings")?;
+    }
+    tests.truncate(discovery.len());
+    Ok((tests, elapsed, startup))
+}
+
 pub async fn load(
     o: &Options,
     project: &Project,
@@ -123,13 +203,14 @@ pub async fn load(
             && o.build_command.is_none(),
         "configuration"
     );
-    ensure!(
-        request.get("locations").is_none() && request.get("tests").is_none(),
-        "selection"
-    );
+    ensure!(request.get("tests").is_none(), "shared-examples");
     let workers = evidence(o, path)?;
     let loaded: HashSet<_> = workers.iter().flat_map(|w| &w.files).collect();
     ensure!(loaded == project.tests.iter().collect(), "files");
+    let prefix = request
+        .get("locations")
+        .map(|_| prefix_worker(&workers, request))
+        .transpose()?;
     let mut discover = request.clone();
     discover["config_root"] = json!(env::current_dir()?);
     discover["dry_run"] = json!(true);
@@ -139,6 +220,9 @@ pub async fn load(
         .await
         .context("discovery")?;
     let runtime = response.baseline_runtime.take().context("runtime")?;
+    if prefix.is_some() {
+        check_guard(response.selection_guard.as_deref())?;
+    }
     let discovery = original(response, true).context("discovery")?;
     let sources: HashSet<_> = project
         .sites
@@ -171,5 +255,40 @@ pub async fn load(
             producer.startup,
         ))
     });
+    if let Some(index) = prefix {
+        let selected = select_prefix(
+            passes.collect::<Result<Vec<_>>>()?,
+            index,
+            &sources,
+            &discovery,
+            &request["locations"],
+        )?;
+        return super::combine(&sources, discovery, [Ok(selected)].into_iter());
+    }
     super::combine(&sources, discovery, passes)
+}
+
+#[test]
+fn prefix_deadline_keeps_boot_time_without_the_slow_tail() -> Result<()> {
+    let example = |line, duration_ms| Test {
+        id: format!("rspec:spec/age_spec.rb[1:{line}]"),
+        file: "spec/age_spec.rb".into(),
+        name: format!("age {line}"),
+        status: "passed".into(),
+        line,
+        duration_ms,
+        message: None,
+    };
+    let tests = vec![example(1, 10), example(2, 300_000), example(3, 0)];
+    let pass = (tests, Duration::from_millis(300_110), Startup::default());
+    let (selected, elapsed, _) = select_prefix(
+        vec![pass],
+        0,
+        &HashSet::new(),
+        &[example(1, 0)],
+        &json!(["spec/age_spec.rb:1"]),
+    )?;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(elapsed, Duration::from_millis(111));
+    Ok(())
 }

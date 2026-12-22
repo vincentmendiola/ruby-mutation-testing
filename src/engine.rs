@@ -1232,7 +1232,13 @@ async fn execute(
     Ok((worker.preloaded, worker.fresh))
 }
 
-fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
+fn progress(
+    o: &Options,
+    site: &Site,
+    done: usize,
+    total: usize,
+    start: Option<(Instant, usize)>,
+) -> Result<()> {
     o.log(
         Level::Trace,
         &format!(
@@ -1240,7 +1246,7 @@ fn progress(o: &Options, site: &Site, done: usize, total: usize) -> Result<()> {
             site.path, site.line, site.record["id"], site.record["status"]
         ),
     )?;
-    report::progress(o, &site.path, &site.record, done, total)?;
+    report::progress(o, &site.path, &site.record, done, total, start)?;
     if std::env::var("RMT_EDITOR_PROGRESS").as_deref() == Ok("1") {
         println!(
             "{}",
@@ -1389,13 +1395,17 @@ async fn run_inner(
     }
     for site in project.sites.iter().filter(|s| !s.pending()) {
         done += 1;
-        progress(&o, site, done, total)?;
+        progress(&o, site, done, total, None)?;
     }
     let count = o.workers()?.min(jobs.len());
     jobs.sort_by_key(|site| !preload_eligible(&o, &base, site));
     let files = Arc::new(project.files);
     let (tx, mut rx) = mpsc::channel(count.max(1));
     let mut workers = JoinSet::new();
+    let start = Some((Instant::now(), done));
+    if let Some(state) = &o.compact {
+        state.lock().unwrap().mutation_start = start;
+    }
     for (n, jobs) in dispatch(jobs, count).enumerate() {
         let id = n + 1;
         let task = execute(o.clone(), base.clone(), files.clone(), id, jobs, tx.clone());
@@ -1415,7 +1425,7 @@ async fn run_inner(
     while let Some(site) = rx.recv().await {
         done += 1;
         cache.record(&site, &project.sites[site.index])?;
-        progress(&o, &site, done, total)?;
+        progress(&o, &site, done, total, start)?;
         let i = site.index;
         project.sites[i] = site;
     }

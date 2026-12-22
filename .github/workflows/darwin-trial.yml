@@ -2,10 +2,10 @@ name: Darwin cross-build trial
 "on":
   workflow_dispatch:
     inputs:
-      intel:
-        description: Intel macOS builder
+      builder:
+        description: Build on Intel macOS with Clang or Linux ARM64 with Zig
         type: choice
-        options: [macos-15-intel, macos-26-intel]
+        options: [macos-15-intel, macos-26-intel, ubuntu-24.04-arm]
         default: macos-15-intel
       apple:
         description: Apple Silicon verifier
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   cross-build:
-    runs-on: ${{ inputs.intel == 'macos-26-intel' && 'macos-26-intel' || 'macos-15-intel' }}
+    runs-on: ${{ inputs.builder == 'ubuntu-24.04-arm' && 'ubuntu-24.04-arm' || inputs.builder == 'macos-26-intel' && 'macos-26-intel' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -29,6 +29,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: darwin-cross
+      - name: Install Zig tools for Linux ARM64
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --only-binary=:all: --require-hashes -r /dev/stdin <<'WHEELS'
+          cargo-zigbuild==0.25.1 --hash=sha256:1d6647f41e8557538f15504031eb1029ca61b7e6d892dcadb01bb03a15a3abd2
+          ziglang==0.16.0 --hash=sha256:e27d409812b11e0fb89ed0200cf2e55b6464d43f9461553104e4a4f9a94a1fd5
+          WHEELS
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - run: sh script/cross-darwin.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

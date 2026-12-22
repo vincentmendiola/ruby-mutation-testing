@@ -233,7 +233,11 @@ fn static_policy(o: &Options, site: &mut Site) -> Result<()> {
     Ok(())
 }
 
-async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
+async fn baseline(
+    o: &Options,
+    project: &mut Project,
+    saved: Option<crate::baseline::Original>,
+) -> Result<Baseline> {
     let per_test = o.coverage == CoverageMode::PerTest;
     let imported = o
         .coverage_file
@@ -272,7 +276,10 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
     } else {
         "1/2"
     };
-    let shared = crate::baseline::load(o, &request)?;
+    let shared = match saved {
+        Some(saved) => saved.for_request(o, &request)?,
+        None => None,
+    };
     let reused = shared.is_some();
     let (mut tests, mut elapsed, saved_startup) = if let Some(original) = shared {
         (original.tests, original.elapsed, Some(original.startup))
@@ -514,7 +521,8 @@ async fn baseline(o: &Options, project: &mut Project) -> Result<Baseline> {
         };
         let observed = outcomes(&probe);
         ensure!(
-            outcomes(&tests) == observed,
+            outcomes(&tests) == observed
+                && (!reused || tests.len() == observed.len() && probe.len() == observed.len()),
             "Instrumented baseline ran different tests"
         );
         let branches = Coverage::load(branch_dir.path(), per_test && track_tests, false, None)?;
@@ -947,6 +955,7 @@ pub async fn run(mut o: Options, project: Project) -> Result<bool> {
 }
 
 async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
+    let saved = crate::baseline::load(&o)?;
     ensure!(
         o.partition.is_some() || o.pr.is_some() || o.allow_empty || !project.sites.is_empty(),
         "No matching mutations. Check --mutate or use --allow-empty"
@@ -981,7 +990,7 @@ async fn run_inner(o: Options, mut project: Project) -> Result<bool> {
         if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
             Baseline::default()
         } else {
-            baseline(&o, &mut project).await?
+            baseline(&o, &mut project, saved).await?
         },
     );
     if o.dry_run_only || o.prepare_baseline.is_some() {

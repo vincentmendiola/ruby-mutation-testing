@@ -38,6 +38,27 @@ Supply `--coverage-manifest manifest.json` for merged reports. Derive `expected`
 
 Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists multiple command names. Always pass it for sharded jobs, including when a missing shard could leave only one command in the report. A single remaining command is indistinguishable from a single-job run.
 
+## Share the original baseline across mutation shards
+
+If multiple shards run the same original tests, prepare that pass once on the unmodified checkout. Use the same runner, source and test selection, exclusions, settings, Ruby environment and imported per-test coverage in every job. In GitHub Actions the CLI uses `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. Elsewhere, export a unique `RMT_RUN_ID` and `RMT_RUN_ATTEMPT` for the pipeline and change the attempt on every retry.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+  --coverage-file coverage/coverage.json --prepare-baseline reports/original.json
+```
+
+Transfer that file as a trusted artifact to each shard in the same attempt. Use a new file under `reports/`, `tmp/` or outside the checkout. The preparation step runs only the original selection. It saves test identities, outcomes and timings plus startup coverage. Treat it like the test report. The checksum detects accidental changes and cannot establish who produced the file.
+
+```sh
+bundle exec ruby-mutation-testing run --runner rspec --static ignore \
+  --coverage-file coverage/coverage.json --baseline-file reports/original.json \
+  --shard "$INDEX/8" --output "reports/shard-$INDEX"
+```
+
+Each shard still validates coverage, prepares its own workspace, verifies its own disabled switches and compares test outcomes. The original durations feed automatic deadlines. If coverage selects different tests or the process environment differs, the shard runs its own original pass. This includes per-job variables such as temporary paths or database URLs. For reproducible jobs, pass the same explicit environment to the CLI in isolated containers. Keep separate databases and caches for every job and worker, including preparation.
+
+A different commit, run, attempt, runtime, source or test inputs, exclusions, mutation plan, coverage file or manifest invalidates the artifact. Use a separate preparation for each runner and repeat it after any such change. Only imported per-test runs in temporary workspaces support sharing. ID-list shards also accept `--baseline-file`. Independent runs and [merging](reporting.md#split-one-run-across-ci-jobs) require no changes.
+
 ## Selection semantics
 
 The runner includes all tests sharing a definition location. A positive line count with no attributed test may come from application boot or suite setup. A missing file, ignored line or non-executable line does not establish zero hits. MRI can execute a multiline array element without assigning it a line counter. When a selected Ruby expression has only `null` counters, both baselines run the full configured suite so imported locations cannot hide a group hook. In `per-test` mode with a temporary copy, the same check applies to positional and keyword defaults on the `def` line. MRI counts the declaration even when every caller supplies the argument. The disabled baseline counts visits to each of these switches. The runner uses the exact test IDs only when their counts account for every hit in SimpleCov’s branch report. A child thread can contribute hits to an example when it inherits the example's probe context, starts during the example and finishes before the example ends. Overlapping examples, visits from pre-existing workers or threads still running at the end of an example, and visits outside a test such as a suite hook keep the full configured selection and omit `coveredBy`. A visit in a forked or separately launched Ruby process also requires the full selection, using a fresh edit. For these fallbacks the JSON mutation's `coverageReason` distinguishes visits outside the runner process from incomplete test attribution. A measured zero with no such visit remains uncovered.

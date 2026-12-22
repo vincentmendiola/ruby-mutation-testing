@@ -67,10 +67,19 @@ pub fn save(
     Ok(())
 }
 
-pub fn load(o: &Options, request: &Value) -> Result<Option<Original>> {
+pub fn load(o: &Options) -> Result<Option<Original>> {
     let Some(path) = &o.baseline_file else {
         return Ok(None);
     };
+    ensure!(
+        !crate::conflicts_with_output(
+            o,
+            &path
+                .canonicalize()
+                .with_context(|| path.display().to_string())?
+        ),
+        "--baseline-file must be distinct from report and log outputs"
+    );
     let mut data: Value =
         serde_json::from_slice(&fs::read(path).with_context(|| path.display().to_string())?)
             .context("Invalid original baseline")?;
@@ -95,13 +104,19 @@ pub fn load(o: &Options, request: &Value) -> Result<Option<Original>> {
                 .all(|t| matches!(t.status.as_str(), "passed" | "skipped" | "excluded")),
         "Invalid original test outcomes"
     );
-    if original.request != digest(request)? || original.environment != environment() {
-        o.log(
-            Level::Info,
-            "Baseline selection or environment changed, running original locally",
-        )?;
-        return Ok(None);
-    }
-    o.log(Level::Info, "Reusing verified original baseline")?;
     Ok(Some(original))
+}
+
+impl Original {
+    pub fn for_request(self, o: &Options, request: &Value) -> Result<Option<Self>> {
+        if self.request != digest(request)? || self.environment != environment() {
+            o.log(
+                Level::Info,
+                "Baseline selection or environment changed, running original locally",
+            )?;
+            return Ok(None);
+        }
+        o.log(Level::Info, "Reusing verified original baseline")?;
+        Ok(Some(self))
+    }
 }

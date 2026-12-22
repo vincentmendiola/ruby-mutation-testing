@@ -3533,7 +3533,7 @@ fn combine_scores_shared_sites_once_and_keeps_runner_specific_files() -> Result<
 #[test]
 fn ci_shards_share_only_the_original_counterless_baseline() -> Result<()> {
     let dir = project(
-        "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\n",
+        "def prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n    v + 4,\n  ]\nend\ndef tax(v)\n  v + 2\nend\n",
         "spec/price_spec.rb",
         r#"require "age"
 RSpec.configure do |config|
@@ -3546,6 +3546,10 @@ RSpec.configure do |config|
 end
 RSpec.describe "prices" do
   it("adds fees") { expect(prices(3)).to eq([4, 5, 6, 7]) }
+  it("adds tax") do
+    skip if ENV["PASSES"] && File.exist?(ENV["PASSES"] + ".skip")
+    expect(tax(2)).to eq(4)
+  end
 end
 "#,
     )?;
@@ -3556,6 +3560,8 @@ end
     let baseline = "reports/base.json";
     let invoke = |args: &[&str], attempt: &str, region: &str, expected: i32| -> Result<()> {
         let output = cli(root)?
+            .env_remove("GITHUB_RUN_ID")
+            .env_remove("GITHUB_RUN_ATTEMPT")
             .env("RMT_RUN_ID", "123")
             .env("RMT_RUN_ATTEMPT", attempt)
             .env("REGION", region)
@@ -3581,7 +3587,11 @@ end
         );
         Ok(())
     };
+    invoke(&["--prepare-baseline", baseline], "", "east", 2)?;
     invoke(&["--prepare-baseline", baseline], "1", "east", 0)?;
+    let saved: Value = serde_json::from_slice(&fs::read(root.join(baseline))?)?;
+    assert!(saved["original"]["startup"]["lines"].is_object());
+    assert!(saved["original"]["tests"][0]["duration_ms"].is_number());
     assert_eq!(fs::read_to_string(passes.path())?, "original\n");
     let shard = |number, output| {
         [
@@ -3601,12 +3611,12 @@ end
             .as_array()
             .context("Missing shard mutations")?;
         assert!(
-            edits.iter().any(
-                |edit| edit["location"]["start"]["line"].as_u64().unwrap() >= 4
-                    && edit["status"] == "Killed"
-            ) && edits
-                .iter()
-                .all(|edit| edit["status"] == "Killed" || edit["status"] == "Ignored"),
+            edits.iter().any(|edit| (4..=6)
+                .contains(&edit["location"]["start"]["line"].as_u64().unwrap())
+                && edit["status"] == "Killed")
+                && edits
+                    .iter()
+                    .all(|edit| edit["status"] == "Killed" || edit["status"] == "Ignored"),
             "{edits:?}"
         );
     }
@@ -3616,6 +3626,8 @@ end
             "merge",
             "reports/one/mutation.json",
             "reports/two/mutation.json",
+            "--reporters",
+            "json",
         ],
     )?;
     assert_eq!(
@@ -3628,7 +3640,46 @@ end
         fs::read_to_string(passes.path())?,
         "original\ninstrumented\ninstrumented\noriginal\ninstrumented\n"
     );
+    // A shard covering only tax narrows to one test and must run its own original.
+    let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    let tax = report["files"][SOURCE]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["location"]["start"]["line"] == 10 && m["mutatorName"] == "NumericLiteral")
+        .context("Missing tax edit")?;
+    fs::write(root.join("reports/tax.ids"), tax["id"].as_str().unwrap())?;
+    fs::write(passes.path(), "")?;
+    invoke(
+        &["--baseline-file", baseline, "--ids-file", "reports/tax.ids"],
+        "1",
+        "east",
+        0,
+    )?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "original\ninstrumented\n"
+    );
+
+    // The local, disabled switches must still confirm the saved outcomes.
+    let skip = passes.path().with_added_extension("skip");
+    fs::write(&skip, "")?;
+    invoke(&retry, "1", "east", 2)?;
+    fs::remove_file(skip)?;
     invoke(&retry, "2", "east", 2)?;
-    fs::write(root.join(baseline), "{}")?;
+    invoke(
+        &[&retry[..], &["--exclude-tag", "slow"]].concat(),
+        "1",
+        "east",
+        2,
+    )?;
+    let coverage = root.join("coverage/coverage.json");
+    let bytes = fs::read_to_string(&coverage)?;
+    fs::write(&coverage, format!("{bytes} "))?;
+    invoke(&retry, "1", "east", 2)?;
+    fs::write(coverage, bytes)?;
+    let mut corrupt = saved;
+    corrupt["original"]["tests"][0]["duration_ms"] = 999999.into();
+    fs::write(root.join(baseline), corrupt.to_string())?;
     invoke(&retry, "1", "east", 2)
 }

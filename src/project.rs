@@ -326,13 +326,56 @@ end"#,
     Ok((grammar, version.to_owned(), build.to_owned()))
 }
 
-pub fn changed_sites(o: &Options, base: &str) -> Result<Vec<Site>> {
+fn head() -> Result<String> {
+    Ok(git(&["rev-parse", "--verify", "HEAD"])?.trim().to_owned())
+}
+
+pub fn changed_sites(o: &Options, base: &str, config: &Value) -> Result<Vec<Site>> {
+    ensure!(
+        config["commit"] == head()?,
+        "Report commit does not match HEAD"
+    );
     let (_, changes) = diff(base, DiffScope::Lines)?;
     if changes.is_empty() {
         return Ok(vec![]);
     }
-    let (grammar, _, _) = runtime(o.rails, false)?;
-    discover_sites(o, &files(o)?, grammar, Some(&changes), None)
+    // Suites can select different sources. Reuse only data, never load commands
+    // or plugin paths from a report.
+    let configs = match config.get("runners") {
+        Some(runners) => vec![&runners["minitest"], &runners["rspec"]],
+        None => vec![config],
+    };
+    let mut scopes = HashSet::new();
+    let mut sites = Vec::new();
+    let mut seen = HashSet::new();
+    let mut selection = o.clone();
+    for scope in configs {
+        if !scopes.insert((
+            &scope["rails"],
+            &scope["mutate"],
+            &scope["ignore"],
+            &scope["exclude"],
+        )) {
+            continue;
+        }
+        selection.rails = scope["rails"].as_bool().context("Missing Rails mode")?;
+        selection.mutate = serde_json::from_value(scope["mutate"].clone())?;
+        selection.ignore = serde_json::from_value(scope["ignore"].clone())?;
+        selection.exclude = serde_json::from_value(scope["exclude"].clone())?;
+        let (grammar, _, _) = runtime(selection.rails, false)?;
+        for site in discover_sites(
+            &selection,
+            &files(&selection)?,
+            grammar,
+            Some(&changes),
+            None,
+        )? {
+            if seen.insert(site.record["id"].clone()) {
+                sites.push(site);
+            }
+        }
+    }
+    Ok(sites)
 }
 
 fn discover_sites(
@@ -455,6 +498,22 @@ fn discover_sites(
 }
 
 pub fn discover(o: &mut Options) -> Result<Project> {
+    if std::env::current_dir()?
+        .ancestors()
+        .any(|dir| dir.join(".git").exists())
+    {
+        let commit = head();
+        // An uncommitted project can still run locally without a comparison base.
+        o.commit = if o.shard.is_some()
+            || o.ids_file.is_some()
+            || o.prepare_baseline.is_some()
+            || o.changed_threshold.is_some()
+        {
+            Some(commit?)
+        } else {
+            commit.ok()
+        };
+    }
     let files = files(o)?;
     let (grammar, runtime, ruby_build) = runtime(
         o.rails,

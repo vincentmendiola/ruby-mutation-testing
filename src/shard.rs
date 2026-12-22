@@ -9,7 +9,6 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashSet},
     env, fs,
-    process::Command,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -125,22 +124,10 @@ fn inputs(o: &Options, p: &Project) -> Result<(String, Option<String>, String)> 
         o.in_place,
         o.max_worker_reuse
     ]);
-    let commit = if env::current_dir()?
-        .ancestors()
-        .any(|dir| dir.join(".git").exists())
-    {
-        let head = Command::new("git")
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output()?;
-        ensure!(
-            head.status.success(),
-            "Cannot identify the commit for sharding"
-        );
-        update(&mut h, "HEAD", &head.stdout);
-        Some(String::from_utf8(head.stdout)?.trim().to_owned())
-    } else {
-        None
-    };
+    let commit = o.commit.clone();
+    if let Some(head) = &commit {
+        update(&mut h, "HEAD", head.as_bytes());
+    }
     for name in [
         "GITHUB_RUN_ID",
         "GITHUB_RUN_ATTEMPT",

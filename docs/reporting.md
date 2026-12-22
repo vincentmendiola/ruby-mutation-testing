@@ -34,7 +34,7 @@ bundle exec ruby-mutation-testing score reports/combined/mutation.json \
   --changed-base origin/main --threshold 80 --changed-threshold 75
 ```
 
-Use the same clean checkout and source selection, including custom `--mutate` ranges and exclusions. For combined reports, select the union of both suites' sources. The check discovers expected edits on changed lines and matches their IDs and source against the report. Missing results or mismatched edits exit 2. The reported outcomes determine both scores, so edits ignored at runtime stay out of the denominator. Both checks compare before rounding. A missed minimum exits 1. With no scorable changed edits, only the overall check applies.
+Use the same clean checkout and plugin configuration. The check verifies the report commit and restores the source globs, ranges, exclusions and Rails mode of each suite. The check discovers expected edits on changed lines and matches their IDs and source against the report. Missing results or mismatched edits exit 2. The reported outcomes determine both scores, so edits ignored at runtime stay out of the denominator. Both checks compare before rounding. A missed minimum exits 1. With no scorable changed edits, only the overall check applies.
 
 ### Compact progress
 

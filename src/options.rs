@@ -72,6 +72,9 @@ pub struct Options {
     /// Select edits touching the diff from the merge base of this ref
     #[arg(long)]
     pub pr: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub commit: Option<String>,
     /// Select changed lines or all eligible edits in changed files
     #[arg(long, value_enum, default_value = "lines", requires = "pr")]
     pub diff_scope: DiffScope,

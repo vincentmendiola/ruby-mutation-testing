@@ -561,7 +561,7 @@ fn changed_score(o: &Options, report: &Value) -> Result<Option<f64>> {
         .as_deref()
         .or(o.pr.as_deref())
         .context("Missing change base")?;
-    let sites = crate::project::changed_sites(o, base)?;
+    let sites = crate::project::changed_sites(o, base, &report["config"])?;
     let mut results = Vec::with_capacity(sites.len());
     for group in sites.chunk_by(|a, b| a.path == b.path) {
         let path = group[0].path.as_ref();

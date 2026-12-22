@@ -4353,6 +4353,10 @@ end
     assert_eq!(fs::read(&path)?, original);
 
     let mut report: Value = serde_json::from_slice(&original)?;
+    let mut stale = report.clone();
+    stale["config"]["commit"] = "different".into();
+    fs::write(&path, serde_json::to_vec(&stale)?)?;
+    score("HEAD", "0", "0", 2)?;
     for invalid in ["Pending", "RuntimeError"] {
         let mut bad = report.clone();
         bad["files"][SOURCE]["mutants"][0]["status"] = invalid.into();

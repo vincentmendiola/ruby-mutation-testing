@@ -3,5 +3,4 @@
 
 require_relative "../lib/ruby_mutation_testing"
 
-ENV["RMT_LIB"] = RubyMutationTesting::LIB
-exec [RubyMutationTesting::BINARY, RubyMutationTesting::BINARY], *ARGV
+exit RubyMutationTesting.run(*ARGV, replace: true)

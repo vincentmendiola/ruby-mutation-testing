@@ -56,6 +56,11 @@ if [ "$1" = test ]; then
 fi
 
 ruby script/package.rb
-test -f "pkg/ruby-mutation-testing-$(target/release/ruby-mutation-testing --version | awk '{print $2}')-$1.gem"
+version=$(target/release/ruby-mutation-testing --version | awk '{print $2}')
+test -f "pkg/ruby-mutation-testing-$version-$1.gem"
 gem install --no-document json_schemer:2.5.0
 ruby test/package.rb
+RMT_CROSS_TARGET=ruby ruby script/package.rb
+ruby test/portable_package.rb
+mkdir -p pkg/ruby
+mv "pkg/ruby-mutation-testing-$version.gem"* pkg/ruby/

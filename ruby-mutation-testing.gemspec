@@ -12,6 +12,11 @@ Gem::Specification.new do |spec|
   spec.metadata["allowed_push_host"] = "https://rubygems.org"
   spec.metadata["rubygems_mfa_required"] = "true"
 
+  spec.bindir = "exe"
+  spec.executables = [spec.name]
+  spec.files = Dir["lib/**/*.rb", "README.md", "docs/*.md", "LICENSE*"]
+  next if ENV["RMT_CROSS_TARGET"] == "ruby"
+
   host = Gem::Platform.local
   if ENV.key?("RMT_CROSS_TARGET")
     raise "Unsupported cross target" unless ENV["RMT_CROSS_TARGET"] == "aarch64-apple-darwin"
@@ -25,7 +30,5 @@ Gem::Specification.new do |spec|
                     "#{host.cpu}-linux-#{host.version == "musl" ? "musl" : "gnu"}"
                   else raise "Unsupported platform #{host}"
                   end
-  spec.bindir = "exe"
-  spec.executables = [spec.name]
-  spec.files = Dir["lib/**/*.rb", "README.md", "docs/*.md", "LICENSE*"] + ["target/release/#{spec.name}"]
+  spec.files << "target/release/#{spec.name}"
 end

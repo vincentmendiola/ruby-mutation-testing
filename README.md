@@ -17,7 +17,11 @@ group :test do
 end
 ```
 
-Run `bundle install` from the project root. For an offline install, unpack the matching platform artifact from a successful build, verify it with `shasum -a 256 -c *.sha256` and put the gem in `vendor/cache` alongside the rest of the bundle. Run `bundle install --local`. Use a disposable test database and test-only credentials. Tests, Rails initializers, plugins, build commands and checkers execute project code with the caller's permissions. The working copy isolates source edits, not network or service access.
+Run `bundle install` from the project root. Keep other platforms in your lockfile, including Intel macOS (`bundle lock --add-platform x86_64-darwin`). Bundler can select the portable `ruby` gem on those hosts. It includes the Ruby coverage collector. Running mutations requires a native gem on a supported host. Check `bundle config get force_ruby_platform` if a supported host installs the portable gem.
+
+For offline installs, verify the downloaded artifacts with `shasum -a 256 -c *.sha256`. Install the matching native gem and the portable gem for mixed lockfiles with `gem install --local --no-document ruby-mutation-testing-*.gem` before `bundle install --local`.
+
+Use a disposable test database and test-only credentials. Tests, Rails initializers, plugins, build commands and checkers execute project code with the caller's permissions. The working copy isolates source edits, not network or service access.
 
 ```sh
 bundle exec ruby-mutation-testing init --runner minitest
@@ -133,6 +137,8 @@ From this repository use Ruby 4, current stable Rust, Cargo and a C toolchain. I
 cargo build --release --locked
 ruby script/package.rb
 ruby test/package.rb
+RMT_CROSS_TARGET=ruby ruby script/package.rb
+ruby test/portable_package.rb
 RMT_CLI="$PWD/target/release/ruby-mutation-testing" ruby script/dogfood.rb
 ```
 
@@ -161,7 +167,7 @@ script/verify-darwin.sh "$RUN_ID"
 
 The candidate workflow builds the arm64 gem with Zig on Linux ARM64. Intel macOS is an optional builder. The local script checks the candidate against the tag, verifies its checksum and runs the installation and CLI tests on this Mac. After success, run the printed publication command. It passes the verified run ID and SHA-256 to `publish.yml`.
 
-The release workflow imports the exact verified gem and builds the four Linux gems. It checks all five checksums, the Ruby self-test and the open benchmark issue gate before requesting RubyGems credentials. If a release fails, verify that no platform was published before retrying. Reconcile any partial publication first.
+The release workflow imports the exact verified gem and builds the four Linux gems and the portable Ruby gem. It checks all six checksums, the Ruby self-test and the open benchmark issue gate before requesting RubyGems credentials. If a release fails, verify that no platform was published before retrying. Reconcile any partial publication first.
 
 To roll back, pin the last working gem version and restore its lockfile. Remove the mutation job if this is your first trial.
 

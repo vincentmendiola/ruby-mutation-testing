@@ -5408,6 +5408,7 @@ end
   raise unless ENV["TEST_ENV_NUMBER"] == (worker == "1" ? "" : worker)
   raise unless ENV["PARALLEL_TEST_GROUPS"] == "2"
   raise unless ENV["CACHE_NAMESPACE"] == "spec-#{worker}"
+  raise unless ENV["DATABASE_URL"] == "postgresql://localhost/shop_test#{ENV.fetch("TEST_ENV_NUMBER")}"
   dir = ENV.fetch("SYNC_DIR")
   File.write(File.join(dir, worker), Process.pid, mode: "wx")
   500.times do
@@ -5434,6 +5435,7 @@ end
             .env("SYNC_DIR", sync.path())
             .env("TEST_ENV_NUMBER", "")
             .env("CACHE_NAMESPACE", "spec-1")
+            .env("DATABASE_URL", "postgresql://localhost/shop_test")
             .env("RMT_RUN_ID", "123")
             .env("RMT_RUN_ATTEMPT", "1")
             .args([
@@ -5448,6 +5450,8 @@ end
                 "TEST_ENV_NUMBER={parallel_tests}",
                 "--baseline-resource",
                 "CACHE_NAMESPACE=spec-{shard}",
+                "--baseline-resource",
+                "DATABASE_URL=postgresql://localhost/shop_test{parallel_tests}",
                 "--reporters",
                 "progress-compact,json",
                 "--concurrency",

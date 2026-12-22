@@ -97,16 +97,32 @@ fn resource_value(
             .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit()),
         "Expected an uppercase test resource name"
     );
-    if name == "TEST_ENV_NUMBER" && template == "{parallel_tests}" {
+    let parallel_db = name == "DATABASE_URL"
+        && template.matches("{parallel_tests}").count() == 1
+        && template
+            .split('?')
+            .next()
+            .and_then(|url| url.rsplit_once('/'))
+            .is_some_and(|(_, db)| {
+                db.strip_suffix(".sqlite3")
+                    .unwrap_or(db)
+                    .ends_with("{parallel_tests}")
+            });
+    if name == "TEST_ENV_NUMBER" && template == "{parallel_tests}" || parallel_db {
         ensure!(
             slot > 0,
             "Use --shard 1/N to prepare a parallel_tests baseline"
         );
-        return Ok(if slot == 1 {
+        let number = if slot == 1 {
             String::new()
         } else {
             slot.to_string()
-        });
+        };
+        let value = template.replace("{parallel_tests}", &number);
+        if parallel_db {
+            crate::options::validate_database(&value, false)?;
+        }
+        return Ok(value);
     }
     let redis_db = match name {
         "REDIS_DB" | "VALKEY_DB" => Some(template),
@@ -416,6 +432,18 @@ fn isolated_resources_cover_every_slot_without_overlap() -> Result<()> {
         ("TEST_ENV_NUMBER", "{parallel_tests}", 1, ""),
         ("TEST_ENV_NUMBER", "{parallel_tests}", 2, "2"),
         (
+            "DATABASE_URL",
+            "postgresql://localhost/shop_test{parallel_tests}",
+            1,
+            "postgresql://localhost/shop_test",
+        ),
+        (
+            "DATABASE_URL",
+            "postgresql://localhost/shop_test{parallel_tests}",
+            2,
+            "postgresql://localhost/shop_test2",
+        ),
+        (
             "QUEUE_REDIS_URL",
             "redis://localhost:6379/{shard+1}",
             64,
@@ -435,6 +463,18 @@ fn isolated_resources_cover_every_slot_without_overlap() -> Result<()> {
         );
     }
     for (name, template) in [
+        (
+            "DATABASE_URL",
+            "postgresql://host{parallel_tests}/shop_test",
+        ),
+        (
+            "DATABASE_URL",
+            "postgresql://host/production{parallel_tests}",
+        ),
+        (
+            "DATABASE_URL",
+            "postgresql://host/shop_test?pool={parallel_tests}",
+        ),
         ("REDIS_DB", "{shard+64}"),
         ("REDIS_DB", "{shard+4294967295}"),
         ("REDIS_DB", "{shard+-1}"),

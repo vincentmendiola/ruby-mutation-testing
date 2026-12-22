@@ -35,6 +35,8 @@ The [upstream registry](https://github.com/stryker-mutator/stryker-js/blob/v10.2
 
 Ruby also uses `NumericLiteral`, `Range`, `SymbolLiteral`, `MethodBody`, `DefaultArgument`, `KeywordDefault`, `ControlFlow`, `Delegation`, `Rescue`, `Ensure` and `NilGuard`. `NumericLiteral` replaces zero with one and other values with zero, preserving the Ruby type. For example, `0e0` becomes `1.0`, `2.5` becomes `0.0` and `0` becomes `1`. Exact duplicate edits appear once. A Rails-specific edit takes priority over an identical generic edit.
 
+For a method with one parameter defaulting to `false`, discovery skips the `nil` replacement when the body uses the parameter only as a direct `if`, `unless` or ternary condition with literal branches. The `true` replacement remains. Calls and other uncertain uses keep both edits.
+
 ### Regex scope
 
 [StrykerJS selects level 1](https://github.com/stryker-mutator/stryker-js/blob/v10.2.0/packages/instrumenter/src/mutators/regex-mutator.ts) from [Weapon RegeX 2.0](https://github.com/stryker-mutator/weapon-regex/blob/v2.0.0/README.md#supported-mutators). Ruby covers the seven families in that level through source tokens. It removes beginning and end anchors, negates bracket classes, predefined classes and Unicode properties, removes whole quantifiers including lazy or possessive suffixes, and reverses positive and negative lookahead and lookbehind.

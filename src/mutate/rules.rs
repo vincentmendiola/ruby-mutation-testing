@@ -198,19 +198,19 @@ impl Catalog<'_, '_> {
                 "Rescue",
             ),
             CallNode { .. } => self.call(n.as_call_node().unwrap()),
-            OptionalParameterNode { .. } => self.edit(
-                n.as_optional_parameter_node().unwrap().value().location(),
-                "nil",
-                "DefaultArgument",
-            ),
-            OptionalKeywordParameterNode { .. } => self.edit(
-                n.as_optional_keyword_parameter_node()
-                    .unwrap()
-                    .value()
-                    .location(),
-                "nil",
-                "KeywordDefault",
-            ),
+            OptionalParameterNode { .. } | OptionalKeywordParameterNode { .. } => {
+                let (value, operator) = if let Some(arg) = n.as_optional_parameter_node() {
+                    (arg.value(), "DefaultArgument")
+                } else {
+                    (
+                        n.as_optional_keyword_parameter_node().unwrap().value(),
+                        "KeywordDefault",
+                    )
+                };
+                if value.as_false_node().is_none() || !condition_only(n, parent) {
+                    self.edit(value.location(), "nil", operator)
+                }
+            }
             StatementsNode { .. } => {
                 let operator = match parent {
                     Some(DefNode { .. }) => "MethodBody",
@@ -715,4 +715,66 @@ impl Catalog<'_, '_> {
             }
         }
     }
+}
+
+// With a single parameter and no other bindings, every local read names it.
+// Reject anything outside literal branches, including calls that can observe locals.
+fn condition_only(parameter: &Node, parent: Option<&Node>) -> bool {
+    use Node::*;
+    let Some(method) = parent.and_then(Node::as_def_node) else {
+        return false;
+    };
+    if method
+        .parameters()
+        .is_none_or(|params| params.location().as_slice() != parameter.location().as_slice())
+    {
+        return false;
+    }
+    let Some(body) = method.body() else {
+        return false;
+    };
+    let mut tested = false;
+    fn safe(node: Node, tested: &mut bool) -> bool {
+        match node {
+            StatementsNode { .. } => node
+                .as_statements_node()
+                .unwrap()
+                .body()
+                .iter()
+                .all(|n| safe(n, tested)),
+            IfNode { .. } => {
+                let branch = node.as_if_node().unwrap();
+                *tested = true;
+                branch.predicate().as_local_variable_read_node().is_some()
+                    && branch
+                        .statements()
+                        .is_none_or(|s| safe(s.as_node(), tested))
+                    && branch.subsequent().is_none_or(|s| safe(s, tested))
+            }
+            UnlessNode { .. } => {
+                let branch = node.as_unless_node().unwrap();
+                *tested = true;
+                branch.predicate().as_local_variable_read_node().is_some()
+                    && branch
+                        .statements()
+                        .is_none_or(|s| safe(s.as_node(), tested))
+                    && branch
+                        .else_clause()
+                        .is_none_or(|s| safe(s.as_node(), tested))
+            }
+            ElseNode { .. } => node
+                .as_else_node()
+                .unwrap()
+                .statements()
+                .is_none_or(|s| safe(s.as_node(), tested)),
+            TrueNode { .. }
+            | FalseNode { .. }
+            | NilNode { .. }
+            | IntegerNode { .. }
+            | StringNode { .. }
+            | SymbolNode { .. } => true,
+            _ => false,
+        }
+    }
+    safe(body, &mut tested) && tested
 }

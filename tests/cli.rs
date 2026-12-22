@@ -3764,7 +3764,7 @@ RSpec.describe "broad checks" do
       sleep 0.08
     end
   end
-  after(:context) { raise "split group" unless @seen == [0, 1, 2] }
+  after(:context) { raise "split group" unless @seen.sort == [0, 1, 2] }
 end
 "#,
     )?;
@@ -3803,8 +3803,12 @@ end
         ];
         let output = run(root, &[&args[..], flags].concat())?;
         let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
-        let edit = &report["files"][SOURCE]["mutants"][0];
-        assert_eq!(edit["mutatorName"], "ArithmeticOperator", "{edit}");
+        let edit = report["files"][SOURCE]["mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mutatorName"] == "ArithmeticOperator")
+            .context("fee addition")?;
         assert_eq!(edit["status"], status, "{edit}");
         assert_eq!(edit["testsCompleted"], completed, "{edit}");
         assert_eq!(edit["coveredBy"].as_array().unwrap().len(), 4);

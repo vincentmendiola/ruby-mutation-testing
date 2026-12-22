@@ -208,7 +208,7 @@ impl Baseline {
             return None;
         }
         let elapsed = ids.iter().try_fold(self.overhead_ms, |ms, id| {
-            ms.checked_add(*self.durations.get(id.as_str()?)?)
+            ms.checked_add(self.durations.get(id.as_str()?)?.saturating_sub(1))
         })?;
         Some(
             o.timeout_ms
@@ -640,11 +640,17 @@ async fn baseline(
     report::event(o, 0, "onDryRunCompleted", &json!({"tests":tests}))?;
     let mut durations = HashMap::new();
     let mut overhead_ms = elapsed.as_millis() as u64;
-    if per_test && o.selected_timeout_floor_ms.is_some() {
+    if per_test && o.selected_timeout_floor_ms.is_some()
+        || o.fast_first && !o.no_bail && o.runner.as_deref() == Some("rspec")
+    {
         // Runners round to milliseconds. Keep rounding uncertainty in the overhead.
         for test in tests.iter().filter(|t| t.status == "passed") {
             let ms = test.duration_ms.saturating_sub(1);
-            if ms > overhead_ms || durations.insert(test.id.clone(), ms).is_some() {
+            if ms > overhead_ms
+                || durations
+                    .insert(test.id.clone(), test.duration_ms)
+                    .is_some()
+            {
                 durations.clear();
                 break;
             }
@@ -811,6 +817,22 @@ async fn execute(
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
         let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        // The same request reaches fresh workers and forked preload children.
+        // Keep the selection intact and let RSpec order within its group tree.
+        if o.fast_first
+            && !o.no_bail
+            && o.runner.as_deref() == Some("rspec")
+            && let Some(ids) = tests.as_array().filter(|ids| ids.len() > 1)
+            && let Some(times) = ids
+                .iter()
+                .map(|id| {
+                    let id = id.as_str()?;
+                    Some((id, base.durations.get(id)?))
+                })
+                .collect::<Option<BTreeMap<_, _>>>()
+        {
+            req["fast_first"] = json!(times);
+        }
         // A file with only skipped examples can still register suite hooks.
         if o.runner.as_deref() == Some("rspec")
             && eligible_count < base.tests.len()
@@ -1113,7 +1135,7 @@ mod tests {
         let base = Baseline {
             timeout_ms: 5000,
             overhead_ms: 100,
-            durations: HashMap::from([("fast".into(), 0), ("slow".into(), 2000)]),
+            durations: HashMap::from([("fast".into(), 0), ("slow".into(), 2001)]),
             ..Default::default()
         };
         let mut o = Options::try_parse_from(["run", "--timeout-ms", "250"]).unwrap();

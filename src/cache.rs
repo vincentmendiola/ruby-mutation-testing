@@ -80,6 +80,7 @@ fn fingerprint(
         o.static_policy,
         o.preload,
         o.no_bail,
+        o.fast_first,
         o.timeout_factor,
         o.timeout_ms,
         o.selected_timeout_floor_ms,

@@ -133,6 +133,12 @@ Use `--ignored-coverage fallback` (or `"ignored_coverage": "fallback"` in config
 
 Short-circuited expressions can share a line with executed code. Local branch measurements use a separate SimpleCov formatter to recover the condition's byte column, which the public JSON omits.
 
+### Try faster RSpec examples first
+
+Add `--fast-first` or set `"fast_first": true` in the configuration. For fail-fast mutations with verified timings, RSpec orders sibling groups by their fastest selected example and sibling examples by baseline duration. Ties keep their original order. The same selection and group hooks apply in fresh and preloaded workers. A survivor still requires the entire selection to pass.
+
+The default leaves suite order unchanged. Baselines, `--no-bail`, Minitest and RSpec random or custom orders retain their normal ordering. Use fast-first with independent examples.
+
 ## Linux preload workers
 
 The CLI starts each preloader in a private process group as a Linux child subreaper. It needs access to its own `/proc/self/task/<pid>/children`. Applications with pre-existing child processes or unexpected background threads use fresh processes in automatic mode. After each job, the worker terminates and waits for any descendants left behind before accepting the next mutation. The supervisor kills the entire worker process group on timeout or cancellation. Keep spawned processes in the worker group so cancellation reaches them.

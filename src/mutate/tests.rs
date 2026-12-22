@@ -1093,3 +1093,51 @@ fn safe_reads_preserve_distinct_or_unpaired_receiver_edits() {
         assert_edit(src, "x.rb", "CallExpression", "x.name", "nil");
     }
 }
+
+#[test]
+fn false_defaults_require_direct_tests_and_literal_branches() {
+    for (arg, operator, body) in [
+        ("x: false", "KeywordDefault", "x ? :old : :new"),
+        ("x = false", "DefaultArgument", "unless x; 1; else; 2; end"),
+        ("x: false", "KeywordDefault", "if x; :a; elsif x; :b; end"),
+    ] {
+        let src = format!("def f({arg}); {body}; end");
+        assert_edit(&src, "f.rb", "BooleanLiteral", "false", "true");
+        assert!(
+            !generate("f.rb", &src, true)
+                .unwrap()
+                .iter()
+                .any(|m| m.operator == operator),
+            "{src}"
+        );
+    }
+    for body in [
+        "x",
+        "x ? x : nil",
+        "use(x)",
+        "x == false",
+        "x ? :a : super",
+        "x ? :a : binding",
+        "eval('x') if x",
+        "-> { x }",
+        "items.map { |x| x }",
+        "x = true; :a if x",
+        "x && :a",
+        ":unused",
+    ] {
+        assert_edit(
+            &format!("def f(x: false); {body}; end"),
+            "f.rb",
+            "KeywordDefault",
+            "false",
+            "nil",
+        );
+    }
+    assert_edit(
+        "def f(x = false, y = x); x ? 1 : 2; end",
+        "f.rb",
+        "DefaultArgument",
+        "false",
+        "nil",
+    );
+}

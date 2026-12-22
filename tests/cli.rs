@@ -5675,7 +5675,7 @@ end
 #[test]
 fn rspec_workers_supply_only_the_original_baseline() -> Result<()> {
     let dir = project(
-        "def boot(v)\n  v + 1 if v.positive?\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\n",
+        "def boot(v)\n  v + 1 if v.positive?\nend\ndef prices(v)\n  [\n    v + 1,\n    v + 2,\n    v + 3,\n  ]\nend\ndef late_boot(v)\n  v + 2\nend\n",
         "spec/one_spec.rb",
         r#"require_relative "setup"
 RSpec.describe "one" do
@@ -5698,6 +5698,7 @@ end
         root.join("spec/setup.rb"),
         r#"require "age"
 boot(1) unless File.exist?(ENV.fetch("PASSES") + ".boot")
+late_boot(2) if File.exist?(ENV.fetch("PASSES") + ".late")
 RSpec.configure do |config|
   config.before(:suite) do
     if ENV["RMT_WORKER"] == "0"
@@ -5879,6 +5880,19 @@ end"#,
     fs::write(&changed, "")?;
     invoke(&consume, "1", "slow", 0, "reuse=local reason=startup")?;
     fs::remove_file(changed)?;
+    // A previously uncovered line now executes before the first test.
+    let late = passes.path().with_added_extension("late");
+    fs::write(&late, "")?;
+    invoke(&consume, "1", "slow", 0, "reuse=local reason=startup")?;
+    invoke(
+        &[&prepare[..], &["--share-instrumentation"]].concat(),
+        "1",
+        "slow",
+        0,
+        "instrumentation=local reason=startup",
+    )?;
+    assert!(read(baseline)?["original"]["instrumented"].is_null());
+    fs::remove_file(late)?;
     let skip = passes.path().with_added_extension("skip");
     fs::write(&skip, "")?;
     invoke(

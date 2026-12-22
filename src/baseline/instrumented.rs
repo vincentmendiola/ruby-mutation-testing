@@ -23,6 +23,7 @@ use std::{
 pub struct Plan {
     pub sources: BTreeMap<String, (Arc<str>, String)>,
     pub locations: Vec<(Arc<str>, usize, usize)>,
+    pub startup_sites: Vec<usize>,
     pub track_tests: bool,
 }
 
@@ -90,6 +91,7 @@ impl Plan {
             files,
             runner,
             order,
+            &self.startup_sites,
             request,
             markers,
             groups.iter().collect::<BTreeMap<_, _>>(),
@@ -157,11 +159,10 @@ pub fn combine(
     discovery: Vec<Test>,
     mut passes: Vec<Observation>,
 ) -> Result<Observation> {
-    let sources = project
-        .sites
+    let sources = plan
+        .startup_sites
         .iter()
-        .filter(|s| s.pending())
-        .map(|s| s.path.as_ref())
+        .map(|&i| project.sites[i].path.as_ref())
         .collect();
     let mut hits = Vec::new();
     let mut probes = HashMap::<_, BTreeMap<_, _>>::new();

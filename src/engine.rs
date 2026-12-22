@@ -562,7 +562,17 @@ async fn baseline(
     let mut uncertain = BTreeSet::new();
     let mut needs_probe = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let sharing = verified.is_some() || o.prepare_baseline.is_some();
+    let mut plan = Plan {
+        track_tests: per_test && track_tests,
+        ..Plan::default()
+    };
     for site in project.sites.iter_mut().filter(|s| s.pending()) {
+        // Empty imported coverage can hide a new boot hit. Keep these sites
+        // for startup comparisons even after classification as NoCoverage.
+        if verify_startup || sharing {
+            plan.startup_sites.push(site.index);
+        }
         let mut ids = None;
         if let Some(c) = &coverage
             && !site.edit.static_site
@@ -655,12 +665,7 @@ async fn baseline(
     let mut markers = vec![];
     let mut probe_groups = HashMap::new();
     let branch_dir = tempfile::tempdir()?;
-    let sharing = verified.is_some() || o.prepare_baseline.is_some();
     let mut slot_databases = Value::Null;
-    let mut plan = Plan {
-        track_tests: per_test && track_tests,
-        ..Plan::default()
-    };
     // Only the producer executes the disabled bytes. A consumer rebuilds them
     // in memory, including the original literal used by fork/exec markers.
     let marker_dir = match &verified {
@@ -852,16 +857,11 @@ async fn baseline(
             "Instrumented baseline ran different tests"
         );
         let boot = &observation.startup;
-        let startup_changed = (verify_startup || sharing)
-            && project
-                .sites
-                .iter()
-                .filter(|site| site.pending())
-                .any(|site| {
-                    (site.line..=site.end_line).any(|line| {
-                        startup.reached(&site.path, line) != boot.reached(&site.path, line)
-                    })
-                });
+        let startup_changed = plan.startup_sites.iter().any(|&i| {
+            let site = &project.sites[i];
+            (site.line..=site.end_line)
+                .any(|line| startup.reached(&site.path, line) != boot.reached(&site.path, line))
+        });
         if let Some(path) = &o.prepare_baseline {
             if startup_changed {
                 crate::baseline::log(o, "instrumentation=local reason=startup")?;
@@ -1816,6 +1816,7 @@ mod tests {
         };
         let plan = Plan {
             locations: vec![("fee.rb".into(), 2, 3)],
+            startup_sites: vec![1],
             ..Plan::default()
         };
         let pass = |id: &str, boot: u64| -> Result<Observation> {

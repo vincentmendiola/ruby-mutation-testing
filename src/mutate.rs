@@ -166,7 +166,7 @@ pub fn generate_with_options(
     // produces exactly the same edit as removing a single Rails declaration.
     edits.sort_by_key(|m| (m.start, m.end, !m.operator.starts_with("Rails")));
     let mut seen = HashSet::new();
-    edits.retain(|m| seen.insert((m.start, m.end, m.replacement.clone())));
+    edits.retain(|m| seen.insert(output_key(source.as_bytes(), m)));
     for comment in result.comments() {
         let loc = comment.location();
         let Some(rest) = text(&loc).strip_prefix('#').map(str::trim_start) else {
@@ -223,6 +223,33 @@ pub fn generate_with_options(
         }
     }
     Ok(edits)
+}
+
+// Trim the common suffix, then the common prefix, of source and edited source.
+// Compare across the edit boundary so removing either ! in !!x gives one key.
+// Keep the actual Prism span intact for instrumentation, reports and IDs.
+fn output_key(source: &[u8], edit: &Mutation) -> (usize, usize, Vec<u8>) {
+    let prefix = &source[..edit.start];
+    let replacement = edit.replacement.as_bytes();
+    let suffix = source[..edit.end]
+        .iter()
+        .rev()
+        .zip(replacement.iter().rev().chain(prefix.iter().rev()))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let end = edit.end - suffix;
+    let new_end = edit.start + replacement.len() - suffix;
+    let start = edit.start.min(end).min(new_end);
+    let changed = prefix[start..]
+        .iter()
+        .chain(replacement)
+        .take(new_end - start);
+    let common = source[start..end]
+        .iter()
+        .zip(changed.clone())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (start + common, end, changed.skip(common).copied().collect())
 }
 
 fn text<'a>(loc: &Location<'a>) -> &'a str {

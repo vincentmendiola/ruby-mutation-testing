@@ -67,7 +67,7 @@ end
 Dir.mktmpdir do |dir|
   Dir.chdir(dir) do
     Dir.mkdir("test")
-    File.write("test/case_test.rb", <<~TEST)
+    File.write("test/test_helper.rb", <<~TEST)
       require "simplecov"
       SimpleCov.start do
         command_name "rails"
@@ -79,7 +79,8 @@ Dir.mktmpdir do |dir|
         formats :json
       end
       require "ruby_mutation_testing/minitest_baseline"
-      RubyMutationTesting::MinitestBaseline.install(files: ["test/case_test.rb"])
+      files = Dir["test/**/*_test.rb", "test/**/test_*.rb"].uniq.sort
+      RubyMutationTesting::MinitestBaseline.install(files:)
       require "rails"
       require "rails/test_unit/railtie"
       class TestApp < Rails::Application
@@ -88,6 +89,9 @@ Dir.mktmpdir do |dir|
       end
       TestApp.initialize!
       require "active_support/test_case"
+    TEST
+    File.write("test/case_test.rb", <<~TEST)
+      require_relative "test_helper"
       class RailsCaseTest < ActiveSupport::TestCase
         test("ordinary") { assert true }
       end

@@ -67,20 +67,32 @@ module RubyMutationTesting
     # Observe only methods selected by Minitest, including generated tests.
     def exclude(ids)
       @excluded = ids
+      skip_result = method(:excluded_result)
       hook = Minitest.respond_to?(:run_all_suites) ? :run : :run_one_method
-      Minitest::Runnable.singleton_class.prepend(Module.new do
+      dispatch = Module.new do
         define_method(hook) do |klass, name, reporter|
           id = "minitest:#{klass}##{name}"
           next super(klass, name, reporter) unless ids.include?(id)
 
-          # Report a skip through Minitest so even an excluded-only location
-          # counts as a matched filter, without running setup or the test body.
-          result = Minitest::Result.from(klass.new(name))
-          result.time = 0
-          result.failures << Minitest::Skip.new("Excluded from mutation testing")
-          reporter.record(result)
+          reporter.synchronize { reporter.record(skip_result.call(klass, name)) }
         end
-      end)
+      end
+      # parallelize_me! overrides dispatch on the suite, bypassing Runnable.
+      suites = ids.to_set { it.delete_prefix("minitest:").partition("#").first }
+      Minitest::Runnable.runnables.each do |suite|
+        suite.singleton_class.prepend(dispatch) if suites.include?(suite.name)
+      end
+    end
+
+    def excluded_result(klass, name)
+      # Report a skip through Minitest so even an excluded-only location
+      # counts as a matched filter, without running setup or the test body.
+      result = Minitest::Result.new(name)
+      result.klass = klass.name
+      result.source_location = klass.instance_method(name).source_location
+      result.time = 0
+      result.failures << Minitest::Skip.new("Excluded from mutation testing")
+      result
     end
 
     def expected_exit?(error)

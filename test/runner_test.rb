@@ -71,6 +71,28 @@ def verify_preload(invoke, output, jobs, fresh)
   raise statuses.inspect unless statuses == fresh
 end
 
+def verify_minitest_exclusions(path, invoke)
+  File.write(path, <<~RUBY_CASE)
+    require "minitest/autorun"
+    class ParallelTest < Minitest::Test
+      parallelize_me!
+      def initialize(name)
+        raise "excluded initializer ran" unless name == "test_fast"
+        super
+      end
+      def test_fast = assert(true)
+      def test_slow = flunk
+      def test_unselected = flunk
+    end
+  RUBY_CASE
+  fast, slow, other = %w[fast slow unselected].map { "minitest:ParallelTest#test_#{it}" }
+  mixed = invoke.call(tests: [fast, slow], exclude_test: [slow, other])
+  raise mixed.inspect unless outcome(mixed).sort == [[fast, "passed"], [slow, "excluded"]]
+
+  only = invoke.call(tests: [slow], exclude_test: [slow])
+  raise only.inspect unless outcome(only) == [[slow, "excluded"]] && only.dig("tests", 0, "line") == 9
+end
+
 cases.each do |framework, (file, source)|
   Dir.mktmpdir do |dir|
     Dir.mkdir(File.join(dir, File.dirname(file)))
@@ -119,5 +141,6 @@ cases.each do |framework, (file, source)|
     raise missing.inspect unless missing["error"]
 
     verify_isolation(dir, invoke, output, ids.first)
+    verify_minitest_exclusions(File.join(dir, file), invoke) if framework == "minitest"
   end
 end

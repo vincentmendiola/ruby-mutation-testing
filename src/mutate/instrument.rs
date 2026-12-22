@@ -71,6 +71,17 @@ pub(super) fn switch_source(
         sites.pending.entry(m.start).or_default().push((id, m));
     }
     sites.visit(&parsed.node());
+    // ERB probes introduce newlines. Check source order after traversal,
+    // since a modifier condition is visited before the heredoc it guards.
+    if !sites.erb_heredoc_lines.is_empty() {
+        sites.groups.retain(|&(start, _, _)| {
+            sites
+                .erb_heredoc_lines
+                .range(..start)
+                .next_back()
+                .is_none_or(|(_, &end)| start >= end)
+        });
+    }
     sites
         .groups
         .sort_by_key(|&(a, b, _)| (a, std::cmp::Reverse(b)));
@@ -156,7 +167,7 @@ struct Sites<'a, 'pr> {
     pending: BTreeMap<usize, Alternatives<'a>>,
     groups: Vec<(usize, usize, Alternatives<'a>)>,
     fragments: Vec<StringProbe>,
-    erb_heredoc_lines: HashSet<usize>,
+    erb_heredoc_lines: BTreeMap<usize, usize>,
     stack: Vec<(NodeRange, Node<'pr>)>,
 }
 type NodeRange = Option<(usize, usize)>;
@@ -199,10 +210,14 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
             for (range, _) in &mut self.stack {
                 *range = None;
             }
-            // ERB switches insert a newline before the condition. Any
-            // subsequent argument on this line would become heredoc text.
-            if self.regions.is_some() {
-                self.erb_heredoc_lines.insert(loc.start_line() as usize);
+            if let Some(regions) = self.regions
+                && let Some((start, _)) =
+                    template_span(regions, loc.start() as usize, loc.end() as usize)
+            {
+                let end = self.source[start..]
+                    .find('\n')
+                    .map_or(self.source.len(), |i| start + i);
+                self.erb_heredoc_lines.insert(start, end);
             }
         }
         let eligible = matches!(
@@ -241,10 +256,6 @@ impl<'pr> Visit<'pr> for Sites<'_, 'pr> {
                 | BreakNode { .. }
         ) && !text(&loc).contains('\n')
             && !text(&loc).starts_with("<<")
-            && (self.erb_heredoc_lines.is_empty()
-                || !self
-                    .erb_heredoc_lines
-                    .contains(&(loc.start_line() as usize)))
             && node
                 .as_string_node()
                 .is_none_or(|s| s.opening_loc().is_some())

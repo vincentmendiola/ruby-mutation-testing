@@ -862,21 +862,23 @@ fn operator_switches_preserve_ruby_precedence() -> Result<()> {
 
 #[test]
 fn erb_switches_keep_the_heredoc_opening_line_intact() -> Result<()> {
-    let src = "<%= [<<~SQL.strip, 1].join\n  SELECT\nSQL\n%><%= 2 %>";
-    let edits = generate("query.html.erb", src, true)?;
-    let numbers: Vec<_> = edits
-        .iter()
-        .filter(|m| m.operator == "NumericLiteral")
-        .enumerate()
-        .collect();
-    assert_eq!(numbers.len(), 2);
-    let (template, markers) = instrument_erb(src, &numbers)?.unwrap();
-    assert_eq!(
-        markers.iter().map(|m| m.0).collect::<Vec<_>>(),
-        [1],
-        "{template}"
-    );
-    assert!(template.contains("<<~SQL.strip, 1].join\n"));
+    for expression in ["[<<~SQL.strip, 1].join", "render(<<~SQL) if n > 1"] {
+        let src = format!("<%= {expression}\n  SELECT\nSQL\n%><%= 2 %>");
+        let edits = generate("query.html.erb", &src, true)?;
+        let numbers: Vec<_> = edits
+            .iter()
+            .filter(|m| m.operator == "NumericLiteral")
+            .enumerate()
+            .collect();
+        assert_eq!(numbers.len(), 2);
+        let (template, markers) = instrument_erb(&src, &numbers)?.unwrap();
+        assert_eq!(
+            markers.iter().map(|m| m.0).collect::<Vec<_>>(),
+            [1],
+            "{template}"
+        );
+        assert!(template.contains(expression));
+    }
     Ok(())
 }
 

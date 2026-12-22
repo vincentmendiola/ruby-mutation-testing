@@ -549,7 +549,10 @@ fn classify(site: &mut Site, r: Response) {
     site.record["testsCompleted"] = json!(r.tests.len());
     site.record["duration"] = json!(r.tests.iter().map(|t| t.duration_ms).sum::<u64>());
     if r.timeout {
-        site.status("Timeout", "Mutation exceeded time limit")
+        site.status(
+            "Timeout",
+            r.error.as_deref().unwrap_or("Mutation exceeded time limit"),
+        )
     } else if r.compile_error {
         site.status("CompileError", r.error.unwrap_or_default())
     } else if let Some(e) = r.error {
@@ -644,6 +647,20 @@ async fn execute(
     let mut preload_failed = false;
     let mut uses = 0;
     let mut installed = HashMap::new();
+    let example_timeout = o.example_timeout_ms.map(|ms| {
+        if ms != 0 {
+            return ms;
+        }
+        let slowest = base
+            .tests
+            .iter()
+            .map(|t| t.duration_ms)
+            .max()
+            .unwrap_or_default();
+        slowest
+            .saturating_add(slowest.div_ceil(2))
+            .saturating_add(5000)
+    });
     let all_tests = json!(base.tests.iter().map(|t| &t.id).collect::<Vec<_>>());
     let mut jobs = VecDeque::from(jobs);
     let mut confirming = false;
@@ -654,7 +671,10 @@ async fn execute(
             site.record.get("coveredBy").unwrap_or(&all_tests)
         };
         let timeout_ms = base.selected_timeout(&o, tests).unwrap_or(base.timeout_ms);
-        let req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        let mut req = json!({"files":base.files,"tests":tests,"active":site.index.to_string(),"mutant":site.record});
+        if let Some(ms) = example_timeout {
+            req["example_timeout_ms"] = json!(ms);
+        }
         let can_preload = !preload_failed && eligible(&site);
         if can_preload {
             if !loaded || o.max_worker_reuse > 0 && uses >= o.max_worker_reuse {

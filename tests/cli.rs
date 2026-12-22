@@ -2740,3 +2740,68 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn example_timeout_resets_and_names_the_hanging_example() -> Result<()> {
+    for (file, tests, id) in [
+        (
+            "spec/age_spec.rb",
+            r#"require "age"
+RSpec.describe "age", order: :defined do
+  3.times { it("healthy") { sleep 0.22 } }
+  after(:context) { sleep 0.6 }
+end
+"#,
+            "",
+        ),
+        (
+            "spec/age_spec.rb",
+            r#"require "age"
+RSpec.describe "age", order: :defined do
+  it("first") { sleep 0.22 }
+  it("second") { sleep 5 if adult?(true, 18).nil? }
+end
+"#,
+            "rspec:spec/age_spec.rb[1:2]",
+        ),
+        (
+            "test/age_test.rb",
+            r#"require "minitest/autorun"
+require "age"
+class AgeTest < Minitest::Test
+  def test_hang
+    sleep 5 if adult?(true, 18).nil?
+  end
+end
+"#,
+            "minitest:AgeTest#test_hang",
+        ),
+    ] {
+        let dir = project(CODE, file, tests)?;
+        let root = dir.path();
+        let doc: Value = serde_json::from_slice(&run(root, &["discover"])?.stdout)?;
+        fs::write(
+            root.join("ids"),
+            doc["files"][SOURCE]["mutants"][0]["id"].as_str().unwrap(),
+        )?;
+        let results = mutants(
+            root,
+            &[
+                "--coverage",
+                if id.is_empty() { "off" } else { "per-test" },
+                "--ids-file",
+                "ids",
+                "--example-timeout-ms",
+                "450",
+            ],
+        )?;
+        let m = &results[0];
+        if id.is_empty() {
+            assert_eq!(m["status"], "Survived", "{m}");
+        } else {
+            assert_eq!(m["status"], "Timeout", "{m}");
+            assert_eq!(m["statusReason"], format!("Example {id} exceeded 450 ms"));
+        }
+    }
+    Ok(())
+}

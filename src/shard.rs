@@ -54,6 +54,7 @@ fn inputs(o: &Options, p: &Project) -> Result<String> {
         o.preload,
         o.timeout_ms,
         o.selected_timeout_floor_ms,
+        o.example_timeout_ms,
         o.timeout_factor,
         o.baseline_timeout,
         o.retries,

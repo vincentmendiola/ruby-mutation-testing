@@ -424,6 +424,13 @@ fn compact_progress_distinguishes_baseline_passes() -> Result<()> {
         ],
     )?;
     let log = String::from_utf8(output.stderr)?;
+    let summary = log.lines().last().context("Missing dry run summary")?;
+    assert!(
+        summary.contains("phase=dry-run-only outcome=passed tests=1/1 ")
+            && summary.ends_with("mutations=not-run")
+            && !log.contains("phase=summary"),
+        "{log}"
+    );
     for phase in [
         "original full suite files=1 pass=1/2",
         "instrumented files=1 pass=2/2",
@@ -595,8 +602,9 @@ fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
     )?;
     let root = dir.path();
     std::os::unix::fs::symlink(SOURCE, root.join("fixture_link"))?;
+    let mut empty_shards = 0;
     for (shard, output) in [("1/2", "reports/one"), ("2/2", "reports/two")] {
-        run(
+        let result = run(
             root,
             &[
                 "run",
@@ -606,11 +614,17 @@ fn ci_shards_require_the_empty_partition_and_check_assignment() -> Result<()> {
                 shard,
                 "--threshold",
                 "100",
+                "--reporters",
+                "progress-compact,json",
                 "--output",
                 output,
             ],
         )?;
+        let log = String::from_utf8(result.stderr)?;
+        assert!(log.contains("phase=summary outcome=passed"), "{log}");
+        empty_shards += usize::from(log.contains("mutations=0/0"));
     }
+    assert_eq!(empty_shards, 1);
     let one = "reports/one/mutation.json";
     let two = "reports/two/mutation.json";
     let merge = ["merge", one, two, "--reporters", "clear-text"];
@@ -685,8 +699,20 @@ fn only_skipped_imported_contexts_are_uncovered_but_an_empty_suite_still_fails()
         !edits.is_empty() && edits.iter().all(|m| m["status"] == "NoCoverage"),
         "{edits:?}"
     );
-    let output = run(root, &[&["run", "--dry-run-only"][..], &args].concat())?;
-    assert!(String::from_utf8(output.stderr)?.contains("No eligible tests."));
+    let output = run(
+        root,
+        &[
+            &["run", "--dry-run-only", "--reporters", "progress-compact"][..],
+            &args,
+        ]
+        .concat(),
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    assert!(log.contains("No eligible tests."), "{log}");
+    assert!(
+        log.contains("phase=dry-run-only outcome=passed tests=1/1 "),
+        "{log}"
+    );
     // A counterless expression also forces the imported baseline to load every file.
     let full = mutants(
         root,
@@ -782,6 +808,19 @@ fn imported_minitest_exclusions_require_an_observed_id() -> Result<()> {
     assert_eq!(
         report["testFiles"]["test/age_test.rb"]["tests"][0]["status"],
         "excluded"
+    );
+    let output = run(
+        root,
+        &[
+            &["run", "--dry-run-only", "--reporters", "progress-compact"][..],
+            &args,
+        ]
+        .concat(),
+    )?;
+    let log = String::from_utf8(output.stderr)?;
+    assert!(
+        log.contains("phase=dry-run-only outcome=passed tests=0/0 "),
+        "{log}"
     );
     let path = root.join("coverage.json");
     fs::write(
@@ -4042,8 +4081,23 @@ end
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let log = String::from_utf8_lossy(&output.stderr);
+        if expected == 0 && args.contains(&"--prepare-baseline") {
+            let summary = log.lines().last().context("Missing preparation summary")?;
+            assert!(
+                summary.contains("phase=prepare-baseline outcome=passed tests=2/2 ")
+                    && summary.ends_with("mutations=not-run")
+                    && !log.contains("phase=summary"),
+                "{log}"
+            );
+        }
         if expected == 0 && args.contains(&"--baseline-file") {
-            let log = String::from_utf8_lossy(&output.stderr);
+            let summary = log.lines().last().context("Missing consumer summary")?;
+            assert!(
+                summary.contains("phase=summary outcome=passed")
+                    && !summary.contains("mutations=not-run"),
+                "{log}"
+            );
             let diagnostic = if rack_env != "test" {
                 "reuse=local reason=environment"
             } else if args.contains(&"--ids-file")

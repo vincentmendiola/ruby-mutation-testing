@@ -124,6 +124,8 @@ pub struct Compact {
     counts: BTreeMap<String, usize>,
     active: BTreeMap<usize, Active>,
     pub baseline: Option<crate::process::BaselineProgress>,
+    baseline_only: Option<&'static str>,
+    pub baseline_tests: usize,
 }
 
 impl Compact {
@@ -136,6 +138,14 @@ impl Compact {
             counts: BTreeMap::new(),
             active: BTreeMap::new(),
             baseline: None,
+            baseline_only: if o.prepare_baseline.is_some() {
+                Some("prepare-baseline")
+            } else if o.dry_run_only {
+                Some("dry-run-only")
+            } else {
+                None
+            },
+            baseline_tests: 0,
         }
     }
 
@@ -206,7 +216,17 @@ impl Compact {
         self.print(&phase)
     }
 
-    pub fn print(&self, phase: &str) -> io::Result<()> {
+    pub fn summary(&self, passed: bool) -> io::Result<()> {
+        let phase = self.baseline_only.unwrap_or("summary");
+        let outcome = if passed { "passed" } else { "failed" };
+        let mut label = format!("{phase} outcome={outcome}");
+        if passed && self.baseline_only.is_some() {
+            label.push_str(&format!(" tests={0}/{0}", self.baseline_tests));
+        }
+        self.print(&label)
+    }
+
+    fn print(&self, phase: &str) -> io::Result<()> {
         use std::fmt::Write;
         let mut line = format!(
             "shard {} phase={phase} elapsed={:.1}s mutations={}",
@@ -214,6 +234,8 @@ impl Compact {
             self.started.elapsed().as_secs_f64(),
             if self.baseline.is_some() {
                 "pending".to_owned()
+            } else if self.baseline_only.is_some() {
+                "not-run".to_owned()
             } else {
                 format!("{}/{}", self.completed, self.total)
             }

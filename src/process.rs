@@ -102,6 +102,10 @@ pub fn safe_example(id: &str) -> bool {
 }
 
 impl BaselineProgress {
+    pub fn selected(tests: &[Test]) -> usize {
+        tests.iter().filter(|t| t.status != "excluded").count()
+    }
+
     pub fn snapshot(&self, total: Option<usize>) -> (usize, String, String) {
         // A shorter pwrite can leave a partial UTF-8 character after the newline.
         let bytes = fs::read(&self.path).unwrap_or_default();
@@ -423,11 +427,10 @@ impl Worker {
         }
         let shard = o.shard.as_deref().unwrap_or("1/1");
         let files = request["files"].as_array().unwrap().len();
-        let selected = |tests: &[Test]| tests.iter().filter(|t| t.status != "excluded").count();
         let progress = BaselineProgress {
             label: format!("{phase} files={files}"),
             initial: known
-                .map(selected)
+                .map(BaselineProgress::selected)
                 .or_else(|| request["tests"].as_array().map(Vec::len)),
             path: self.scratch.path().join(format!("progress-{}", self.seq)),
             start: std::time::Instant::now(),
@@ -464,7 +467,7 @@ impl Worker {
                     } else if response.error.is_some() {
                         show("failed", None)?;
                     } else if compact.is_none() {
-                        show("finished", Some(selected(&response.tests)))?;
+                        show("finished", Some(BaselineProgress::selected(&response.tests)))?;
                     }
                     return Ok(response);
                 }

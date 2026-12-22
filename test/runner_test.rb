@@ -84,10 +84,16 @@ def verify_minitest_exclusions(path, invoke)
       def test_slow = flunk
       def test_unselected = flunk
     end
+    describe "Fee#total" do
+      it("expensive") { flunk }
+    end
   RUBY_CASE
   fast, slow, other = %w[fast slow unselected].map { "minitest:ParallelTest#test_#{it}" }
   mixed = invoke.call(tests: [fast, slow], exclude_test: [slow, other])
   raise mixed.inspect unless outcome(mixed).sort == [[fast, "passed"], [slow, "excluded"]]
+
+  spec = "minitest:Fee#total#test_0001_expensive"
+  raise unless outcome(invoke.call(tests: [spec], exclude_test: [spec])) == [[spec, "excluded"]]
 
   only = invoke.call(tests: [slow], exclude_test: [slow])
   raise only.inspect unless outcome(only) == [[slow, "excluded"]] && only.dig("tests", 0, "line") == 9

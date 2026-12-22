@@ -66,6 +66,7 @@ module RubyMutationTesting
 
     # Observe only methods selected by Minitest, including generated tests.
     def exclude(ids)
+      ids = ids.to_set
       @excluded = ids
       skip_result = method(:excluded_result)
       hook = Minitest.respond_to?(:run_all_suites) ? :run : :run_one_method
@@ -78,10 +79,8 @@ module RubyMutationTesting
         end
       end
       # parallelize_me! overrides dispatch on the suite, bypassing Runnable.
-      suites = ids.to_set { it.delete_prefix("minitest:").partition("#").first }
-      Minitest::Runnable.runnables.each do |suite|
-        suite.singleton_class.prepend(dispatch) if suites.include?(suite.name)
-      end
+      # Suite and method names can both contain '#', so match the whole ID.
+      Minitest::Runnable.runnables.each { |suite| suite.singleton_class.prepend(dispatch) }
     end
 
     def excluded_result(klass, name)

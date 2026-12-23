@@ -301,6 +301,24 @@ fn ci_shards_partition_and_merge_shared_coverage() -> Result<()> {
     both.sort();
     assert_eq!(both, all);
     rejects(root, &["discover", "--shard", "0/2"], "")?;
+    let ci = [
+        "run",
+        "--ci-baseline",
+        "ci.json",
+        "--coverage-file",
+        "coverage.json",
+        "--coverage-manifest",
+        "manifest.json",
+    ];
+    for (extra, reason) in [
+        (["--shard", "1/2"], "--prepare-baseline"),
+        (["--coverage", "all"], "per-test"),
+        (["--baseline-file", "original.json"], "--baseline-file"),
+        (["--ids-file", "ids"], "--ids-file"),
+    ] {
+        rejects(root, &[&ci[..], &extra].concat(), reason)?;
+    }
+    rejects(root, &ci[..5], "--coverage-manifest")?;
     rejects(
         root,
         &["run", "--shard", "1/2", "--shard-strategy", "cost"],
@@ -6016,6 +6034,17 @@ end"#,
     ])
 }
 
+// Compare the selected tests, mutations and timeout evidence across executions.
+// Only wall time and the duration of individual assertions may vary.
+fn baseline_results(root: &Path) -> Result<Value> {
+    let mut report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
+    for m in report["files"][SOURCE]["mutants"].as_array_mut().unwrap() {
+        m.as_object_mut().unwrap().remove("duration");
+        m.as_object_mut().unwrap().remove("elapsed");
+    }
+    Ok(serde_json::json!([report["files"], report["testFiles"]]))
+}
+
 #[test]
 fn rspec_ci_reuses_only_a_selected_worker_prefix() -> Result<()> {
     for (setup, reason) in [
@@ -6105,6 +6134,7 @@ end
             "--ci-baseline",
             "coverage/rspec-baseline.json",
         ];
+        let direct = &prepare[2..];
         if dependent {
             invoke(&prepare, 2, "reuse=local reason=order")?;
             assert_eq!(fs::read_to_string(passes.path())?, "second original\n");
@@ -6112,14 +6142,28 @@ end
         } else if !reason.is_empty() {
             invoke(&prepare, 0, &format!("reuse=local reason={reason}"))?;
             assert_eq!(fs::read_to_string(passes.path())?, "first original\n");
+            if reason == "suite-hooks" {
+                invoke(&["--baseline-file", baseline], 0, "reuse=shared")?;
+                let shared = baseline_results(root)?;
+                fs::write(passes.path(), "")?;
+                invoke(direct, 0, "reuse=local reason=suite-hooks")?;
+                assert_eq!(
+                    fs::read_to_string(passes.path())?,
+                    "first original\nfirst instrumented\n"
+                );
+                assert_eq!(baseline_results(root)?, shared);
+            }
         } else {
             invoke(&prepare, 0, "reuse=ci")?;
             assert_eq!(fs::read_to_string(passes.path())?, "");
             invoke(&["--baseline-file", baseline], 0, "reuse=shared")?;
             assert_eq!(fs::read_to_string(passes.path())?, "first instrumented\n");
-            let report: Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
-            assert_eq!(report["files"][SOURCE]["mutants"][0]["status"], "Killed");
-
+            let shared = baseline_results(root)?;
+            assert_eq!(shared[0][SOURCE]["mutants"][0]["status"], "Killed");
+            fs::write(passes.path(), "")?;
+            invoke(direct, 0, "reuse=ci")?;
+            assert_eq!(fs::read_to_string(passes.path())?, "first instrumented\n");
+            assert_eq!(baseline_results(root)?, shared);
             // A changed result in the selected pass must trigger a fresh original.
             fs::write(passes.path(), "")?;
             fs::write(format!("{}.skip", passes.path().display()), "")?;
@@ -6128,6 +6172,12 @@ end
                 0,
                 "reuse=local reason=selected-outcomes",
             )?;
+            assert_eq!(
+                fs::read_to_string(passes.path())?,
+                "first instrumented\nfirst original\n"
+            );
+            fs::write(passes.path(), "")?;
+            invoke(direct, 0, "reuse=local reason=selected-outcomes")?;
             assert_eq!(
                 fs::read_to_string(passes.path())?,
                 "first instrumented\nfirst original\n"
@@ -6289,6 +6339,14 @@ end
     let changed = passes.path().with_added_extension("boot");
     fs::write(&changed, "")?;
     invoke(&consume, "1", "slow", 0, "reuse=local reason=startup")?;
+    let fallback = baseline_results(root)?;
+    fs::write(passes.path(), "")?;
+    invoke(&prepare[2..], "1", "slow", 0, "reuse=local reason=startup")?;
+    assert_eq!(
+        fs::read_to_string(passes.path())?,
+        "instrumented\noriginal\ninstrumented\n"
+    );
+    assert_eq!(baseline_results(root)?, fallback);
     fs::remove_file(changed)?;
     // A previously uncovered line now executes before the first test.
     let late = passes.path().with_added_extension("late");
@@ -6817,9 +6875,12 @@ end"#,
                 "0"
             },
         );
+        let direct = args.starts_with(&["--ci-baseline"]);
+        if !direct {
+            cmd.args(["run", "--shard", "1/1"]);
+        }
         let output = cmd
             .args([
-                "run",
                 "--coverage-file",
                 "coverage/coverage.json",
                 "--coverage-manifest",
@@ -6830,8 +6891,6 @@ end"#,
                 "progress-compact,json",
                 "--concurrency",
                 "1",
-                "--shard",
-                "1/1",
             ])
             .args(args)
             .output()?;
@@ -6840,6 +6899,18 @@ end"#,
             output.status.success() && log.contains(reuse),
             "{args:?} {log}"
         );
+        if direct {
+            for key in [
+                "project_discovery_ms=",
+                "setup_ms=",
+                "ci_validation_ms=",
+                "verification_ms=",
+            ] {
+                assert_eq!(log.matches(key).count(), 1, "{log}");
+            }
+            assert_eq!(log.contains("ci_discovery_ms="), attempt == "1", "{log}");
+            assert_eq!(log.contains("original_ms="), attempt != "1", "{log}");
+        }
         Ok(())
     };
     let prepare = [
@@ -6880,7 +6951,13 @@ end"#,
         ]
     );
     let imported = outcomes("1")?;
+    let expected = baseline_results(root)?;
     fs::remove_file(root.join(baseline))?;
+    invoke(&prepare[2..], "1", "reuse=ci")?;
+    assert!(!root.join(baseline).exists());
+    assert_eq!(baseline_results(root)?, expected);
+    invoke(&prepare[2..], "2", "reuse=local reason=run")?;
+    assert_eq!(baseline_results(root)?, expected);
     // Both generated tests share a definition line. Only fee also covers test_slow.
     for (line, reuse, count) in [
         ("lib/age.rb:8", "reuse=ci", 0),

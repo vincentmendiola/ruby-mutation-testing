@@ -236,10 +236,12 @@ pub async fn load(
     discover["config_root"] = json!(env::current_dir()?);
     discover["dry_run"] = json!(true);
     discover["baseline_discovery"] = json!(true);
-    let mut response = worker
+    let start = std::time::Instant::now();
+    let response = worker
         .baseline("discovery (CI baseline)", "discovery", discover, None, None)
-        .await
-        .context("discovery")?;
+        .await;
+    super::timing(o, "ci_discovery", start.elapsed())?;
+    let mut response = response.context("discovery")?;
     let runtime = response.baseline_runtime.take().context("runtime")?;
     if prefix.is_some() {
         check_guard(response.selection_guard.as_deref())?;

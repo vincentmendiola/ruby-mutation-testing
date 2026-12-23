@@ -1169,9 +1169,11 @@ async fn baseline(
                 .iter()
                 .any(|s| s.pending() && s.edit.static_site))
     {
+        let setup = Instant::now();
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;
         prepare(o, &mut full).await?;
+        crate::baseline::timing(o, "full_setup", setup.elapsed())?;
         files = project.tests.clone();
         let start = Instant::now();
         tests = original(
@@ -1190,6 +1192,7 @@ async fn baseline(
             false,
         )?;
         elapsed = start.elapsed();
+        crate::baseline::timing(o, "full_original", elapsed)?;
         timeout_ms = timeout_ms.max(suite_timeout(elapsed));
         // This local rerun replaced the narrower shared selection.
         shared_probe_timeout_ms = 0;

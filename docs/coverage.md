@@ -98,9 +98,9 @@ bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-t
   --ci-baseline coverage/rspec-baseline.json --shard 1/1
 ```
 
-The direct command uses one baseline workspace for CI discovery, any local fallback and the disabled switches. Mutations still run in isolated workers. For multiple shards, use `--prepare-baseline reports/original.json` in place of `--shard 1/1` above, then use `--baseline-file` as described below.
+The direct command uses one baseline workspace for CI discovery, local replay of that selection and the disabled switches. If startup activity or conflicting coverage requires widening the selection, the full suite reruns in a clean workspace. Mutations still run in isolated workers. For multiple shards, use `--prepare-baseline reports/original.json` in place of `--shard 1/1` above, then use `--baseline-file` as described below.
 
-The baseline log reports project discovery and partitioning (`project_discovery_ms`), coverage import (`coverage_import_ms`), workspace and worker creation (`setup_ms`) and CI validation (`ci_validation_ms`). Validation includes `ci_discovery_ms` when Ruby enumerates tests. Local originals and disabled passes report `original_ms` and `verification_ms` separately when run.
+The baseline log reports project discovery and partitioning (`project_discovery_ms`), coverage import (`coverage_import_ms`), workspace and worker creation (`setup_ms`) and CI validation (`ci_validation_ms`). Validation includes `ci_discovery_ms` when Ruby enumerates tests. Local originals and disabled passes report `original_ms` and `verification_ms` separately when run. An expanded full-suite check adds `full_setup_ms` and `full_original_ms`.
 
 The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. The runner checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate includes each worker’s setup and group hooks. This can overestimate a shared boot.
 

@@ -6770,7 +6770,7 @@ require "simplecov"
 SimpleCov.start do
   command_name "mini-1"
   coverage_dir "coverage/mini-1"
-  enable_eval_coverage
+  enable_coverage :eval
   merging true
   parallel_tests false
   track_tests

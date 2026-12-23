@@ -367,25 +367,23 @@ module RubyMutationTesting
 
       load_runner
       # SimpleCov installs its RSpec around hook only when RSpec is already loaded.
-      start_coverage if @request["coverage_dir"]
-      WorkerDatabase.install_for(@request) if @request["rails"]
+      start_coverage(@request) if @request["coverage_dir"]
+      guard_database
       @request["preload"] ? preload : execute
     rescue StandardError, ScriptError => e
       write(error: e.full_message)
       exit 1
     end
 
-    def start_coverage
+    def start_coverage(request)
       require "simplecov"
-      request = @request
       SimpleCov.start do
         coverage_path request.fetch("coverage_dir")
         merging false
         parallel_tests false
         track_tests request.fetch("track_tests", true)
-        if request["rails"]
-          request["cover_views"] ? cover_views : enable_eval_coverage
-        end
+        enable_coverage :eval if request["rails"] && !request["cover_views"]
+        cover_views if request["cover_views"]
         enable_coverage :branch if request["branches"]
         formats :json
         formatters [SimpleCov::Formatter::JSONFormatter, BranchFormatter] if request["branches"]
@@ -522,6 +520,10 @@ module RubyMutationTesting
 
       missing = expected - ids
       raise "Missing tests: #{missing}" unless missing.empty?
+    end
+
+    def guard_database
+      WorkerDatabase.install_for(@request) if @request["rails"]
     end
   end
 end

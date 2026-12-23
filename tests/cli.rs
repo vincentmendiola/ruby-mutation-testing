@@ -6180,6 +6180,8 @@ RSpec.shared_examples "fees" do
 end
 "#,
     )?;
+    fs::create_dir(root.join("config"))?;
+    fs::write(root.join("config/application.rb"), "")?;
     init_project(root)?;
     let passes = tempfile::NamedTempFile::new()?;
     fs::create_dir(root.join(".bundle"))?;
@@ -6250,6 +6252,7 @@ end
         .as_array()
         .context("missing timings")?;
     let worker_data: Value = serde_json::from_str(read(evidence)?["payload"].as_str().unwrap())?;
+    assert_eq!(worker_data["workers"][0]["view_coverage"], false);
     let branch = &worker_data["workers"][0]["startup"]["branches"][SOURCE][0];
     assert_eq!(branch["line"], 2);
     assert_eq!(branch["hits"], 1);
@@ -6727,20 +6730,30 @@ fn minitest_workers_supply_only_the_original_baseline() -> Result<()> {
         "test/age_test.rb",
         r#"require "minitest/autorun"
 require "age"
+require "erb"
 class AgeTest < Minitest::Test
   def self.run_order = :alpha
   [17, 18].each do |age|
     define_method("test_age_#{age}") do
       File.open(ENV.fetch("PASSES"), "a") { |f| f.puts age }
+      view = ERB.new(File.read("age.html.erb"))
+      view.filename = File.expand_path("age.html.erb")
+      assert_equal (age >= 18).to_s, view.result_with_hash(age:)
       assert_equal age, partial(fee(age))
       assert_equal age == 18, adult?(true, age)
     end
   end
   def test_slow = assert adult?(true, fee(18))
 end
+if defined?(SimpleCov) && ENV["RMT_WORKER"]
+  raise "unexpected template discovery" unless SimpleCov.view_coverage? == (ENV["EXPECT_VIEWS"] == "1")
+end
 "#,
     )?;
     let root = dir.path();
+    fs::create_dir(root.join("config"))?;
+    fs::write(root.join("config/environment.rb"), "")?;
+    fs::write(root.join("age.html.erb"), "<%= age >= 18 %>")?;
     init_project(root)?;
     let passes = tempfile::NamedTempFile::new()?;
     let configure = |mut cmd: Command, attempt: &str| {
@@ -6757,6 +6770,7 @@ require "simplecov"
 SimpleCov.start do
   command_name "mini-1"
   coverage_dir "coverage/mini-1"
+  enable_coverage :eval
   merging true
   parallel_tests false
   track_tests
@@ -6794,7 +6808,16 @@ end"#,
     }
     let baseline = "reports/original.json";
     let invoke = |args: &[&str], attempt: &str, reuse: &str| -> Result<()> {
-        let output = configure(cli(root)?, attempt)
+        let mut cmd = configure(cli(root)?, attempt);
+        cmd.env(
+            "EXPECT_VIEWS",
+            if args.contains(&"age.html.erb") {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        let output = cmd
             .args([
                 "run",
                 "--coverage-file",
@@ -6862,6 +6885,7 @@ end"#,
     for (line, reuse, count) in [
         ("lib/age.rb:8", "reuse=ci", 0),
         ("lib/age.rb:11", "reuse=local reason=selection", 2),
+        ("age.html.erb", "reuse=local reason=view-coverage", 2),
     ] {
         fs::write(passes.path(), "")?;
         invoke(&[&prepare[..], &["--mutate", line]].concat(), "1", reuse)?;

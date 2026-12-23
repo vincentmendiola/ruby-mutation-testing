@@ -284,6 +284,9 @@ pub struct Options {
     pub no_warnings: bool,
     #[arg(long)]
     pub rails: bool,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub cover_views: bool,
 }
 
 pub const CONFIG: &str = ".ruby-mutation.json";

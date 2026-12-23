@@ -367,7 +367,7 @@ module RubyMutationTesting
 
       load_runner
       # SimpleCov installs its RSpec around hook only when RSpec is already loaded.
-      start_coverage if @request["coverage_dir"]
+      start_coverage(@request) if @request["coverage_dir"]
       guard_database
       @request["preload"] ? preload : execute
     rescue StandardError, ScriptError => e
@@ -375,15 +375,15 @@ module RubyMutationTesting
       exit 1
     end
 
-    def start_coverage
+    def start_coverage(request)
       require "simplecov"
-      request = @request
       SimpleCov.start do
         coverage_path request.fetch("coverage_dir")
         merging false
         parallel_tests false
         track_tests request.fetch("track_tests", true)
-        cover_views if request["rails"]
+        enable_coverage :eval if request["rails"] && !request["cover_views"]
+        cover_views if request["cover_views"]
         enable_coverage :branch if request["branches"]
         formats :json
         formatters [SimpleCov::Formatter::JSONFormatter, BranchFormatter] if request["branches"]

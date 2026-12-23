@@ -1,6 +1,6 @@
 # Reuse a SimpleCov baseline
 
-Start SimpleCov 1.3.2 in the normal CI job before loading application code. With RSpec, load RSpec Core first so SimpleCov can install its example hook. Configure the existing SimpleCov block with `track_tests` and `formats :json` (or `formats :html, :json`). Include `cover_views` for Rails templates. Use separate processes for parallel tests. Threaded suites share counters and cannot attribute hits to individual tests.
+Start SimpleCov 1.3.2 in the normal CI job before loading application code. With RSpec, load RSpec Core first so SimpleCov can install its example hook. Configure the existing SimpleCov block with `track_tests` and `formats :json` (or `formats :html, :json`). For Ruby-only Rails runs, keep your existing coverage scope. Rails detection uses `config/application.rb` or `config/environment.rb`. Add `cover_views` to each worker when mutating ERB. It also compiles unrendered templates and can increase the number of measurable lines. Without it, ERB selections cannot reuse CI baseline results (`view-coverage`). Imported coverage still needs executable counters for selected templates. Use separate processes for parallel tests. Threaded suites share counters and cannot attribute hits to individual tests.
 
 Pass the [public JSON report](https://github.com/simplecov-ruby/simplecov/blob/v1.3.2/docs/Formatters.md#json-schema-for-coveragejson) with `--coverage-file coverage/coverage.json`. Use a clean checkout of the exact tested commit, including the synthetic merge if CI used one. The command checks the report's Git commit against HEAD. A report alone cannot establish whether a single test job ran every intended test or had uncommitted changes. Publish artifacts only from successful jobs on clean checkouts. Untracked gems under the app’s `vendor/bundle/` are excluded from the import check. Tracked edits anywhere and untracked application code still invalidate the report.
 
@@ -69,7 +69,7 @@ SimpleCov.start do
   track_tests
   enable_coverage :branch
   formats :json
-  # Add cover_views for Rails.
+  # Add cover_views only when testing ERB mutations.
 end
 require "ruby_mutation_testing/rspec_baseline"
 RubyMutationTesting::RSpecBaseline.install(exclude_tag: ["slow"])

@@ -375,6 +375,7 @@ impl Worker {
         if let Some(dir) = coverage {
             request["coverage_dir"] = json!(std::path::absolute(dir)?);
             request["branches"] = json!(true);
+            request["cover_views"] = json!(self.options.cover_views);
         }
         Ok(output)
     }

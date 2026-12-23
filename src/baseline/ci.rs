@@ -37,6 +37,8 @@ struct Producer {
     run_id: String,
     attempt: String,
     runtime: String,
+    #[serde(default)]
+    view_coverage: bool,
     exclude_test: Vec<String>,
     exclude_tag: Vec<String>,
     resultset_sha256: String,
@@ -84,6 +86,7 @@ fn evidence(o: &Options, path: &Path) -> Result<Vec<Producer>> {
     tags.sort();
     ids.sort();
     for producer in &export.workers {
+        ensure!(!o.cover_views || producer.view_coverage, "view-coverage");
         ensure!(
             expected.remove(&producer.command_name) && !producer.tests.is_empty(),
             "workers"

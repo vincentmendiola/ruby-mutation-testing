@@ -80,9 +80,11 @@ module RubyMutationTesting
       return unless tests.uniq { it[:id] }.size == @count
 
       files = test_files.map { Pathname(it).expand_path.relative_path_from(Pathname.pwd).to_s }
+      # Match the CLI's Rails detection independently of SimpleCov's template globs.
+      rails = File.exist?("config/application.rb") || File.exist?("config/environment.rb")
       data = @metadata.merge(tests:, files:, resultset_sha256:, selection_guard: @selection_guard,
-                             runtime: self.class.runtime(rails: SimpleCov.view_coverage?), startup: @startup,
-                             branches: @formatter.branches(result), elapsed_ms:,)
+                             runtime: self.class.runtime(rails:), view_coverage: SimpleCov.view_coverage?,
+                             startup: @startup, branches: @formatter.branches(result), elapsed_ms:,)
       self.class.write(@path.join("#{self.class.runner}-baseline.json"), data)
     end
 

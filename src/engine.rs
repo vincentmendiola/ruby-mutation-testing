@@ -1599,7 +1599,7 @@ pub async fn run(mut o: Options, mut project: Project, common: Option<Vec<Site>>
 }
 
 async fn run_inner(
-    o: Options,
+    mut o: Options,
     mut project: Project,
     saved: Option<crate::baseline::Original>,
     imported: Option<Coverage>,
@@ -1635,6 +1635,12 @@ async fn run_inner(
             project.tests.len()
         ),
     )?;
+    // Shared instrumentation verifies the common plan, even on a Ruby-only shard.
+    o.cover_views = common
+        .as_deref()
+        .unwrap_or(&project.sites)
+        .iter()
+        .any(|s| s.pending() && s.path.ends_with(".erb"));
     let base = Arc::new(
         if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
             Baseline::default()

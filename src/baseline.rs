@@ -379,8 +379,15 @@ impl Original {
     }
 }
 
+pub fn timing(o: &Options, phase: &str, elapsed: Duration) -> Result<()> {
+    if o.ci_baseline.is_some() {
+        log(o, &format!("{phase}_ms={}", elapsed.as_millis()))?;
+    }
+    Ok(())
+}
+
 pub fn log(o: &Options, status: &str) -> Result<()> {
-    if o.compact.is_some() {
+    if !o.quiet && o.reporter("progress-compact") {
         crate::stderr_line(format!(
             "shard {} phase=baseline {status}",
             o.shard.as_deref().unwrap_or("1/1")

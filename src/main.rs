@@ -193,14 +193,20 @@ fn execute() -> Result<bool> {
     ensure!(
         o.baseline_resource.is_empty()
             || o.prepare_baseline.is_some()
-            || o.baseline_file.is_some() && o.shard.is_some(),
-        "--baseline-resource requires --prepare-baseline or --baseline-file with numbered shards"
+            || o.uses_baseline() && o.shard.is_some(),
+        "--baseline-resource requires --prepare-baseline or a numbered baseline run"
     );
     ensure!(
         o.shard_strategy != "cost" || o.baseline_file.is_some(),
         "--shard-strategy cost requires --baseline-file and --shard"
     );
-    if o.prepare_baseline.is_some() || o.baseline_file.is_some() {
+    if o.uses_baseline() {
+        ensure!(
+            o.ci_baseline.is_none()
+                || o.prepare_baseline.is_some()
+                || matches!(o.shard.as_deref(), None | Some("1/1")),
+            "Use --prepare-baseline with --ci-baseline for multiple shards"
+        );
         ensure!(
             action == "run" && o.coverage == options::CoverageMode::PerTest,
             "Shared baselines require run with per-test coverage"
@@ -244,7 +250,17 @@ fn execute() -> Result<bool> {
         !Path::new(".ruby-mutation-recovery.json").exists(),
         "Unrestored edits found. Run ruby-mutation-testing recover first."
     );
+    let discovery = std::time::Instant::now();
     let mut project = project::discover(&mut o)?;
+    if o.uses_baseline() {
+        let present = |name| env::var(name).is_ok_and(|s| !s.trim().is_empty());
+        ensure!(
+            o.commit.is_some()
+                && (present("GITHUB_RUN_ID") && present("GITHUB_RUN_ATTEMPT")
+                    || present("RMT_RUN_ID") && present("RMT_RUN_ATTEMPT")),
+            "Shared baselines require a Git commit and both a run ID and attempt (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT or RMT_RUN_ID and RMT_RUN_ATTEMPT)"
+        );
+    }
     // Retain global switch IDs before hash or cost partitioning.
     let common =
         (o.share_instrumentation && o.baseline_file.is_some()).then(|| project.sites.clone());
@@ -255,6 +271,7 @@ fn execute() -> Result<bool> {
         );
         shard::select(&mut o, &mut project)?;
     }
+    baseline::timing(&o, "project_discovery", discovery.elapsed())?;
     if action == "discover" {
         let mut result = document(&o, &project.sites, &[]);
         result["testPaths"] = json!(project.tests);

@@ -510,7 +510,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         // An uncommitted project can still run locally without a comparison base.
         o.commit = if o.shard.is_some()
             || o.ids_file.is_some()
-            || o.prepare_baseline.is_some()
+            || o.uses_baseline()
             || o.changed_threshold.is_some()
         {
             Some(commit?)
@@ -519,10 +519,7 @@ pub fn discover(o: &mut Options) -> Result<Project> {
         };
     }
     let files = files(o)?;
-    let (grammar, runtime, ruby_build) = runtime(
-        o.rails,
-        o.prepare_baseline.is_some() || o.baseline_file.is_some(),
-    )?;
+    let (grammar, runtime, ruby_build) = runtime(o.rails, o.uses_baseline())?;
     let (merge_base, changes) =
         o.pr.as_deref()
             .map(|base| diff(base, o.diff_scope))

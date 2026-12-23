@@ -109,8 +109,8 @@ pub struct Options {
     /// Maximum isolated processes for each pass during preparation
     #[arg(long, requires = "prepare_baseline", value_parser=clap::value_parser!(u32).range(1..=1024))]
     pub baseline_workers: Option<u32>,
-    /// Use verified RSpec or Minitest CI evidence during preparation, or run locally on mismatch
-    #[arg(long, value_name="FILE", requires_all=["prepare_baseline","coverage_manifest"])]
+    /// Use verified CI results directly for one shard, or during shared preparation
+    #[arg(long, value_name="FILE", requires_all=["coverage_file","coverage_manifest"], conflicts_with_all=["baseline_file","ids_file","dry_run_only","in_place"])]
     pub ci_baseline: Option<PathBuf>,
     /// Run the original selection once and save evidence for sibling shards
     #[arg(long, value_name="FILE", requires="coverage_file", conflicts_with_all=["baseline_file","ids_file","dry_run_only","in_place"])]
@@ -582,11 +582,17 @@ impl Options {
         })
     }
 
+    pub fn uses_baseline(&self) -> bool {
+        self.prepare_baseline.is_some()
+            || self.baseline_file.is_some()
+            || self.ci_baseline.is_some()
+    }
+
     pub fn rails_slots(&self) -> bool {
         self.rails
             && self.database_urls.is_empty()
             && self.shard.is_some()
-            && (self.prepare_baseline.is_some() || self.baseline_file.is_some())
+            && self.uses_baseline()
             && self
                 .baseline_resource
                 .iter()

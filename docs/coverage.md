@@ -53,7 +53,7 @@ Use `minitest` for Minitest jobs. The manifest is required when SimpleCov lists 
 
 ## Skip the original RSpec replay
 
-A successful RSpec job can supply the original examples for `--prepare-baseline`. This is opt-in. Ordinary SimpleCov and JUnit files lack the startup counters. Use a clean checkout, equivalent fixtures, independent examples and the same run ID and attempt throughout, as described below. Set `RMT_BASELINE_CONFIG` to the same fingerprint of any additional application settings that affect behavior. Change it whenever those settings change.
+A successful RSpec job can supply the original examples for a mutation run or a shared baseline. This is opt-in. Ordinary SimpleCov and JUnit files lack the startup counters. Use a clean checkout, equivalent fixtures, independent examples and the same run ID and attempt throughout, as described below. Set `RMT_BASELINE_CONFIG` to the same fingerprint of any additional application settings that affect behavior. Change it whenever those settings change.
 
 Load this before application code in the test job only. Give each worker a unique SimpleCov command name and a new empty directory. The exporter observes the normal suite, including slow examples. Pass the same exclusions you will give the mutation command.
 
@@ -90,15 +90,19 @@ RubyMutationTesting::RSpecBaseline.collate(paths, expected:) do
 end
 ```
 
-Transfer the three output files under `coverage/` to the preparation job.
+Transfer the three output files under `coverage/` to the mutation job. For one run, pass `--ci-baseline` directly. Include `--shard 1/1` when combining RSpec and Minitest reports. Omit it for standalone scoring and threshold enforcement.
 
 ```sh
 bundle exec ruby-mutation-testing run --runner rspec --static ignore --exclude-tag slow \
   --coverage-file coverage/coverage.json --coverage-manifest coverage/coverage-manifest.json \
-  --ci-baseline coverage/rspec-baseline.json --prepare-baseline reports/original.json
+  --ci-baseline coverage/rspec-baseline.json --shard 1/1
 ```
 
-The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. Preparation checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate includes each worker’s setup and group hooks. This can overestimate a shared boot.
+The direct command uses one baseline workspace for CI discovery, local replay of that selection and the disabled switches. If startup activity or conflicting coverage requires widening the selection, the full suite reruns in a clean workspace. Mutations still run in isolated workers. For multiple shards, use `--prepare-baseline reports/original.json` in place of `--shard 1/1` above, then use `--baseline-file` as described below.
+
+The baseline log reports project discovery and partitioning (`project_discovery_ms`), coverage import (`coverage_import_ms`), workspace and worker creation (`setup_ms`) and CI validation (`ci_validation_ms`). Validation includes `ci_discovery_ms` when Ruby enumerates tests. Local originals and disabled passes report `original_ms` and `verification_ms` separately when run. An expanded full-suite check adds `full_setup_ms` and `full_original_ms`.
+
+The collector verifies worker membership, revision, attempt and resultset digests. A missing optional baseline leaves the normal coverage import available. A missing or invalid worker receipt stops collation. The runner checks the artifact digests, Ruby build, gem versions, configuration, exclusions and startup counters on mutation sources. RSpec dry-run discovery loads the suite without running examples and checks scoped IDs, locations, descriptions and exclusions. The serial deadline estimate includes each worker’s setup and group hooks. This can overestimate a shared boot.
 
 `reuse=ci` skips the original execution. Custom runner plugins, Ruby arguments, a build command, a missing or incompatible export, or disagreeing startup counters produce `reuse=local` with a reason. Invalid coverage still fails. Use the normal shared-baseline command below for consumers. By default, they run the disabled switches and check every outcome. A change to startup line coverage on a mutation causes a fresh local pass. Use a local original if tests depend on execution order, the number of workers or side effects of excluded examples.
 
@@ -121,7 +125,7 @@ files.each { |file| require File.expand_path(file) }
 
 For `bin/rails test`, put the installation call in `test_helper.rb` after the SimpleCov block. Let Rails require the files and omit the `files.each` line. Match the list to the job’s actual files and to the mutation command’s `--tests` patterns. The default patterns above include `test/test_helper.rb`. Run with `PARALLEL_WORKERS=1` in each job. Rails line filters disable export.
 
-Collect each worker’s `.resultset.json`, `minitest-worker.json` and `minitest-baseline.json` together. Collate in a fresh process using the same require and `RubyMutationTesting::MinitestBaseline.collate` in the example above. Prepare with `--runner minitest --exclude-test 'minitest:AgeTest#test_slow' --ci-baseline coverage/minitest-baseline.json` alongside the same coverage, manifest and preparation paths. Omit the exclusion in both places if there are none.
+Collect each worker’s `.resultset.json`, `minitest-worker.json` and `minitest-baseline.json` together. Collate in a fresh process using the same require and `RubyMutationTesting::MinitestBaseline.collate` in the example above. Prepare with `--runner minitest --exclude-test 'minitest:AgeTest#test_slow' --ci-baseline coverage/minitest-baseline.json` alongside the same coverage and manifest paths. Use the same direct or shared workflow as RSpec. Omit the exclusion in both places if there are none.
 
 Use one successful unfiltered serial run per job, with standard Minitest 6 method discovery and independent tests. Each listed file must be required. Parallel suites (including Rails process workers) cannot supply receipts. Excluded tests still execute in CI, so their side effects must not affect other tests. A changed-line filter can still reuse CI when it selects every configured file and every recorded test, including tests sharing a definition line. A missing file, omitted test or excluded first test requires a local original run. Use CI evidence only for jobs that completed successfully, including all exit hooks.
 

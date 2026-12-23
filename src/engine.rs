@@ -365,14 +365,29 @@ async fn baseline(
     saved: Option<crate::baseline::Original>,
     imported: Option<Coverage>,
     common: Option<Vec<Site>>,
+    retry: Option<(Workspace, Worker)>,
 ) -> Result<Baseline> {
+    let ci = o.ci_baseline.as_ref().filter(|_| retry.is_none());
+    let direct = ci.is_some() && o.prepare_baseline.is_none();
     let per_test = o.coverage == CoverageMode::PerTest;
     let imported = match imported {
         Some(c) => Some(c),
-        None => imported_coverage(o)?,
+        None => {
+            let start = Instant::now();
+            let coverage = imported_coverage(o)?;
+            crate::baseline::timing(o, "coverage_import", start.elapsed())?;
+            coverage
+        }
     };
-    let workspace = Workspace::new(o, &project.files)?;
-    let mut worker = Worker::new(o, &workspace.root, 0)?;
+    let (workspace, mut worker) = if let Some(pair) = retry {
+        pair
+    } else {
+        let start = Instant::now();
+        let workspace = Workspace::new(o, &project.files)?;
+        let worker = Worker::new(o, &workspace.root, 0)?;
+        crate::baseline::timing(o, "setup", start.elapsed())?;
+        (workspace, worker)
+    };
     let checks = prepare(o, &mut worker).await?;
     // Both probes still measure startup and branches. Only a local baseline
     // needs to collect the per-test map used for selection.
@@ -427,8 +442,10 @@ async fn baseline(
         Some(saved) => saved.for_request(o, &request)?,
         None => None,
     };
-    let reused = shared.is_some();
-    let verify_startup = shared.as_ref().is_some_and(|s| s.verify_startup);
+    // A direct run is its own consumer, including when CI discovery falls
+    // back to a local original. Apply the same disabled pass and deadline.
+    let reused = shared.is_some() || direct;
+    let mut verify_startup = shared.as_ref().is_some_and(|s| s.verify_startup);
     let verified = if share && common.is_some() {
         shared.as_mut().and_then(|s| s.instrumented.take())
     } else {
@@ -436,9 +453,13 @@ async fn baseline(
     };
     let evidence = if let Some(original) = shared {
         Some((original.tests, original.elapsed, original.startup))
-    } else if let Some(path) = &o.ci_baseline {
-        match crate::baseline::ci::load(o, project, &mut worker, &request, path).await {
+    } else if let Some(path) = ci {
+        let start = Instant::now();
+        let result = crate::baseline::ci::load(o, project, &mut worker, &request, path).await;
+        crate::baseline::timing(o, "ci_validation", start.elapsed())?;
+        match result {
             Ok(evidence) => {
+                verify_startup = direct;
                 crate::baseline::log(o, "reuse=ci")?;
                 Some(evidence)
             }
@@ -473,7 +494,9 @@ async fn baseline(
                 .await?,
             imported.is_some(),
         )?;
-        (tests, start.elapsed(), None)
+        let elapsed = start.elapsed();
+        crate::baseline::timing(o, "original", elapsed)?;
+        (tests, elapsed, None)
     };
     let suite_timeout = |duration: Duration| {
         o.timeout_ms
@@ -484,7 +507,7 @@ async fn baseline(
     let index = std::cell::LazyCell::new(|| ContextIndex::new(&tests));
     if !tests.iter().any(|t| t.status == "passed") {
         ensure!(
-            o.prepare_baseline.is_none(),
+            o.prepare_baseline.is_none() && !direct,
             "Cannot share a baseline without passing tests"
         );
         // Imported locations may resolve only to excluded or skipped examples.
@@ -569,6 +592,7 @@ async fn baseline(
     let mut needs_probe = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let sharing = verified.is_some() || o.prepare_baseline.is_some();
+    let keep_sources = sharing || direct && verify_startup;
     let mut plan = Plan {
         track_tests: per_test && track_tests,
         ..Plan::default()
@@ -694,7 +718,7 @@ async fn baseline(
                 if verified.is_none() {
                     workspace.edit(&path, source, &template)?;
                 }
-                if sharing {
+                if keep_sources {
                     plan.sources.insert(path, (source.clone(), template));
                 }
                 markers.extend(probes);
@@ -764,7 +788,7 @@ async fn baseline(
                 markers.push((m[1].parse::<usize>()?, n + 1, m.get(0).unwrap().start()));
             }
         }
-        if sharing {
+        if keep_sources {
             plan.sources
                 .insert(path.clone(), (source.clone(), disabled.into_owned()));
         }
@@ -773,6 +797,17 @@ async fn baseline(
             switched.insert(path, code);
         }
     }
+    // On late CI mismatches restore every edit, including ERB and probe-only
+    // expressions. File-based consumers keep their fresh-workspace fallback.
+    let local_retry = |plan: &Plan, workspace: Workspace, worker: Worker| -> Result<_> {
+        if !direct {
+            return Ok(None);
+        }
+        for (path, (source, disabled)) in &plan.sources {
+            workspace.edit(path, disabled, source)?;
+        }
+        Ok(Some((workspace, worker)))
+    };
     // A full preparation verifies even the case where no switch fits.
     if !markers.is_empty() || reused || sharing {
         plan.locations = markers
@@ -799,7 +834,8 @@ async fn baseline(
             if saved.fingerprint != fingerprint || saved.observation.hits.len() != markers.len() {
                 crate::baseline::log(o, "instrumentation=local reason=plan")?;
                 project.sites = owned.context("Missing shard sites")?;
-                return Box::pin(baseline(o, project, crate::baseline::load(o)?, None, None)).await;
+                let saved = crate::baseline::load(o)?;
+                return Box::pin(baseline(o, project, saved, None, None, None)).await;
             }
             (saved.observation, saved.outside)
         } else {
@@ -832,6 +868,8 @@ async fn baseline(
                         Some(&tests),
                     )
                     .await?;
+                let elapsed = start.elapsed();
+                crate::baseline::timing(o, "verification", elapsed)?;
                 // CI can prove an ordered prefix only if the disabled run still
                 // observes the same examples in order. Keep runner errors fatal.
                 if narrowed
@@ -848,9 +886,10 @@ async fn baseline(
                 {
                     crate::baseline::log(o, "reuse=local reason=selected-outcomes")?;
                     project.sites = initial_sites.context("Missing original selection")?;
-                    return Box::pin(baseline(o, project, None, None, None)).await;
+                    let retry = local_retry(&plan, workspace, worker)?;
+                    return Box::pin(baseline(o, project, None, coverage, None, retry)).await;
                 }
-                plan.measure(response, branch_dir.path(), start.elapsed(), false)?
+                plan.measure(response, branch_dir.path(), elapsed, false)?
             };
             (measured, take_outside(branch_dir.path())?)
         };
@@ -913,7 +952,8 @@ async fn baseline(
                 .context("Missing original selection")?;
             crate::baseline::log(o, "reuse=local reason=startup")?;
             project.sites = sites;
-            return Box::pin(baseline(o, project, None, None, None)).await;
+            let retry = local_retry(&plan, workspace, worker)?;
+            return Box::pin(baseline(o, project, None, coverage, None, retry)).await;
         }
         if sharing {
             if let Some(Value::Array(slots)) = slots {
@@ -1129,9 +1169,11 @@ async fn baseline(
                 .iter()
                 .any(|s| s.pending() && s.edit.static_site))
     {
+        let setup = Instant::now();
         let ws = Workspace::new(o, &project.files)?;
         let mut full = Worker::new(o, &ws.root, 0)?;
         prepare(o, &mut full).await?;
+        crate::baseline::timing(o, "full_setup", setup.elapsed())?;
         files = project.tests.clone();
         let start = Instant::now();
         tests = original(
@@ -1150,6 +1192,7 @@ async fn baseline(
             false,
         )?;
         elapsed = start.elapsed();
+        crate::baseline::timing(o, "full_original", elapsed)?;
         timeout_ms = timeout_ms.max(suite_timeout(elapsed));
         // This local rerun replaced the narrower shared selection.
         shared_probe_timeout_ms = 0;
@@ -1645,7 +1688,7 @@ async fn run_inner(
         if o.partition.is_some() && !o.dry_run_only && !project.sites.iter().any(Site::pending) {
             Baseline::default()
         } else {
-            baseline(&o, &mut project, saved, imported, common).await?
+            baseline(&o, &mut project, saved, imported, common, None).await?
         },
     );
     if o.dry_run_only || o.prepare_baseline.is_some() {
